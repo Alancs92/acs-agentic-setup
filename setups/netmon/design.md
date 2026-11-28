@@ -50,8 +50,12 @@ kill other processes, runs every 2 minutes.**
 
 - `nettop -P -L 1 -x -J bytes_in,bytes_out` works **without sudo**. Output is
   CSV: header `,bytes_in,bytes_out,` then rows `procname.pid,<in>,<out>,`.
-  Counters are **cumulative since process start**. Names are truncated to ~15
-  chars (e.g. `nesessionmanage.386`).
+  Per-process counters are **NOT cumulative**: they are the sum over the
+  process's *currently open* sockets, so they go down when a socket closes
+  (verified 2026-11-28: 6 of ~96 processes dropped between snapshots 20–30 s
+  apart, e.g. `Microsoft Edge .1030` 46,448,460 → 46,405,503 in, with and
+  without `-t wifi -t wired`). Interface counters (`netstat -ibn`) ARE
+  cumulative. Names are truncated to ~15 chars (e.g. `nesessionmanage.386`).
 - nettop cost: **5.07 s wall, 0.10 s CPU, 7.6 MB peak RSS**. Most wall time is
   waiting on its sample delay, not working.
 - Prior art (read-only reference): `claude-ato/main/tools/tracker/main.swift`
@@ -95,15 +99,24 @@ subcommands:
 
 ### Delta rules (the correctness core)
 
-Counters are per-process cumulative, so `delta = current − previous`:
+Per-process counters are sums over open sockets (not cumulative), so per
+(name, pid) and **per direction independently**:
+`delta = max(0, current − previous)`, and `current` is **always** stored as the
+new baseline. There is no "reset → delta = current" rule for processes.
 
+- **Why it is safe:** sockets alive in both snapshots contribute their growth;
+  sockets opened since the last snapshot contribute their full bytes; sockets
+  that closed subtract. The result can only **under-count**, never over-count;
+  the shortfall lands in `unattributed`, and the daily total (from the
+  cumulative interface counters) stays exact.
 - **New (proc,pid) not seen before:** delta = current (process started since
   the last sample, so all its bytes are new). Exception: first-ever run or
   first run after a reboot — see below.
-- **Counter went backwards** (`current < previous`) → treat as reset, delta =
-  current.
+- **Counter went backwards** (`current < previous`) → delta 0 for that
+  direction, re-baseline to `current`. A later increase books only the growth
+  from that new baseline.
 - **pid reuse:** same pid, different name → different key; the old key is
-  treated as exited. Same name and pid with a lower counter → reset rule.
+  treated as exited and the new one is new (delta = current).
 - **Process exited between samples:** its final bytes after the last sample
   are unobservable from nettop; they show up as **unattributed** (below).
 - **Process missing from a snapshot** (nettop hides socket-less processes): its
@@ -154,7 +167,8 @@ physical interface's counter also went *down* (a real reboot resets `netstat`
 counters; a clock step does not). Otherwise it is logged as `clock_step`,
 the stored boot time is updated, and nothing is re-booked. Interface counters
 that drop with an unchanged boot time are a reset: delta = current, per
-interface.
+interface. (This reset rule is for interface counters only; per-process
+counters use `max(0, current − previous)`, see "Delta rules".)
 
 ### Network tag
 
@@ -329,8 +343,8 @@ friendly schema (UTC `ts` + local `day`, `schema_version`, SQL views,
   data, but once the DB is open it inserts one row in `sample_failures`
   (`ts, day, kind, detail`; kind `timeout|exit|spawn|io|netinfo|db`) in its own
   tiny transaction. If even that fails it is logged, not fatal. The next good
-  sample still covers the gap correctly (deltas are cumulative-counter
-  differences); the row just makes the gap visible. Failure rows follow the
+  sample still covers the gap correctly (deltas are counter differences against
+  the retained baseline; any shortfall is `unattributed`); the row just makes the gap visible. Failure rows follow the
   35-day raw retention (deleted by the rollup; no rollup of their own).
 - **Surfacing.** `report` JSON gets `gaps:{failed_samples, by_kind,
   longest_interval_s}`; the 3-line summary appends `, N FAILED (kind n, ..)` to

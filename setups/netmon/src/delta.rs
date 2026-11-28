@@ -1,10 +1,13 @@
-//! Pure delta engine: cumulative counters -> per-interval deltas.
+//! Pure delta engine: counter snapshots -> per-interval deltas.
 //!
 //! Rules (design.md "Delta rules"):
 //! * first-ever run: baseline only, zero deltas;
 //! * boot time changed: every counter restarted, so all are new (delta = current);
 //! * new (pid,name) -> delta = current; pid reused by another name -> new;
-//! * counter went backwards -> reset, delta = current;
+//! * per-process counters are NOT cumulative (nettop sums open sockets), so per
+//!   direction delta = max(0, current - previous) and current is always the new
+//!   baseline; a drop is never a "reset". Interface counters ARE cumulative and
+//!   keep reset handling (`counter_delta`);
 //! * process vanished (nettop hides sockets-less processes, or a snapshot was
 //!   partial) -> its state is KEPT, so a reappearing process is not booked
 //!   twice; entries unseen for 24 h are dropped, at most 2,000 are kept, and a
@@ -71,6 +74,14 @@ pub fn counter_delta(prev: Option<u64>, cur: u64, boot_changed: bool) -> u64 {
     }
 }
 
+/// One per-process counter. nettop's per-process bytes are the sum over the
+/// process's *currently open* sockets, so they can go down when a socket
+/// closes. Growth is booked, a drop books 0; the caller always re-baselines to
+/// `cur`. This can only under-count (the gap lands in "unattributed").
+pub fn proc_delta(prev: u64, cur: u64) -> u64 {
+    cur.saturating_sub(prev)
+}
+
 /// Streaming engine: feed rows as nettop prints them.
 pub struct Engine<'a> {
     prev: &'a State,
@@ -99,9 +110,9 @@ impl<'a> Engine<'a> {
             (0, 0) // baseline run
         } else {
             match self.prev.procs.get(&row.pid) {
-                Some(p) if p.name == row.name => (
-                    counter_delta(Some(p.bytes_in), row.bytes_in, self.boot_changed),
-                    counter_delta(Some(p.bytes_out), row.bytes_out, self.boot_changed),
+                Some(p) if p.name == row.name && !self.boot_changed => (
+                    proc_delta(p.bytes_in, row.bytes_in),
+                    proc_delta(p.bytes_out, row.bytes_out),
                 ),
                 _ => (row.bytes_in, row.bytes_out), // new process / pid reuse
             }
@@ -280,10 +291,43 @@ mod tests {
     }
 
     #[test]
-    fn counter_decrease_is_reset_delta_is_current() {
+    fn process_decrease_books_zero_and_rebaselines() {
+        // nettop sums OPEN sockets: a closed socket makes the total drop.
         let prev = ready(&[row("a", 1, 1000, 1000)]);
-        let (deltas, _) = compute(&prev, &[row("a", 1, 30, 1200)], false);
-        assert_eq!(d(&deltas, "a"), (30, 200)); // in reset, out normal
+        let (deltas, st) = compute(&prev, &[row("a", 1, 30, 20)], false);
+        assert_eq!(d(&deltas, "a"), (0, 0));
+        assert_eq!((st.procs[&1].bytes_in, st.procs[&1].bytes_out), (30, 20));
+    }
+
+    #[test]
+    fn process_decrease_is_handled_per_direction() {
+        let prev = ready(&[row("a", 1, 1000, 1000)]);
+        let (deltas, st) = compute(&prev, &[row("a", 1, 30, 1200)], false);
+        assert_eq!(d(&deltas, "a"), (0, 200)); // in dropped, out grew
+        assert_eq!((st.procs[&1].bytes_in, st.procs[&1].bytes_out), (30, 1200));
+    }
+
+    #[test]
+    fn increase_after_decrease_books_only_growth_from_new_baseline() {
+        let prev = ready(&[row("a", 1, 1000, 1000)]);
+        let (_, mid) = compute(&prev, &[row("a", 1, 30, 1000)], false);
+        let (deltas, _) = compute(&mid, &[row("a", 1, 80, 1000)], false);
+        assert_eq!(d(&deltas, "a"), (50, 0));
+    }
+
+    #[test]
+    fn app_deltas_never_exceed_true_bytes_in_mixed_close_open() {
+        // pid 1: socket closed (-400) ; pid 2: +100 on a live socket;
+        // pid 3: new socket on a live process (+60 = true bytes of that socket).
+        // True bytes moved in the interval: 100 + 60 + whatever the closed socket
+        // moved before closing (>= 0). Booked must be <= that, never the 5000 total.
+        let prev = ready(&[row("a", 1, 5000, 0), row("b", 2, 1000, 0)]);
+        let cur = [row("a", 1, 4600, 0), row("b", 2, 1160, 0)];
+        let (deltas, _) = compute(&prev, &cur, false);
+        let booked: u64 = deltas.iter().map(|x| x.bytes_in).sum();
+        assert_eq!(d(&deltas, "a"), (0, 0));
+        assert_eq!(d(&deltas, "b"), (160, 0));
+        assert!(booked <= 160 + 400, "booked {booked} exceeds true bytes");
     }
 
     #[test]

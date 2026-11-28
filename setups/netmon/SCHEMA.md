@@ -40,7 +40,7 @@ SELECT app, round(SUM(bytes_in+bytes_out)/1e9, 2) AS gb FROM v_daily_app
 | `daily_rollup` | samples older than 35 days summed per `(day, proc, home)`; kept up to 5 years | PK `(day, proc, home)` |
 | `daily_totals` | same, for the interface totals / coverage | PK `(day, home)`, `iface_in/out, vpn_in/out, unattr_in/out, samples, seconds` |
 | `sample_failures` | one row per skipped sample (v2; raw, 35 days, no rollup) | `id, ts, day, kind (timeout\|exit\|spawn\|io\|netinfo\|db), detail (<= 200 chars)`, index on `day` |
-| `proc_state`, `iface_state` | previous cumulative counters (delta baseline); `proc_state.last_seen` (v3) ages out vanished processes after 24 h, capped at 2,000. **Do not read: internal.** | |
+| `proc_state`, `iface_state` | previous counters (delta baseline). Per-process counters are open-socket sums, not cumulative: per direction `delta = max(0, current − previous)` and `current` is always the new baseline; interface counters are cumulative and keep reset handling; `proc_state.last_seen` (v3) ages out vanished processes after 24 h, capped at 2,000. **Do not read: internal.** | |
 | `app_class` | `proc -> class` cache | PK `proc` |
 
 `interval_s` is the time since the previous sample (about 120; larger after sleep, because launchd does

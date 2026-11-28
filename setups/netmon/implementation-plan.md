@@ -80,7 +80,7 @@
 ### Task 4: Delta engine (pure) — the correctness core
 
 **Files:** `src/delta.rs`.
-- [ ] Failing tests, one per rule: normal increase; new pid → delta = current; counter decrease → reset (delta = current); pid reuse with a different name; process vanished (state dropped, no negative delta); reboot (boot time changed → drop all state, treat as new); first-ever run → baseline only, zero deltas; large interval (sleep gap) still correct.
+- [ ] Failing tests, one per rule: normal increase; new pid → delta = current; counter decrease → delta 0 and re-baseline (per-process counters are open-socket sums, NOT cumulative; superseded the original "reset → delta = current" rule); pid reuse with a different name; process vanished (state dropped, no negative delta); reboot (boot time changed → drop all state, treat as new); first-ever run → baseline only, zero deltas; large interval (sleep gap) still correct.
 - [ ] Implement `compute(prev: &State, cur: &[Row], boot_changed: bool) -> (Vec<Delta>, State)`.
 - [ ] Verify: `cargo test delta`.
 

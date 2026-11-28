@@ -389,6 +389,29 @@ fn counter_reset_without_boottime_change_uses_current_for_interfaces() {
 }
 
 #[test]
+fn process_counter_decrease_books_zero_and_rebaselines() {
+    // nettop -P sums OPEN sockets, so a closed socket makes the total drop.
+    // That must not be re-booked as a reset; growth after it is booked from
+    // the lower baseline.
+    let f = Fake::new("proc-decrease");
+    f.nettop(&[("a.10", 1_000, 2_000)]);
+    f.netstat((10_000, 10_000), (0, 0));
+    run_ok(&f);
+    f.nettop(&[("a.10", 400, 2_500)]); // in dropped, out grew
+    f.netstat((10_600, 10_600), (0, 0));
+    run_ok(&f);
+    assert_eq!(delta(&f, "a"), (0, 500));
+    f.nettop(&[("a.10", 450, 2_500)]);
+    f.netstat((10_700, 10_700), (0, 0));
+    run_ok(&f);
+    assert_eq!(
+        delta(&f, "a"),
+        (50, 500),
+        "growth from the new baseline only"
+    );
+}
+
+#[test]
 fn empty_snapshot_is_recorded_and_does_not_rebook_lifetimes() {
     // Offline, or nettop listing nothing, is a valid sample: retained state
     // keeps the next delta honest, and the interface total is still recorded.
