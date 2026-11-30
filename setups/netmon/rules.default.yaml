@@ -33,12 +33,18 @@ work:
   - Tailscale*
   - IPNExtension*
   - com.crowdstrike*
+  # Alan-confirmed 2026-11-30
+  - Wispr Flow*
+  - Spark Desktop*
+  - postmasterd*
+  - gh
 
 personal:
   - Spotify*
   - Music*
   - Steam*
   - steam*
+  - syncthing*
 
 # Domain seed for the later per-domain phase. v1 ignores this whole block.
 domains:

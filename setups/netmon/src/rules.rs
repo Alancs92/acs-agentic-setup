@@ -215,13 +215,18 @@ mod tests {
             "git",
             "claude",
             "com.docker.back.",
+            "Wispr Flow",
+            "Wispr Flow Help",
+            "Spark Desktop H",
+            "postmasterd",
+            "gh",
         ] {
             assert_eq!(r.classify(w), Class::Work, "{w}");
         }
-        for p in ["Spotify", "Steam Helper", "Music"] {
+        for p in ["Spotify", "Steam Helper", "Music", "syncthing"] {
             assert_eq!(r.classify(p), Class::Personal, "{p}");
         }
-        assert_eq!(r.classify("syncthing"), Class::Ask);
+        assert_eq!(r.classify("ghostty"), Class::Ask); // `gh` is exact, not a prefix
         assert_eq!(r.classify("mDNSResponder"), Class::Ask);
     }
 }
