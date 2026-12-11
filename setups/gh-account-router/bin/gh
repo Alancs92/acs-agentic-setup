@@ -1,0 +1,482 @@
+#!/bin/zsh -f
+# gh-router: runs each `gh` call as the GitHub account that owns the repo the call is about.
+#
+# Installed ahead of the real gh on PATH (~/.local/bin/gh links here), so terminals, scripts,
+# agents and Orca all go through it. It looks up each repo owner in the rules file and runs the
+# real gh with GH_TOKEN set to that account's token, read from gh's own keyring.
+#
+# One rule keeps it safe: for a command that acts on a repo, the folder's repo (or -R/--repo,
+# GH_REPO) and every repo the command line names anywhere (a github.com URL or OWNER/REPO, in
+# any position, flag values included) must all belong to the same account. Any disagreement,
+# any doubt, a command about your own account rather than a repo (gist, repo create/fork/list
+# without an owner, search without qualifiers, api user, project without --owner), or an
+# account that is not logged in: the call is left alone and runs as the active account.
+# Also left alone: `gh auth|config|alias|extension`, a GH_TOKEN/GITHUB_TOKEN set by anything
+# else, a non-github.com host, GH_ROUTER_DISABLE=1.
+# The token only ever goes into the real gh's environment: never printed, logged or stored.
+#
+# Invoked as `gh-route` (a second link to this file) it explains itself instead:
+#   gh-route which [dir] | explain <gh args> | log [n] | rules
+emulate -R zsh
+setopt extendedglob
+zmodload zsh/datetime 2>/dev/null
+zmodload zsh/system 2>/dev/null
+zmodload -F zsh/stat b:zstat 2>/dev/null
+
+GR_SELF=${0:A}
+GR_RULES=${GH_ROUTER_RULES:-${XDG_CONFIG_HOME:-$HOME/.config}/gh-router/rules}
+GR_LOG=${GH_ROUTER_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/gh-router/log}
+GR_MARK='# gh-router: runs each'
+# Is $1 a copy of this router (any install location)?
+gr_is_router() {
+  local hd=
+  [[ ${1:A} == $GR_SELF ]] && return 0
+  { sysread -s 80 hd < $1 } 2>/dev/null
+  [[ $hd == *$GR_MARK* ]]
+}
+
+# The real gh: GH_ROUTER_REAL, else the first gh on PATH (then Homebrew) that is not a router.
+gr_real() {
+  local d c
+  if [[ -n $GH_ROUTER_REAL ]]; then
+    gr_is_router $GH_ROUTER_REAL && return 1
+    REPLY=$GH_ROUTER_REAL; return 0
+  fi
+  # GUI apps can start with a short PATH; GH_ROUTER_FALLBACK (set empty for none) adds folders.
+  for d in $path ${=${GH_ROUTER_FALLBACK-/opt/homebrew/bin /usr/local/bin}}; do
+    c=$d/gh
+    if [[ -f $c && -x $c ]] && ! gr_is_router $c; then REPLY=$c; return 0; fi
+  done
+  return 1
+}
+
+gr_valid_owner() { [[ $1 == [A-Za-z0-9][A-Za-z0-9-]# && $1 != (orgs|users|enterprises) ]] }
+
+# Owner from a repo spec on github.com: OWNER/REPO, github.com/OWNER/REPO, an https URL
+# (also .../orgs/OWNER/...), ssh://host/OWNER/REPO or [user@]host:OWNER/REPO. For ssh forms the
+# host may be github.com or a dotless ~/.ssh/config alias (github-personal).
+gr_owner_of() {
+  local s=${1%%[?#]*} host scheme
+  REPLY=
+  if [[ $s == (#b)([a-z+]##)://(*) ]]; then
+    scheme=$match[1]; s=${match[2]#*@}
+    host=${(L)${${s%%/*}%%:*}}
+    [[ $host == ssh.github.com ]] && host=github.com
+    [[ $s == */* ]] || return 1
+    s=${s#*/}
+    case $scheme in
+      (http|https) [[ $host == (github.com|www.github.com) ]] || return 1
+                   [[ $s == (orgs|users)/* ]] && s=${s#*/} ;;
+      (ssh|git+ssh) [[ $host == github.com || $host != *.* ]] || return 1 ;;
+      (*) return 1 ;;
+    esac
+  elif [[ $s == (#b)([^/:]##):(*) ]]; then
+    host=${(L)${match[1]#*@}}; s=$match[2]
+    [[ $host == ssh.github.com ]] && host=github.com
+    [[ $host == github.com || $host != *.* ]] || return 1
+  elif [[ $s == (#b)([^/]##)/([^/]##/[^/]##) ]]; then
+    [[ ${(L)match[1]} == github.com ]] || return 1
+    s=$match[2]
+  fi
+  [[ $s == */* ]] || return 1
+  s=${s%%/*}
+  gr_valid_owner $s && REPLY=$s
+}
+
+typeset -ga GR_OWNERS GR_SPECS
+typeset -g GR_MODE GR_API_PH GR_HAD_SPEC GR_OTHER_HOST GR_GHREPO_OK GR_ONE_REMOTE GR_BARE GR_USERSCOPE GR_UNSAFE
+gr_add() { gr_valid_owner "$1" && GR_OWNERS+=("$1"); return 0 }
+
+# Search qualifiers in free search text: repo:O/R org:O owner:O user:O.
+gr_scan_qualifiers() {
+  local rest=$1
+  while [[ $rest =~ '(^|[[:space:]])(repo|org|owner|user):([A-Za-z0-9-]+)' ]]; do
+    gr_add $match[3]; rest=${rest[MEND+1,-1]}
+  done
+}
+
+# One `gh api` field (KEY=VALUE). $2=typed for -F/--field, which gh fills {owner}/{repo} in.
+gr_api_field() {
+  [[ $1 == *=* ]] || return 0
+  local key=${1%%=*} val=${1#*=} rest
+  [[ $2 == typed && $val == @* ]] && GR_UNSAFE=api-field-from-file
+  [[ $2 == typed && $val == *(\{owner\}|\{repo\})* ]] && GR_API_PH=1
+  case $key in
+    (owner|org|organization|login) gr_add "$val" ;;
+    (q) gr_scan_qualifiers "$val" ;;
+    (query)
+      [[ $val == *mutation* ]] && GR_UNSAFE=graphql-mutation
+      rest=$val
+      while [[ $rest =~ '(repository|repositoryOwner|organization|user)[[:space:]]*\([^)]*(owner|login):[[:space:]]*"([A-Za-z0-9-]+)"' ]]; do
+        gr_add $match[3]; rest=${rest[MEND+1,-1]}
+      done ;;
+  esac
+  return 0
+}
+
+# `gh api ...` (args after "api"): endpoint, fields and --hostname only.
+gr_scan_api() {
+  local -a a=("$@")
+  local i arg endpoint= host
+  local -i npos=0
+  for (( i = 1; i <= $#a; i++ )); do
+    arg=$a[i]
+    case $arg in
+      (-F|--field)      gr_api_field "$a[i+1]" typed; (( i++ )); continue ;;
+      (-f|--raw-field)  gr_api_field "$a[i+1]" raw; (( i++ )); continue ;;
+      (--field=*)       gr_api_field "${arg#*=}" typed; continue ;;
+      (--raw-field=*)   gr_api_field "${arg#*=}" raw; continue ;;
+      (-F?*)            gr_api_field "${arg[3,-1]}" typed; continue ;;
+      (-f?*)            gr_api_field "${arg[3,-1]}" raw; continue ;;
+      (--hostname)      [[ $a[i+1] == github.com ]] || GR_OTHER_HOST=1; (( i++ )); continue ;;
+      (--hostname=*)    [[ ${arg#*=} == github.com ]] || GR_OTHER_HOST=1; continue ;;
+      (--input|--input=*) GR_UNSAFE=api-input-body; [[ $arg == --input ]] && (( i++ )); continue ;;
+      (-X|--method|-H|--header|-q|--jq|-t|--template|-p|--preview|--cache) (( i++ )); continue ;;
+      (--*) continue ;;
+      (-[A-Za-z]) continue ;;
+      (-*) GR_UNSAFE=api-short-flag-cluster; continue ;;   # -iX GET: cannot tell values apart
+    esac
+    (( npos++ ))
+    [[ -z $endpoint ]] && endpoint=$arg
+  done
+  (( npos == 1 )) || GR_UNSAFE=${GR_UNSAFE:-api-endpoint-unclear}
+  if [[ $endpoint == (#b)http(|s)://([^/]##)(*) ]]; then
+    host=$match[2]; endpoint=$match[3]
+    [[ $host == api.github.com ]] || { GR_OTHER_HOST=1; return 0 }
+  fi
+  [[ $endpoint == (#b)(/|)(repos|orgs|users)/([^/?]##)(|[/?]*) ]] && gr_add $match[3]
+  [[ $endpoint == *(\{owner\}|\{repo\}|:owner|:repo)* ]] && GR_API_PH=1
+  return 0
+}
+
+# A whole argument naming a GitHub repo: a URL, OWNER/REPO, or github.com/OWNER/REPO.
+# A URL on a GitHub-looking host other than github.com marks the call as other-host.
+gr_spec() {
+  local LC_ALL=C
+  if [[ $1 == (#b)http(|s)://([^/]##)/* ]]; then
+    if [[ $match[2] != (github.com|www.github.com) && $match[2] == (*.ghe.com|*github*) ]]; then GR_OTHER_HOST=1; fi
+    gr_owner_of "$1"; return
+  fi
+  [[ $1 == [A-Za-z0-9][A-Za-z0-9-]#/[A-Za-z0-9._-]## || $1 == github.com/[^/]##/[^/]## ]] && gr_owner_of "$1"
+}
+
+# -R/--repo (and repo create --template): an owner, or, if it cannot be read, leave alone.
+gr_flag_repo() {
+  GR_HAD_SPEC=1
+  if gr_owner_of "$1"; then gr_add $REPLY; else GR_UNSAFE=${GR_UNSAFE:-unreadable-repo-flag}; fi
+}
+gr_flag_owner() {
+  if gr_valid_owner "$1"; then gr_add "$1"; else GR_UNSAFE=${GR_UNSAFE:-unreadable-owner-flag}; fi
+}
+
+# Owners the arguments name, and which repo gh itself would act on:
+#   GR_MODE  folder  the folder's repo (or -R / GH_REPO) is gh's target; repos named anywhere
+#                    on the line join it and must agree
+#            owner   only the owners named in specific places count (api, search, project,
+#                    repo clone/create/list); nothing else is read
+#            none    not about a repo: left alone
+gr_scan_args() {
+  local LC_ALL=C
+  local -a a=("$@")
+  local sub=$a[1] verb=$a[2] i arg
+  GR_MODE=none GR_API_PH=0 GR_HAD_SPEC=0 GR_OTHER_HOST=0 GR_GHREPO_OK=0 GR_ONE_REMOTE=0 GR_BARE=0 GR_USERSCOPE=0
+  GR_UNSAFE= GR_SPECS=() GR_NAMED=0
+  case $sub in
+    (pr|issue|run|workflow|release|label|cache|ruleset|browse|attestation) GR_MODE=folder GR_GHREPO_OK=1 ;;
+    (secret|variable) GR_MODE=folder GR_GHREPO_OK=1 GR_ONE_REMOTE=1 ;;
+    (repo)
+      case $verb in
+        (view|edit|sync|archive|unarchive|delete|rename|set-default) GR_MODE=folder ;;
+        (deploy-key|autolink) GR_MODE=folder GR_GHREPO_OK=1 ;;
+        (clone|create|list) GR_MODE=owner ;;
+      esac ;;
+    (search|project) GR_MODE=owner ;;
+    (api)
+      GR_MODE=owner
+      gr_scan_api "${(@)a[2,-1]}"
+      (( GR_API_PH )) && GR_MODE=folder GR_GHREPO_OK=1
+      return 0 ;;
+  esac
+  [[ $GR_MODE == none ]] && return 0
+  for (( i = 2; i <= $#a; i++ )); do
+    arg=$a[i]
+    case $arg in
+      (-R|--repo)   gr_flag_repo "$a[i+1]"; (( i++ )); continue ;;
+      (--repo=*)    gr_flag_repo "${arg#*=}"; continue ;;
+      (-R?*)        gr_flag_repo "${${arg#-R}#=}"; continue ;;
+      (--owner)     gr_flag_owner "$a[i+1]"; (( i++ )); continue ;;
+      (--owner=*)   gr_flag_owner "${arg#*=}"; continue ;;
+      (--json|-q|--jq|--head|--base|-B|--body-file|--label|--assignee|--reviewer|--milestone|--branch|--ref)
+                    (( i++ )); continue ;;          # values that are never repos (branch names look like O/R)
+      (-H) [[ $sub == pr ]] && { (( i++ )); continue } ;;
+    esac
+    if [[ $sub == (secret|variable|ruleset) ]]; then
+      case $arg in
+        (-o|--org)   GR_HAD_SPEC=1; gr_flag_owner "$a[i+1]"; (( i++ )); continue ;;
+        (--org=*)    GR_HAD_SPEC=1; gr_flag_owner "${arg#*=}"; continue ;;
+        (-o?*)       GR_HAD_SPEC=1; gr_flag_owner "${${arg#-o}#=}"; continue ;;
+        (-u|--user|--user=*) GR_USERSCOPE=1 ;;
+      esac
+    fi
+    if [[ $sub == repo && $verb == create ]]; then
+      case $arg in
+        (-p|--template) gr_flag_repo "$a[i+1]"; (( i++ )); continue ;;
+        (--template=*)  gr_flag_repo "${arg#*=}"; continue ;;
+      esac
+    fi
+    [[ $arg == -* ]] && continue
+    (( i == 2 )) && continue                                         # the verb
+    case $sub in
+      (search)  gr_scan_qualifiers "$arg"; continue ;;
+      (project) continue ;;                                          # only --owner counts
+      (repo)
+        case $verb in
+          (list)          (( i == 3 )) && { GR_HAD_SPEC=1; gr_add "$arg" }; continue ;;
+          (clone|create)  (( i == 3 )) && { GR_HAD_SPEC=1; gr_owner_of "$arg" && { gr_add $REPLY; GR_NAMED=1 } }; continue ;;
+          (deploy-key|autolink) continue ;;                          # their arguments are never repos
+        esac
+        # a bare word may be a REPO of your own account (gh repo delete palette): not the folder's
+        gr_spec "$arg" && { GR_SPECS+=($REPLY); continue }
+        GR_BARE=1; continue ;;
+    esac
+    gr_spec "$arg" && GR_SPECS+=($REPLY)
+  done
+  # repo create/clone without OWNER/REPO right after the verb: the token's own account decides
+  [[ $sub == repo && $verb == (create|clone) ]] && (( ! GR_NAMED )) && GR_USERSCOPE=1
+  return 0
+}
+
+# Owner of the folder's repo, the way gh picks it: the remote marked by `gh repo set-default`,
+# else upstream, github, origin, else the only remote.
+gr_cwd_owner() {
+  local line name key val base= pick=
+  local -A url
+  local -a names
+  REPLY= GR_NREMOTES=0
+  for line in ${(f)"$(git config --get-regexp '^remote\..*\.(url|gh-resolved)$' 2>/dev/null)"}; do
+    key=${line%% *}; val=${line#* }
+    [[ $key == (#b)remote.(*).(url|gh-resolved) ]] || continue
+    name=${(L)match[1]}
+    if [[ $match[2] == url ]]; then url[$name]=$val; names+=($name)
+    elif [[ $val == base ]]; then base=$name
+    elif [[ $val == */* ]]; then gr_owner_of "$val" && return 0
+    fi
+  done
+  GR_NREMOTES=$#names
+  if [[ -n $base && -n ${url[$base]} ]]; then pick=$base
+  else
+    for name in upstream github origin; do [[ -n ${url[$name]} ]] && { pick=$name; break } done
+    [[ -z $pick && $#names == 1 ]] && pick=$names[1]
+  fi
+  [[ -n $pick ]] && gr_owner_of "${url[$pick]}"
+}
+
+# Login the rules give an owner. Rules: "<login> <owner-glob> ...", first match wins.
+# A malformed glob never matches (and never stops gh).
+gr_account_for() {
+  REPLY=
+  [[ -r $GR_RULES ]] || return 1
+  local line glob hit
+  local -a f
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%\#*}
+    f=(${=line})
+    (( $#f >= 2 )) || continue
+    for glob in $f[2,-1]; do
+      hit=0
+      { { [[ $1 == (#i)${~glob} ]] && hit=1 } always { TRY_BLOCK_ERROR=0 } } 2>/dev/null
+      if (( hit )); then REPLY=$f[1]; return 0; fi
+    done
+  done < $GR_RULES
+  return 1
+}
+
+# Decide for the owners found (source $1). Sets GR_ACCT, GR_OWNER, GR_REASON.
+gr_resolve() {
+  local src=$1 o
+  local -a accts
+  if (( GR_OTHER_HOST )); then GR_REASON=other-host; return; fi
+  if (( GR_USERSCOPE )); then GR_REASON=not-repo-scoped; return; fi
+  if [[ -n $GR_UNSAFE ]]; then GR_REASON=$src:$GR_UNSAFE; return; fi
+  if [[ $GR_MODE == none ]]; then GR_REASON=not-repo-scoped; return; fi
+  if [[ $GR_MODE == folder ]]; then
+    if (( GR_BARE )); then GR_REASON=$src:bare-repo-name; return; fi
+    if (( ! GR_HAD_SPEC )); then
+      # gh's target must be pinned down; repos named on the line only ever join it, except
+      # when there is no repo here at all (then gh can only act on what the line names)
+      if (( GR_GHREPO_OK )) && [[ -n $GH_REPO ]]; then
+        gr_owner_of "$GH_REPO" || { GR_REASON=$src:unreadable-GH_REPO; return }
+        GR_OWNERS+=($REPLY); src+=+GH_REPO
+      elif gr_cwd_owner; then
+        if (( GR_ONE_REMOTE && GR_NREMOTES > 1 )); then GR_REASON=$src:several-remotes; return; fi
+        GR_OWNERS+=($REPLY); src+=+folder
+      elif (( GR_NREMOTES > 0 )); then
+        GR_REASON=$src:folder-repo-unreadable; return
+      fi
+    fi
+    GR_OWNERS+=($GR_SPECS)
+  fi
+  if (( ! $#GR_OWNERS )); then GR_REASON=$src:no-owner; return; fi
+  GR_OWNER=${(j:,:)${(u)GR_OWNERS}}
+  for o in ${(u)GR_OWNERS}; do
+    # an owner no rule names might be gh's real target: never route past it
+    gr_account_for $o || { GR_REASON=$src:no-rule-for-$o; return }
+    accts+=($REPLY)
+  done
+  accts=(${(u)accts})
+  case $#accts in
+    (0) GR_REASON=$src:no-rule ;;
+    (1) GR_ACCT=$accts[1]; GR_REASON=$src ;;
+    (*) GR_REASON=$src:mixed-accounts ;;
+  esac
+}
+
+# Common gates. Returns 1 (decided: leave alone) or 0 (go on deciding).
+gr_gates() {
+  GR_ACCT= GR_OWNER= GR_REASON= GR_OWNERS=() GR_NESTED=0
+  if [[ $GH_ROUTER_DISABLE == 1 ]]; then GR_REASON=disabled; return 1; fi
+  if [[ -n $GITHUB_TOKEN ]]; then GR_REASON=token-already-set; return 1; fi
+  if [[ -n $GH_TOKEN ]]; then
+    # Set by an outer gh-router call (gh -> alias/extension/git -> gh), and still the token
+    # it set: decide again. Anything else (direnv, a script, a hook) set its own: leave it.
+    if [[ -n $GH_ROUTER_SET ]] && gr_token $GH_ROUTER_SET && [[ $REPLY == $GH_TOKEN ]]; then
+      REPLY= GR_NESTED=1
+    else
+      REPLY= GR_REASON=token-already-set; return 1
+    fi
+  fi
+  return 0
+}
+
+# Decide for a gh command line. Sets GR_ACCT (empty = leave alone), GR_OWNER, GR_REASON.
+gr_decide() {
+  gr_gates || return
+  if [[ -n $GH_HOST && $GH_HOST != github.com ]]; then GR_REASON=other-host; return; fi
+  case $1 in
+    (auth|config|completion|help|version|alias|extension|--version|-h|--help|'')
+      GR_REASON=not-routed:${1:-none}; return ;;
+  esac
+  gr_scan_args "$@"
+  gr_resolve args
+}
+
+# git credential helper input (key=value lines). Sets GR_ACCT, GR_OWNER, GR_REASON.
+gr_decide_credential() {
+  gr_gates || return
+  local line host= p=
+  for line in ${(f)1}; do
+    case $line in
+      (host=*) host=${line#host=} ;;
+      (path=*) p=${line#path=} ;;
+    esac
+  done
+  if [[ $host != github.com ]]; then GR_REASON=other-host; return; fi
+  GR_MODE=owner GR_HAD_SPEC=0 GR_OTHER_HOST=0 GR_USERSCOPE=0 GR_SPECS=()
+  if [[ -n $p ]]; then
+    gr_owner_of "$p" && gr_add $REPLY
+    gr_resolve credential-path
+    return
+  fi
+  # No path= (credential.useHttpPath off): git may be talking to any remote. Leave it alone.
+  GR_REASON=credential-without-path
+}
+
+gr_token() {
+  REPLY=$(unset GH_TOKEN GITHUB_TOKEN; "$GR_REAL" auth token --hostname github.com --user "$1" 2>/dev/null) || REPLY=
+  [[ -n $REPLY ]]
+}
+
+# Apply the decision to this process's environment (before exec).
+gr_apply() {
+  if [[ -n $GR_ACCT ]]; then
+    if gr_token $GR_ACCT; then
+      export GH_TOKEN=$REPLY GH_ROUTER_SET=$GR_ACCT
+    else
+      GR_REASON+=:no-token GR_ACCT=
+    fi
+  fi
+  REPLY=
+  if (( GR_NESTED )) && [[ -z $GR_ACCT ]]; then
+    unset GH_TOKEN GH_ROUTER_SET; GR_REASON+=:outer-token-dropped
+  fi
+  return 0
+}
+
+gr_log() {
+  [[ $GH_ROUTER_LOG == off ]] && return 0
+  local ts caller sub=$1 lock=$GR_LOG.lock
+  local -a st
+  {
+    mkdir -p ${GR_LOG:h}
+    [[ $2 == [a-z][a-z-]# ]] && sub+=" $2"
+    caller=$(ps -o comm= -p $PPID); caller=${caller:t}
+    strftime -s ts '%Y-%m-%dT%H:%M:%S%z' $EPOCHSECONDS
+    # a lock older than a minute was left by a killed process
+    if zstat -A st +mtime $lock && (( EPOCHSECONDS - st[1] > 60 )); then rmdir $lock; fi
+    if zstat -A st +size $GR_LOG && (( st[1] > 1048576 )) && mkdir $lock; then
+      tail -n 2000 $GR_LOG > $GR_LOG.$$ && mv -f $GR_LOG.$$ $GR_LOG
+      rmdir $lock
+    fi
+    print -r -- "$ts	${caller:-?}	$PWD	${sub:-?}	owner=${GR_OWNER:--}	account=${GR_ACCT:--}	$GR_REASON" >> $GR_LOG
+  } 2>/dev/null
+  return 0
+}
+
+gr_report() {
+  local logged=-
+  if [[ -n $GR_ACCT ]]; then gr_token $GR_ACCT && logged=yes || logged="NO (gh auth login, then add this account)"; fi
+  REPLY=
+  print -r -- "account: ${GR_ACCT:-unchanged (the active gh account)}"
+  print -r -- "reason:  $GR_REASON"
+  print -r -- "owner:   ${GR_OWNER:--}"
+  print -r -- "token:   $logged"
+  print -r -- "rules:   ${GR_RULES/#$HOME/~}"
+  print -r -- "real gh: $GR_REAL"
+}
+
+gr_cli() {
+  case $1 in
+    (which)
+      if [[ -n $2 ]]; then cd -q -- "$2" || return 1; fi
+      gr_decide pr list; gr_report ;;
+    (explain)
+      shift; [[ $1 == -- ]] && shift
+      gr_decide "$@"; gr_report ;;
+    (log)   [[ -r $GR_LOG ]] && tail -n ${2:-20} $GR_LOG ;;
+    (rules) print -r -- "# $GR_RULES"; [[ -r $GR_RULES ]] && cat $GR_RULES ;;
+    (*)
+      print -r -- "usage: gh-route which [dir] | explain <gh args> | log [n] | rules"
+      [[ -z $1 || $1 == (-h|--help|help) ]] ;;
+  esac
+}
+
+if ! gr_real; then
+  print -ru2 -- "gh-router: no real gh found (PATH, /opt/homebrew/bin, /usr/local/bin), or GH_ROUTER_REAL points at a router"
+  exit 127
+fi
+GR_REAL=$REPLY
+
+if [[ ${0:t} == gh-route ]]; then gr_cli "$@"; exit; fi
+
+# Something between here and the real gh keeps calling back into the router: stop.
+if (( ${GH_ROUTER_DEPTH:-0} >= 8 )); then
+  print -ru2 -- "gh-router: called itself ${GH_ROUTER_DEPTH} levels deep; check PATH and GH_ROUTER_REAL"
+  exit 1
+fi
+export GH_ROUTER_DEPTH=$(( ${GH_ROUTER_DEPTH:-0} + 1 ))
+
+if [[ $1 == auth && $2 == git-credential ]]; then
+  # git sends the request on stdin; read it, decide, then hand it on unchanged.
+  gr_input=$(cat; print -n x); gr_input=${gr_input%x}
+  gr_decide_credential "$gr_input"
+  gr_apply
+  gr_log "$@"
+  print -rn -- "$gr_input" | "$GR_REAL" "$@"
+  exit $?
+fi
+
+gr_decide "$@"
+gr_apply
+gr_log "$@"
+[[ -n $GH_ROUTER_VERBOSE ]] && print -ru2 -- "gh-router: ${GR_ACCT:-active account} ($GR_REASON)"
+exec "$GR_REAL" "$@"
