@@ -1,0 +1,11 @@
+# gh-router rules: which logged-in gh account a `gh` call uses, by the owner of the repo it is about.
+# One rule per line:  <gh-login>  <owner-glob> [<owner-glob> ...]     first match wins.
+# Globs are zsh globs, matched case-insensitively against the owner (the org or user in OWNER/REPO).
+# An owner no rule names keeps the active gh account (gh auth switch), exactly as without the router.
+# Every login here must be logged in: gh auth login, then check with gh auth status.
+# Check a folder with: gh-route which [dir]      a command with: gh-route explain <gh args>
+#
+# Mirrors ~/.claude/github-accounts.md (org rule, 2026-11-25).
+
+alan-soewargo-hai   harrison-ai  annaliseai  alan-soewargo-hai
+Alancs92            Alancs92
