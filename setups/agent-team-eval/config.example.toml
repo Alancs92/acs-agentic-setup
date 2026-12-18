@@ -1,0 +1,93 @@
+# agent-team-eval config.
+# Copy to ~/.config/agent-team-eval/config.toml and edit it there, never in the repo.
+# Another path: pass --config PATH, or set AGENT_TEAM_EVAL_CONFIG.
+# `~` is expanded. Check the result with: python -m harness.cli check-config
+
+# Task sets, runs, transcripts and scorecards. Must be outside this repository:
+# every command refuses a data_dir inside it (ADR 0001).
+data_dir = "~/.local/share/agent-team-eval"
+
+# The real Claude Code binary, by absolute path. Not a wrapper found on PATH.
+claude_bin = "~/.local/bin/claude"
+
+# Every agent in every architecture uses the same model and effort (D5).
+model = "claude-opus-5-5"
+effort = "high"
+runs_per_task = 2
+max_concurrent = 1   # one run at a time keeps wall-clock and quota deltas clean (D8)
+stuck_minutes = 45   # a run still going after this is stuck (R2)
+idle_minutes = 3     # a lead that stopped, with every transcript this quiet, is waiting for someone (R2)
+poll_seconds = 5     # how often the watcher checks a run
+# tmux_socket = "ate"  # the tmux server (tmux -L) for runs and the nightly loop; ate when unset
+
+# Optional: a review guide (for example a REVIEW.md) every run gets, copied into its run dir
+# as review-guide.md. The runs cannot read your repos, so give it here.
+# review_guide = "~/path/to/REVIEW.md"
+
+[quota]
+weekly_night_cap = 0.15   # stop a night's runs once that night has used 15% of the weekly limit (D9)
+five_hour_cap = 0.80      # do not start a run while the 5-hour window is above 80%
+night_timezone = "Australia/Sydney"  # a night runs noon to noon here; starts in one night share its cap
+weekly_max = 0.80         # never start a run once the login's 7-day utilization is at 80% or above
+
+# One table per login. config_dir is that login's CLAUDE_CONFIG_DIR.
+# classes: data classes the login may see: public, personal, work-code, work-customer-data.
+# work-code and work-customer-data only count once both checks are true (D7):
+#   ai_use_policy: the employer's AI-use policy allows this login on work code.
+#   training_off:  model training on this login's data is off.
+
+[logins.personal]
+config_dir = "~/.claude-accounts/personal"
+classes = ["public", "personal", "work-code"]
+
+[logins.personal.checks]
+ai_use_policy = false
+training_off = false
+
+[logins.work]
+config_dir = "~/.claude-accounts/work"
+classes = ["public", "work-code", "work-customer-data"]
+
+[logins.work.checks]
+ai_use_policy = true
+training_off = true
+
+# build-tasks: where the known answers come from. Placeholders only: put real paths in
+# your own copy, never in this file.
+[build]
+# Glob for your past review records (`*.record.json`). `~` and `**` work.
+review_records = "~/path/to/review-records/**/*.record.json"
+
+# One table per work repository build-tasks takes pull requests from.
+# The key (`repo-a`) is the only repo name a task file holds: never a path or a repo name.
+#   path:        a local clone. build-tasks adds refs/ate/tasks/* refs and eval/* branches
+#                there (local only, never pushed) and may fetch pull/<n>/head from origin.
+#   record_repo: the repository as your review records name it (OWNER/NAME).
+#   data_class:  the class of every task from this repository.
+
+[repos.repo-a]
+path = "~/path/to/work-repo-a"
+record_repo = "example-owner/work-repo-a"
+data_class = "work-code"
+# review_guide = "~/path/to/work-repo-a-REVIEW.md"  # optional: this repo's guide wins over review_guide
+
+[repos.repo-b]
+path = "~/path/to/work-repo-b"
+record_repo = "example-owner/work-repo-b"
+data_class = "work-code"
+
+# Alerts: one alert-hub alert when a round ends, one when the nightly loop stops
+# (harness/notify.py). Uncomment and fill in your own copy. Without hub_url alerts are off:
+# each is recorded as skipped and the round still finishes. A configured alert that fails to
+# send is recorded as unsent and retried on the next start.
+# [alerts]
+# hub_url = "https://alerts.example.invalid"    # your hub's base URL, https only
+# category = "Personal"                         # the hub category for these alerts
+# sub = "Develop"                               # its sub-category
+# headers_command = "~/.local/bin/alert-hub-mcp-headers"  # prints the request headers as JSON; never logged
+
+# Report: where `report` copies each round's summary (summary.md, no code) as
+# agent-team-eval-<round-id>.md, for your private notes (R9). Optional. It must be outside
+# this repository, like data_dir. Uncomment and fill in your own copy.
+# [report]
+# notes_dir = "~/path/to/your/private/notes"

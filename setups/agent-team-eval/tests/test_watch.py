@@ -1,0 +1,659 @@
+"""R1 and R2: the watcher's state transitions, driven by files in the run dir.
+
+No tmux and no real waiting: a fake session records what the watcher does to it, and a fake
+clock moves forward on each poll and changes files at set times. The clock starts at the
+real time, so files the test writes look fresh to the watcher.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import time
+
+import pytest
+
+from conftest import SETUP_DIR
+from harness.hooks import events
+from harness.metrics import project_slug
+from harness.watch import RunTarget, watch_run
+
+AUTO_REPLY = "No one is available. Decide, state your assumption in the result, and continue."
+GOOD = {"task_id": "t1", "findings": [], "assumptions": [], "summary": "Nothing found."}
+FIXTURES = SETUP_DIR / "tests" / "fixtures" / "transcripts"
+
+
+class FakeSession:
+    """A tmux session around a claude process. By default the process exits at once on
+    /exit and on kill; a test can set on_exit_request or on_kill to make it linger."""
+
+    def __init__(self):
+        self.is_alive = True  # the tmux session
+        self.process_running = True  # the claude process in its pane
+        self.replies: list[str] = []
+        self.keys: list[tuple[str, ...]] = []
+        self.exit_requests = 0
+        self.killed = False
+        self.screen = "screen text"
+        self.after_keys = None  # the screen after a key press, if it changes
+        self.on_exit_request = None
+        self.on_kill = None
+
+    def alive(self):
+        return self.is_alive and not self.killed
+
+    def exited(self):
+        return not self.process_running or not self.is_alive
+
+    def request_exit(self):
+        if not self.alive():
+            raise RuntimeError("tmux send-keys failed: can't find session")
+        self.exit_requests += 1
+        if self.on_exit_request is not None:
+            self.on_exit_request()
+        else:
+            self.process_running = self.is_alive = False
+
+    def send_reply(self, text):
+        if not self.alive():
+            raise RuntimeError("tmux send-keys failed: can't find session")
+        self.replies.append(text)
+
+    def press(self, *keys):
+        if not self.alive():
+            raise RuntimeError("tmux send-keys failed: can't find session")
+        self.keys.append(keys)
+        if self.after_keys is not None:
+            self.screen = self.after_keys
+
+    def capture(self):
+        return self.screen
+
+    def kill(self):
+        self.killed = True
+        if self.on_kill is not None:
+            self.on_kill()
+        else:
+            self.process_running = False
+
+
+TRUST_SCREEN = """ Accessing workspace:
+ /data/checkouts/r1
+ Quick safety check: Is this a project you created or one you trust?
+ Claude Code'll be able to read, edit, and execute files here.
+ {no}No, exit
+ {yes}Yes, I trust this folder
+ enter to confirm · esc to cancel
+"""
+
+
+class FakeClock:
+    def __init__(self):
+        self.start = self.now = float(int(time.time()))
+        self.actions: list[tuple[float, object]] = []
+
+    def __call__(self):
+        return self.now
+
+    def at(self, seconds, action):
+        self.actions.append((self.start + seconds, action))
+
+    def every(self, seconds, until, action):
+        for t in range(seconds, until + 1, seconds):
+            self.at(t, action)
+
+    def sleep(self, seconds):
+        self.now += seconds
+        due = sorted((a for a in self.actions if a[0] <= self.now), key=lambda a: a[0])
+        for item in due:
+            self.actions.remove(item)
+            item[1]()
+
+
+@pytest.fixture
+def run(tmp_path):
+    clock = FakeClock()
+    target = RunTarget(
+        run_id="r1",
+        architecture="c-team-generalists",
+        run_dir=tmp_path / "data" / "runs" / "r1",
+        checkout=tmp_path / "data" / "checkouts" / "r1",
+        config_dir=tmp_path / "login",
+    )
+    target.run_dir.mkdir(parents=True)
+    target.checkout.mkdir(parents=True)
+    events.append(target.run_dir, {"kind": "session", "session_id": "s-lead", "transcript_path": None}, now=clock.now)
+    slug = target.config_dir / "projects" / project_slug(target.checkout)
+
+    class Run:
+        pass
+
+    r = Run()
+    r.target, r.home, r.clock, r.session, r.slug = target, tmp_path / "home", clock, FakeSession(), slug
+
+    def watch(**kw):
+        options = dict(started_at=clock.start, poll_seconds=5, stuck_minutes=45, startup_minutes=5, idle_minutes=3, settle_seconds=10)
+        options.update(kw)
+        return watch_run(r.target, r.session, clock=clock, sleep=clock.sleep, home=r.home, **options)
+
+    def write_result(data=GOOD):
+        path = target.run_dir / "result.json"
+        path.write_text(data if isinstance(data, str) else json.dumps(data))
+        os.utime(path, (clock.now, clock.now))  # written now, on the fake clock
+
+    def stop(session="s-lead"):
+        events.append(target.run_dir, {"kind": "stop", "session_id": session}, now=clock.now)
+
+    def active(session="s-lead"):
+        events.touch_activity(target.run_dir, session)
+        os.utime(target.run_dir / "activity" / session, (clock.now, clock.now))
+
+    def grow(name="s-mate.jsonl"):
+        path = slug / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as f:
+            f.write("{}\n")
+        os.utime(path, (clock.now, clock.now))
+
+    r.watch, r.write_result, r.stop, r.active, r.grow = watch, write_result, stop, active, grow
+    r.status = lambda: json.loads((target.run_dir / "status.json").read_text())
+    r.metrics = lambda: json.loads((target.run_dir / "metrics.json").read_text())
+    r.elapsed = lambda: clock.now - clock.start
+    return r
+
+
+def kinds(run_dir):
+    return [e["kind"] for e in events.read(run_dir)]
+
+
+def interruptions(run_dir):
+    return [e for e in events.read(run_dir) if e["kind"] == "interruption"]
+
+
+# --- the result ends the run -------------------------------------------------------------
+
+
+def test_a_valid_result_finishes_the_run(run):
+    run.clock.at(60, lambda: (run.target.run_dir / "review.md").write_text("# Review\n"))
+    run.clock.at(60, run.write_result)
+
+    status = run.watch()
+
+    assert status["status"] == "done"
+    assert run.session.killed
+    assert not run.target.checkout.exists()
+    assert run.status()["status"] == "done"
+    assert run.status()["review_md"] is True
+    assert run.metrics()["wall_clock_seconds"] == 60
+    assert run.metrics()["architecture"] == "c-team-generalists"
+    assert run.metrics()["interruptions"] == 0
+    assert run.metrics()["team_degenerate"] is True  # a team run whose lead heard from no teammate
+    assert json.loads((run.target.run_dir / "result.json").read_text())["architecture"] == "c-team-generalists"
+
+
+def test_the_run_s_transcripts_are_copied_into_the_run_dir(run):
+    shutil.copytree(FIXTURES, run.slug)
+    run.write_result()
+
+    run.watch()
+
+    root = run.target.run_dir / "transcripts"
+    copied = sorted(p.relative_to(root).as_posix() for p in root.rglob("*.jsonl"))
+    assert copied == ["s-lead.jsonl", "s-lead/subagents/agent-a1.jsonl", "s-mate.jsonl"]
+    assert run.metrics()["tokens"]["output_tokens"] == 60
+
+
+def test_a_result_that_breaks_the_schema_is_invalid_output_after_a_short_wait(run):
+    run.write_result({"task_id": "t1"})
+
+    status = run.watch()
+
+    assert status["status"] == "invalid-output"
+    assert any("findings" in e for e in status["errors"])
+    assert run.elapsed() >= 10
+    assert run.session.killed
+    assert not run.target.checkout.exists()
+
+
+def test_a_result_fixed_within_the_wait_is_accepted(run):
+    run.write_result('{"task_id": ')
+    run.clock.at(5, run.write_result)
+
+    assert run.watch()["status"] == "done"
+
+
+# --- R2: a lead that stopped and sits waiting --------------------------------------------
+
+
+def test_a_stop_with_every_transcript_quiet_gets_one_typed_reply(run):
+    run.clock.at(30, run.stop)
+    run.clock.at(30 + 3 * 60 + 30, run.write_result)
+
+    status = run.watch()
+
+    assert status["status"] == "done"
+    assert run.session.replies == [AUTO_REPLY]
+    [event] = interruptions(run.target.run_dir)
+    assert event["source"] == "stop"
+    assert event["ts"] - run.clock.start == pytest.approx(30 + 180, abs=5)
+    assert run.metrics()["interruptions"] == 1
+
+
+def test_a_stop_while_teammates_keep_working_is_not_an_interruption(run):
+    run.clock.at(30, run.stop)  # the lead waits for its teammates
+    run.clock.every(60, 900, run.grow)  # a teammate's transcript keeps growing for 15 minutes
+    run.clock.at(960, run.write_result)
+
+    status = run.watch()
+
+    assert status["status"] == "done"
+    assert run.session.replies == []
+    assert interruptions(run.target.run_dir) == []
+
+
+def test_teammates_finishing_and_going_quiet_starts_the_wait(run):
+    run.clock.at(30, run.stop)
+    run.clock.every(60, 600, run.grow)
+    run.clock.at(1200, run.write_result)
+
+    run.watch()
+
+    [event] = interruptions(run.target.run_dir)
+    assert event["ts"] - run.clock.start == pytest.approx(600 + 180, abs=5)
+
+
+def test_a_lead_that_went_back_to_work_after_its_stop_is_not_waiting(run):
+    run.clock.at(30, run.stop)
+    run.clock.at(90, run.active)  # a teammate reported back; the lead started a long test run
+    run.clock.at(900, run.write_result)
+
+    run.watch()
+
+    assert run.session.replies == []
+    assert interruptions(run.target.run_dir) == []
+
+
+def test_waiting_a_second_time_marks_the_run_stuck(run):
+    run.clock.at(30, run.stop)
+    run.clock.at(240, run.active)  # the typed reply landed and the lead went on
+    run.clock.at(300, run.stop)  # then it stopped again with no result
+
+    status = run.watch()
+
+    assert status["status"] == "stuck"
+    assert run.session.replies == [AUTO_REPLY]
+    assert kinds(run.target.run_dir)[-1] == "stuck"
+    assert run.elapsed() == pytest.approx(300 + 180, abs=5)
+
+
+def test_a_reply_that_changes_nothing_marks_the_run_stuck(run):
+    run.clock.at(30, run.stop)
+
+    status = run.watch()
+
+    assert status["status"] == "stuck"
+    assert run.session.replies == [AUTO_REPLY]
+    assert run.elapsed() == pytest.approx(30 + 180 + 180, abs=10)
+
+
+def test_a_question_and_a_later_wait_share_one_count(run):
+    events.append(run.target.run_dir, {"kind": "interruption", "source": "ask"}, now=run.clock.now)
+    run.clock.at(30, run.stop)
+
+    status = run.watch()
+
+    assert status["status"] == "stuck"
+    assert run.session.replies == []
+
+
+# --- other ends --------------------------------------------------------------------------
+
+
+def test_a_stuck_event_closes_the_run_and_keeps_partial_transcripts(run):
+    shutil.copytree(FIXTURES, run.slug)
+    run.clock.at(300, lambda: events.append(run.target.run_dir, {"kind": "stuck", "source": "ask"}))
+
+    status = run.watch()
+
+    assert status["status"] == "stuck"
+    assert run.session.killed
+    assert (run.target.run_dir / "transcripts" / "s-lead.jsonl").exists()
+    assert (run.target.run_dir / "pane.txt").read_text() == "screen text"
+    assert run.metrics()["stuck"] is True
+
+
+def test_the_time_limit_marks_the_run_stuck(run):
+    run.clock.every(60, 3600, run.grow)  # busy all along, never a result
+
+    status = run.watch(stuck_minutes=45)
+
+    assert status["status"] == "stuck"
+    assert run.elapsed() == pytest.approx(45 * 60, abs=5)
+    last = events.read(run.target.run_dir)[-1]
+    assert (last["kind"], last["source"]) == ("stuck", "time-limit")
+
+
+def test_a_session_that_ends_without_a_result_failed(run):
+    run.clock.at(20, lambda: setattr(run.session, "is_alive", False))
+
+    status = run.watch()
+
+    assert status["status"] == "failed"
+    assert "without a result" in status["reason"]
+
+
+def test_a_session_that_ends_right_after_writing_its_result_is_done(run):
+    def finish():
+        run.write_result()
+        run.session.is_alive = False
+
+    run.clock.at(20, finish)
+
+    assert run.watch()["status"] == "done"
+
+
+def test_a_session_that_ends_leaving_a_broken_result_is_invalid_output_at_once(run):
+    def finish():
+        run.write_result({"task_id": "t1"})
+        run.session.is_alive = False
+
+    run.clock.at(20, finish)
+
+    assert run.watch()["status"] == "invalid-output"
+    assert run.elapsed() < 30
+
+
+def test_no_hook_activity_after_launch_is_a_failed_launch(run):
+    (run.target.run_dir / "events.jsonl").unlink()
+
+    status = run.watch(startup_minutes=5)
+
+    assert status["status"] == "failed"
+    assert "startup" in status["reason"]
+    assert run.elapsed() == pytest.approx(300, abs=5)
+    assert (run.target.run_dir / "pane.txt").exists()
+
+
+def test_team_state_is_found_by_the_lead_session_and_removed_from_both_roots(run):
+    """Claude Code names the team `session-<first 8 of the lead's session id>`."""
+    events.append(run.target.run_dir, {"kind": "session", "session_id": "4b404a83-1111-2222"})
+    leftovers = [
+        run.target.config_dir / "teams" / "session-4b404a83",
+        run.target.config_dir / "tasks" / "session-4b404a83",
+        run.home / ".claude" / "teams" / "session-4b404a83",
+        run.home / ".claude" / "tasks" / "session-s-lead",
+    ]
+    keep = [run.target.config_dir / "teams" / "session-0000aaaa", run.home / ".claude" / "teams" / "someone-else"]
+    for d in [*leftovers, *keep]:
+        d.mkdir(parents=True)
+    run.write_result()
+
+    run.watch()
+
+    assert [d for d in leftovers if d.exists()] == []
+    assert all(d.exists() for d in keep)
+
+
+def test_the_runs_own_project_folder_is_deleted_once_its_transcripts_are_copied(run):
+    shutil.copytree(FIXTURES, run.slug)
+    (run.slug / "memory").mkdir()
+    other = run.slug.parent / "-some-other-project"
+    other.mkdir()
+    run.write_result()
+
+    run.watch()
+
+    assert not run.slug.exists()
+    assert other.exists()
+    assert (run.target.run_dir / "transcripts" / "s-lead" / "subagents" / "agent-a1.jsonl").exists()
+
+
+# --- startup: the folder trust dialog ------------------------------------------------------
+
+
+@pytest.mark.parametrize("cursor_on, keys", [("no", ("Down", "Enter")), ("yes", ("Enter",))])
+def test_the_folder_trust_dialog_is_accepted_and_logged_but_not_counted(run, cursor_on, keys):
+    (run.target.run_dir / "events.jsonl").unlink()  # no hook has fired: the dialog holds the session
+    run.session.screen = TRUST_SCREEN.format(no="❯ " if cursor_on == "no" else "  ", yes="❯ " if cursor_on == "yes" else "  ")
+    run.session.after_keys = "Claude Code is working"
+    run.clock.at(40, lambda: events.append(run.target.run_dir, {"kind": "session", "session_id": "s-lead"}))
+    run.clock.at(60, run.write_result)
+    run.clock.at(60, run.stop)  # the lead's turn ends with the result
+
+    status = run.watch()
+
+    assert status["status"] == "done"
+    assert run.session.keys == [keys]
+    [dialog] = [e for e in events.read(run.target.run_dir) if e["kind"] == "startup-dialog"]
+    assert dialog["dialog"] == "trust" and dialog["keys"] == list(keys)
+    assert run.metrics()["interruptions"] == 0
+    assert run.elapsed() == pytest.approx(60, abs=5)
+
+
+def test_a_screen_without_the_dialog_gets_no_keys(run):
+    run.clock.at(60, run.write_result)
+
+    run.watch()
+
+    assert run.session.keys == []
+
+
+def test_a_trust_dialog_that_will_not_go_away_still_fails_the_launch_at_the_startup_limit(run):
+    (run.target.run_dir / "events.jsonl").unlink()
+    run.session.screen = TRUST_SCREEN.format(no="❯ ", yes="  ")
+
+    status = run.watch(startup_minutes=5)
+
+    assert status["status"] == "failed"
+    assert "startup" in status["reason"]
+    assert 1 <= len(run.session.keys) <= 90 // 15 + 1  # retried now and then, only in the first 90 s
+    assert run.elapsed() == pytest.approx(300, abs=5)
+
+
+# --- permission and input prompts ------------------------------------------------------------
+
+
+def notify(run, kind="prompt"):
+    return lambda: events.append(run.target.run_dir, {"kind": "notification", "type": kind, "session_id": "s-lead"}, now=run.clock.now)
+
+
+def test_a_prompt_is_dismissed_answered_and_counted_once(run):
+    run.clock.at(30, notify(run))
+    run.clock.at(90, run.write_result)
+
+    status = run.watch()
+
+    assert status["status"] == "done"
+    assert run.session.keys == [("Escape",)]
+    assert run.session.replies == [AUTO_REPLY]
+    [event] = interruptions(run.target.run_dir)
+    assert event["source"] == "prompt"
+    assert run.metrics()["interruptions"] == 1
+
+
+def test_a_second_prompt_marks_the_run_stuck(run):
+    run.clock.at(30, notify(run))
+    run.clock.at(60, notify(run))
+
+    status = run.watch()
+
+    assert status["status"] == "stuck"
+    assert run.session.replies == [AUTO_REPLY]
+    assert run.elapsed() == pytest.approx(60, abs=5)
+
+
+def test_a_prompt_after_a_question_marks_the_run_stuck(run):
+    events.append(run.target.run_dir, {"kind": "interruption", "source": "ask"}, now=run.clock.now)
+    run.clock.at(30, notify(run))
+
+    assert run.watch()["status"] == "stuck"
+    assert run.session.replies == []
+    assert run.elapsed() == pytest.approx(30, abs=5)
+
+
+def test_an_idle_notification_is_only_recorded(run):
+    run.clock.at(30, notify(run, "idle"))
+    run.clock.at(90, run.write_result)
+
+    assert run.watch()["status"] == "done"
+    assert run.session.keys == [] and run.session.replies == []
+
+
+def test_a_reply_to_a_session_that_just_ended_does_not_raise(run):
+    run.clock.at(30, run.stop)
+    run.clock.at(210, lambda: setattr(run.session, "is_alive", False))  # dies as the wait runs out
+
+    status = run.watch()
+
+    assert status["status"] == "failed"
+    assert run.session.replies == []
+
+
+
+# --- the finish: let claude exit before copying and deleting ---------------------------------
+
+
+def late_message(run, message_id="msg_99", output_tokens=40):
+    """Claude Code writes its closing message after result.json, on its way out."""
+    line = json.dumps({"type": "assistant", "sessionId": "s-lead",
+                       "message": {"id": message_id, "model": "claude-opus-5-5", "usage": {"output_tokens": output_tokens}}})
+    with open(run.slug / "s-lead.jsonl", "a") as f:
+        f.write(line + "\n")
+    os.utime(run.slug / "s-lead.jsonl", (run.clock.now, run.clock.now))
+
+
+def later(run, seconds, action):
+    run.clock.at(run.clock.now - run.clock.start + seconds, action)
+
+
+def exit_times(run) -> list[float]:
+    """Record when /exit is typed; the session then ends at once."""
+    times: list[float] = []
+
+    def on_exit():
+        times.append(run.elapsed())
+        run.session.process_running = run.session.is_alive = False
+
+    run.session.on_exit_request = on_exit
+    return times
+
+
+def test_exit_is_typed_only_after_the_leads_turn_has_ended(run):
+    """Smoke 3: /exit typed while the lead was still writing its closing message cut it."""
+    shutil.copytree(FIXTURES, run.slug)
+    run.clock.at(30, run.write_result)
+    run.clock.at(42, lambda: late_message(run))  # the closing message lands 12 s after result.json
+    run.clock.at(42, run.stop)  # then the turn ends
+    typed = exit_times(run)
+
+    status = run.watch()
+
+    assert status["status"] == "done"
+    assert typed == [pytest.approx(42, abs=1)]
+    assert run.metrics()["tokens"]["output_tokens"] == 60 + 40
+    assert run.metrics()["wall_clock_seconds"] == 30  # launch to result; the exit wait is not the run's
+    assert not run.slug.exists()
+
+
+def test_a_stop_from_before_the_result_does_not_count_as_the_turn_ending(run):
+    run.clock.at(10, run.stop)  # the lead waited for teammates earlier
+    run.clock.at(30, run.write_result)
+    run.clock.at(45, run.stop)
+    typed = exit_times(run)
+
+    run.watch()
+
+    assert typed == [pytest.approx(45, abs=1)]
+
+
+def test_with_no_stop_exit_is_typed_once_the_transcripts_are_quiet(run):
+    shutil.copytree(FIXTURES, run.slug)
+    run.write_result()
+    typed = exit_times(run)
+
+    run.watch()
+
+    assert typed == [pytest.approx(30, abs=2)]  # 30 s with no transcript growth
+
+
+def test_a_session_that_ignores_exit_is_closed_once_its_transcripts_are_quiet(run):
+    shutil.copytree(FIXTURES, run.slug)
+    run.write_result()
+    run.clock.at(2, run.stop)
+    run.session.on_exit_request = lambda: None
+
+    run.watch(poll_seconds=5)
+
+    assert run.session.exit_requests == 1 and run.session.killed
+    assert run.elapsed() == pytest.approx(2 + 2 * 5, abs=2)
+
+
+def test_the_exit_wait_stops_at_sixty_seconds(run):
+    run.write_result()
+    run.session.on_exit_request = lambda: None
+    run.clock.every(2, 600, run.grow)  # something keeps writing
+
+    run.watch()
+
+    assert run.session.killed
+    assert run.elapsed() == pytest.approx(60, abs=3)
+
+
+def test_a_killed_session_is_given_time_to_write_before_its_transcripts_are_copied(run):
+    shutil.copytree(FIXTURES, run.slug)
+    run.clock.at(300, lambda: events.append(run.target.run_dir, {"kind": "stuck", "source": "ask"}))
+
+    def dies_slowly():
+        later(run, 1, lambda: late_message(run, "msg_98", 5))
+        later(run, 2, lambda: setattr(run.session, "process_running", False))
+
+    run.session.on_kill = dies_slowly
+
+    status = run.watch()
+
+    assert status["status"] == "stuck"
+    assert run.session.exit_requests == 0  # no result: nothing to finish politely
+    assert run.metrics()["tokens"]["output_tokens"] == 60 + 5
+    assert not run.slug.exists()
+
+
+def test_the_empty_teams_folder_the_run_leaves_is_removed_but_only_for_its_own_team(run):
+    events.append(run.target.run_dir, {"kind": "session", "session_id": "4b404a83-1111-2222"})
+    (run.target.config_dir / "teams" / "session-4b404a83").mkdir(parents=True)
+    (run.target.config_dir / "tasks" / "session-4b404a83").mkdir(parents=True)
+    (run.target.config_dir / "tasks" / "older-list").mkdir()
+    (run.home / ".claude" / "teams").mkdir(parents=True)  # empty, but not this run's doing
+    run.write_result()
+
+    run.watch()
+
+    assert not (run.target.config_dir / "teams").exists()
+    assert sorted(p.name for p in (run.target.config_dir / "tasks").iterdir()) == ["older-list"]
+    assert (run.home / ".claude" / "teams").is_dir()
+
+
+
+def test_empty_teams_and_tasks_folders_on_the_login_are_removed_even_when_the_team_was_already_gone(run):
+    """Smoke 3: Claude Code removed the team itself and left an empty teams/ behind."""
+    (run.target.config_dir / "teams").mkdir(parents=True)
+    (run.target.config_dir / "tasks").mkdir()
+    run.write_result()
+
+    run.watch()
+
+    assert not (run.target.config_dir / "teams").exists()
+    assert not (run.target.config_dir / "tasks").exists()
+
+
+def test_teams_and_tasks_folders_with_anything_in_them_are_kept(run):
+    for kept in (run.target.config_dir / "teams" / "someone-elses-team", run.target.config_dir / "tasks" / "older-list"):
+        kept.mkdir(parents=True)
+    (run.target.config_dir / "teams" / "notes.txt").write_text("x")
+    run.write_result()
+
+    run.watch()
+
+    assert (run.target.config_dir / "teams" / "someone-elses-team").is_dir()
+    assert (run.target.config_dir / "teams" / "notes.txt").exists()
+    assert (run.target.config_dir / "tasks" / "older-list").is_dir()

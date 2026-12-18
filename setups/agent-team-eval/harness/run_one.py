@@ -1,0 +1,105 @@
+"""`run-one`: run one architecture on one task, start to finish, in the foreground.
+
+It checks the login may see the task, makes the checkout and run dir, starts the session
+in tmux, watches it until it ends, and prints where the run dir is. Use it for a smoke test
+before a round; the nightly loop uses the same steps.
+"""
+
+from __future__ import annotations
+
+import argparse
+import secrets
+import sys
+from pathlib import Path
+
+from harness.boundary import BoundaryError
+from harness.checkout import CheckoutError
+from harness.config import Config
+from harness.tasks import TaskError, load_task_file
+from harness.launch import (
+    BriefError,
+    Tmux,
+    TmuxSession,
+    attach_command,
+    build_plan,
+    prepare_run,
+    start_run,
+    write_status,
+)
+from harness.watch import watch_run
+
+ARCHITECTURES_DIR = Path(__file__).resolve().parent.parent / "architectures"
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--task", required=True, help="path to a task.json")
+    parser.add_argument("--architecture", required=True, help="architecture dir name, such as a-solo")
+    parser.add_argument("--login", required=True, help="a login name from the config")
+    parser.add_argument("--run-id", help="default: r-<8 random hex digits>")
+    parser.add_argument("--architectures-dir", default=str(ARCHITECTURES_DIR), help=argparse.SUPPRESS)
+    parser.add_argument("--tmux-socket", help="run on a separate tmux server (tmux -L NAME); default: config tmux_socket")
+    parser.add_argument("--poll-seconds", type=float, help="how often the watcher checks the run dir; default: config poll_seconds")
+    parser.add_argument("--round-id", help="the round this run belongs to, written into status.json (the nightly loop sets it)")
+
+
+def run(config: Config, args: argparse.Namespace) -> int:
+    login = config.logins.get(args.login)
+    if login is None:
+        return _refuse(f"no login {args.login!r} in {config.path}; logins: {', '.join(config.logins) or 'none'}")
+    try:
+        task = load_task_file(args.task)
+    except (OSError, ValueError, TaskError) as exc:
+        return _refuse(f"cannot read task {args.task}: {exc}")
+    architecture_dir = Path(args.architectures_dir) / args.architecture
+    if not architecture_dir.is_dir():
+        return _refuse(f"no architecture {args.architecture!r} in {args.architectures_dir}")
+    run_id = args.run_id or new_run_id()
+
+    try:
+        plan = build_plan(config, login, task, architecture_dir, run_id)
+    except (BoundaryError, BriefError, ValueError) as exc:
+        return _refuse(str(exc))
+    socket = args.tmux_socket or config.tmux_socket
+    poll_seconds = args.poll_seconds if args.poll_seconds is not None else config.poll_seconds
+    try:
+        prepare_run(plan)
+        if args.round_id:
+            write_status(plan.run_dir, round_id=args.round_id)
+    except (CheckoutError, FileExistsError) as exc:
+        if plan.run_dir.is_dir() and not isinstance(exc, FileExistsError):
+            write_status(plan.run_dir, run_id=run_id, status="failed", reason=f"could not prepare: {exc}")
+        print(f"run {run_id}: could not prepare: {exc}", file=sys.stderr)
+        return 1
+
+    tmux = Tmux(socket)
+    try:
+        started_at = start_run(plan, tmux)
+    except RuntimeError as exc:
+        write_status(plan.run_dir, status="failed", reason=f"launch failed: {exc}")
+        print(f"run {run_id}: launch failed: {exc}", file=sys.stderr)
+        return 1
+    attach = attach_command(socket, plan.session)
+    print(f"run {run_id}: {plan.architecture} on task {task.id}, login {login.name}. Watch it: {attach}", flush=True)
+
+    status = watch_run(
+        plan,
+        TmuxSession(tmux, plan.session),
+        started_at=started_at,
+        poll_seconds=poll_seconds,
+        stuck_minutes=config.stuck_minutes,
+        idle_minutes=config.idle_minutes,
+    )
+    detail = status.get("reason") or "; ".join(status.get("errors", [])[:3])
+    print(f"run {run_id}: {status['status']}{': ' + detail if detail else ''}")
+    print(f"run dir: {plan.run_dir}")
+    return 0 if status["status"] == "done" else 1
+
+
+def new_run_id() -> str:
+    """An opaque run id. The architecture never appears in a path or name a run can see."""
+    return f"r-{secrets.token_hex(4)}"
+
+
+def _refuse(message: str) -> int:
+    print(f"run-one: refused: {message}", file=sys.stderr)
+    return 2

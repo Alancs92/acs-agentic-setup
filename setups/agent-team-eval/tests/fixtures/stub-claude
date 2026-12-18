@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""A stand-in for the claude binary in launch tests. No model, no network.
+
+It does what a run's session would do, in miniature:
+  - saves the argv, cwd, a few environment variables, the names of all of them, and the
+    teammate files it sees to
+    $ATE_RUN_DIR/stub-seen.json;
+  - runs the hook commands from the --settings file the way Claude Code would (a prompt
+    submit, a blocked `git push`, one AskUserQuestion) and the status line command;
+  - writes a transcript under $CLAUDE_CONFIG_DIR/projects/<slug of cwd>/: a lead session
+    with a message written twice, a subagent file, and a teammate session;
+  - writes review.md, then result.json for the task id named in the prompt (TASK_ID=...,
+    or the `"task_id": "..."` line of a real brief's result contract), and fires the Stop hook;
+  - then waits, like an interactive session, until the harness kills it or types
+    `/exit`; on `/exit` it writes one more message (msg-4, 9 output tokens) and quits.
+
+If $CLAUDE_CONFIG_DIR/stub-trust exists, it first shows the folder trust dialog, with
+"No, exit" chosen, and reads keys until Enter, like Claude Code. On "No" it exits 1. Its
+choice goes to $ATE_RUN_DIR/stub-trust.json.
+
+What a run finds can be set per test: if $CLAUDE_CONFIG_DIR/stub-plan.json exists, it maps
+the number of teammate files the run sees in .claude/agents/ (as a string) to
+{"findings": [...], "ask": true|false}. `ask` false skips the AskUserQuestion call. With no
+plan file, a run finds nothing and asks once.
+
+Headless (`-p ... --output-format json`), it is the judge's model: it reads the judge input
+on stdin, appends it to $CLAUDE_CONFIG_DIR/stub-judge-inputs.jsonl, and answers `matched`
+for a finding whose title is a known finding's title, `valid-extra` for a title starting
+"Extra:", and `invalid` for any other. Any other headless call (the quota probe) fails.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+argv = sys.argv[1:]
+
+if "-p" in argv:
+    if "--output-format" not in argv or argv[argv.index("--output-format") + 1] != "json":
+        print("stub-claude: only the judge's headless call is stubbed", file=sys.stderr)
+        sys.exit(1)
+    judge_input = json.loads(sys.stdin.read())
+    with (Path(os.environ["CLAUDE_CONFIG_DIR"]) / "stub-judge-inputs.jsonl").open("a") as log:
+        log.write(json.dumps(judge_input) + "\n")
+    known = {k["title"].lower(): k["id"] for k in judge_input["known_answer"]}
+    verdicts = []
+    for item in judge_input["findings"]:
+        title = str(item.get("title") or "")
+        if title.lower() in known:
+            verdicts.append({"finding": item["id"], "verdict": "matched", "known_id": known[title.lower()], "reason": "same problem"})
+        elif title.startswith("Extra:"):
+            verdicts.append({"finding": item["id"], "verdict": "valid-extra", "reason": "real, not in the known answer"})
+        else:
+            verdicts.append({"finding": item["id"], "verdict": "invalid", "reason": "not a problem"})
+    print(json.dumps({"type": "result", "is_error": False, "result": json.dumps({"verdicts": verdicts})}))
+    sys.exit(0)
+
+run_dir = Path(os.environ["ATE_RUN_DIR"])
+cwd = os.getcwd()
+config_dir = Path(os.environ["CLAUDE_CONFIG_DIR"])
+
+if (config_dir / "stub-trust").exists():
+    import termios
+    import tty
+
+    print(" Accessing workspace:\n " + cwd + "\n Quick safety check: Is this a project you created or one you trust?")
+    print(" \u276f No, exit\n   Yes, I trust this folder\n enter to confirm \u00b7 esc to cancel", flush=True)
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    tty.setraw(fd)
+    choice = "no"
+    try:
+        while True:
+            chunk = os.read(fd, 32)
+            if b"\x1b[B" in chunk or b"\x1bOB" in chunk:
+                choice = "yes"
+            if b"\x1b[A" in chunk or b"\x1bOA" in chunk:
+                choice = "no"
+            if b"\r" in chunk or b"\n" in chunk or not chunk:
+                break
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+    (run_dir / "stub-trust.json").write_text(json.dumps({"choice": choice}))
+    if choice != "yes":
+        sys.exit(1)
+    print("\x1b[2J\x1b[H(trusted)", flush=True)
+watched = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDECODE")
+(run_dir / "stub-seen.json").write_text(
+    json.dumps(
+        {
+            "argv": argv,
+            "cwd": cwd,
+            "env": {name: os.environ.get(name) for name in watched},
+            "env_names": sorted(os.environ),
+            "agents": sorted(p.name for p in Path(cwd, ".claude", "agents").glob("*.md")),
+        }
+    )
+)
+
+project = config_dir / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(Path(cwd).resolve()))
+lead_transcript = project / "s-lead.jsonl"
+settings = json.loads(Path(argv[argv.index("--settings") + 1]).read_text())
+teammates = len(list(Path(cwd, ".claude", "agents").glob("*.md")))
+plan_file = config_dir / "stub-plan.json"
+plan = json.loads(plan_file.read_text()).get(str(teammates), {}) if plan_file.is_file() else {}
+
+
+def fire(event, matcher, **fields):
+    payload = {"session_id": "s-lead", "transcript_path": str(lead_transcript), "cwd": cwd, "hook_event_name": event, **fields}
+    for group in settings["hooks"][event]:
+        if group.get("matcher") == matcher:
+            for hook in group["hooks"]:
+                subprocess.run(hook["command"], shell=True, input=json.dumps(payload), text=True, capture_output=True)
+
+
+fire("UserPromptSubmit", None, prompt="(the brief)")
+fire("PreToolUse", "*", tool_name="Bash", tool_input={"command": "git push origin review"})
+if plan.get("ask", True):
+    fire("PreToolUse", "AskUserQuestion", tool_name="AskUserQuestion", tool_input={"questions": []})
+subprocess.run(
+    settings["statusLine"]["command"],
+    shell=True,
+    text=True,
+    capture_output=True,
+    input=json.dumps({"session_id": "s-lead", "rate_limits": {"five_hour": {"used_percentage": 12, "resets_at": 1}}}),
+)
+
+
+def assistant(session, message_id, output_tokens):
+    usage = {"input_tokens": 1, "output_tokens": output_tokens, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+    return json.dumps({"type": "assistant", "sessionId": session, "message": {"id": message_id, "model": "stub", "usage": usage}}) + "\n"
+
+
+(project / "s-lead" / "subagents").mkdir(parents=True, exist_ok=True)
+lead_transcript.write_text(assistant("s-lead", "msg-1", 50) * 2)
+(project / "s-lead" / "subagents" / "agent-1.jsonl").write_text(assistant("s-lead", "msg-2", 7))
+(project / "s-mate.jsonl").write_text(assistant("s-mate", "msg-3", 3))
+
+named = re.search(r"TASK_ID=(\S+)", argv[-1]) or re.search(r'"task_id":\s*"([^"]+)"', argv[-1])
+task_id = named.group(1)
+findings = plan.get("findings", [])
+(run_dir / "review.md").write_text("# Review\n\n" + ("".join(f"- {f['title']}\n" for f in findings) or "No findings.\n"))
+(run_dir / "result.json").write_text(
+    json.dumps({"task_id": task_id, "findings": findings, "assumptions": ["Asked once; no one answered."], "summary": "Stub review."})
+)
+fire("Stop", None, stop_hook_active=False)  # the turn ends after the result, as in a real session
+
+# Like an interactive session, wait for input until the harness ends it. `/exit` writes a
+# closing message (msg-4) first, as Claude Code writes its last message on the way out.
+import select
+
+deadline = time.time() + 60
+while time.time() < deadline:
+    ready, _, _ = select.select([sys.stdin], [], [], max(0.0, deadline - time.time()))
+    if not ready:
+        break
+    line = sys.stdin.readline()
+    if not line:
+        time.sleep(deadline - time.time())
+        break
+    if line.strip() == "/exit":
+        time.sleep(0.3)  # the closing message takes a moment
+        with lead_transcript.open("a") as transcript:
+            transcript.write(assistant("s-lead", "msg-4", 9))
+        sys.exit(0)

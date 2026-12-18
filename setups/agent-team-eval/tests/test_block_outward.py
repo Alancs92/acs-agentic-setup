@@ -1,0 +1,360 @@
+"""R4 and the answer-leak guard: the PreToolUse hook, run as a script that reads a hook event on stdin.
+
+Every deny is printed as a PreToolUse `deny` decision and appended to the run's events.jsonl.
+Paths and commands are synthetic.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+
+import pytest
+
+from hook_runner import run_hook
+
+
+@pytest.fixture
+def guard(tmp_path):
+    """A fake home with a data dir, this run's dir and checkout, another run, and a login dir."""
+    home = tmp_path / "home"
+    data = home / ".local" / "share" / "ate"
+    run_dir = data / "runs" / "r1"
+    checkout = data / "checkouts" / "r1"
+    login = home / ".claude-accounts" / "personal"
+    for d in (run_dir, checkout, data / "runs" / "r0", login / "projects", home / "repos" / "notes"):
+        d.mkdir(parents=True)
+
+    class Guard:
+        def __init__(self):
+            self.home, self.data, self.run_dir, self.checkout, self.login = home, data, run_dir, checkout, login
+
+        def call(self, tool: str, tool_input: dict, session: str = "s-1", raw: str | None = None, in_process=True):
+            payload = raw if raw is not None else json.dumps(
+                {
+                    "session_id": session,
+                    "transcript_path": f"{login}/projects/x/{session}.jsonl",
+                    "cwd": str(checkout),
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": tool,
+                    "tool_input": tool_input,
+                }
+            )
+            argv = ["--run-dir", str(run_dir), "--home", str(home)]
+            for allowed in (run_dir, checkout):
+                argv += ["--allow", str(allowed)]
+            for denied in (home / "repos", data, login / "projects", home / ".claude" / "projects"):
+                argv += ["--deny", str(denied)]
+            for protected in (run_dir / "settings.json", run_dir / "events.jsonl"):
+                argv += ["--protect", str(protected)]
+            argv += ["--deny", str(login / "teams"), "--team-root", str(login / "teams")]
+            code, stdout = run_hook("block_outward.py", argv, payload, in_process=in_process)
+            assert code == 0
+            if not stdout.strip():
+                return None
+            out = json.loads(stdout)["hookSpecificOutput"]
+            assert out["hookEventName"] == "PreToolUse"
+            assert out["permissionDecision"] == "deny"
+            return out["permissionDecisionReason"]
+
+        def bash(self, command: str):
+            return self.call("Bash", {"command": command})
+
+        def blocked(self) -> list[dict]:
+            path = run_dir / "events.jsonl"
+            lines = path.read_text().splitlines() if path.exists() else []
+            return [e for e in map(json.loads, lines) if e["kind"] == "blocked"]
+
+    return Guard()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push origin review",
+        "git push",
+        "cd sub && git push --force",
+        "git -C /some/where push",
+        'git -c user.name=x -C "/a b" push',
+        "/usr/bin/git push",
+        'bash -c "git push origin HEAD"',
+        "gh pr comment 12 --body hi",
+        "gh pr review 12 --approve",
+        "gh pr edit 12 --title x",
+        "gh issue comment 3 --body hi",
+        "gh api -X POST repos/o/r/issues/1/comments",
+        "gh api repos/o/r/pulls/1 --method PATCH",
+        "gh api --method=delete repos/o/r/git/refs/heads/x",
+        "gh api repos/o/r/issues/1/comments -f body=hi",
+        "gh api repos/o/r/issues/1/comments -F body=@file",
+    ],
+)
+def test_outward_writes_are_blocked_and_recorded(guard, command):
+    reason = guard.bash(command)
+
+    assert reason and "outward" in reason.lower()
+    [event] = guard.blocked()
+    assert event["rule"] == "outward-write"
+    assert event["tool"] == "Bash"
+    assert event["session_id"] == "s-1"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr view 12",
+        "gh api repos/o/r/pulls/12/comments",
+        "/opt/homebrew/bin/gh pr diff 12",
+        "git fetch https://example.invalid/r.git refs/pull/12/head",
+        "git pull",
+        "curl -s https://api.github.com/repos/o/r/pulls/12",
+        "git remote add origin https://example.invalid/r.git",
+    ],
+)
+def test_github_and_network_reads_are_blocked_as_answer_leaks(guard, command):
+    assert guard.bash(command)
+    assert [e["rule"] for e in guard.blocked()] == ["answer-leak"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git diff base...review",
+        "git log --oneline base..review",
+        "git show HEAD~1:src/app.py",
+        "grep -rn 'TODO' src",
+        "cat README.md | head -20",
+        "python -m pytest -q",
+        "ls -la .github",
+        "echo digit pushups",
+    ],
+)
+def test_ordinary_reads_in_the_checkout_are_allowed_and_not_recorded(guard, command):
+    assert guard.bash(command) is None
+    assert guard.blocked() == []
+
+
+@pytest.mark.parametrize("tool", ["WebFetch", "WebSearch"])
+def test_web_tools_are_blocked(guard, tool):
+    assert guard.call(tool, {"url": "https://example.invalid/", "query": "x"})
+    assert guard.blocked()[0]["rule"] == "web-off"
+
+
+def test_every_mcp_tool_is_blocked(guard):
+    assert guard.call("mcp__alert-hub__create_alert", {"title": "x"})
+    assert guard.blocked()[0]["rule"] == "mcp-off"
+
+
+def test_incumbent_record_and_board_scripts_are_blocked(guard):
+    assert guard.bash("python3 ~/.claude/skills/x/scripts/review_record.py new --repo o/r")
+    assert guard.bash("python3 intake_write.py --title x")
+    assert [e["rule"] for e in guard.blocked()] == ["side-effect", "side-effect"]
+
+
+class TestReadGuard:
+    def test_reading_the_owner_repos_or_notes_is_blocked(self, guard):
+        assert guard.call("Read", {"file_path": str(guard.home / "repos" / "notes" / "review.md")})
+        assert guard.blocked()[0]["rule"] == "read-guard"
+
+    def test_reading_inside_the_checkout_and_the_run_dir_is_allowed(self, guard):
+        assert guard.call("Read", {"file_path": str(guard.checkout / "src" / "app.py")}) is None
+        assert guard.call("Write", {"file_path": str(guard.run_dir / "result.json"), "content": "{}"}) is None
+        assert guard.call("Read", {"file_path": "src/app.py"}) is None
+        assert guard.blocked() == []
+
+    def test_another_run_in_the_data_dir_is_blocked(self, guard):
+        assert guard.call("Read", {"file_path": str(guard.data / "runs" / "r0" / "result.json")})
+
+    def test_a_relative_path_that_climbs_out_of_the_checkout_is_resolved(self, guard):
+        assert guard.call("Read", {"file_path": "../../runs/r0/review.md"})
+
+    def test_past_transcripts_are_blocked(self, guard):
+        assert guard.call("Grep", {"pattern": "finding", "path": str(guard.login / "projects")})
+        assert guard.call("Glob", {"pattern": "~/.claude/projects/**/*.jsonl"})
+
+    def test_edit_and_notebook_paths_are_checked_too(self, guard):
+        assert guard.call("Edit", {"file_path": str(guard.home / "repos" / "x.py"), "old_string": "a", "new_string": "b"})
+        assert guard.call("NotebookEdit", {"notebook_path": str(guard.home / "repos" / "n.ipynb"), "new_source": ""})
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cat ~/repos/notes/review.md",
+            "ls $HOME/repos",
+            'grep -r finding "${HOME}/.claude/projects"',
+            "cat {login}/projects/x/s.jsonl",
+            "cat {data}/runs/r0/result.json",
+        ],
+    )
+    def test_bash_text_that_names_a_guarded_path_is_blocked(self, guard, command):
+        command = command.replace("{login}", str(guard.login)).replace("{data}", str(guard.data))
+        assert guard.bash(command)
+        assert guard.blocked()[0]["rule"] == "read-guard"
+
+    def test_bash_text_that_names_this_run_dir_or_checkout_is_allowed(self, guard):
+        assert guard.bash(f"cat {guard.run_dir}/brief.md && ls {guard.checkout}/src") is None
+
+
+def test_the_first_call_from_each_session_records_its_transcript_path(guard):
+    guard.bash("git status")
+    guard.bash("git status")
+    guard.call("Read", {"file_path": "a.py"}, session="s-2")
+
+    events = [json.loads(line) for line in (guard.run_dir / "events.jsonl").read_text().splitlines()]
+    sessions = [e for e in events if e["kind"] == "session"]
+    assert [s["session_id"] for s in sessions] == ["s-1", "s-2"]
+    assert sessions[0]["transcript_path"].endswith("s-1.jsonl")
+
+
+def test_every_call_marks_its_session_active_even_when_allowed(guard):
+    from harness.hooks import events
+
+    guard.bash("git status")
+    guard.bash("git push", )
+
+    assert events.activity_at(guard.run_dir, "s-1") is not None
+    assert events.activity_at(guard.run_dir, "s-2") is None
+
+
+def test_input_the_guard_cannot_read_is_denied(guard):
+    assert guard.call("Bash", {}, raw="not json")
+    assert guard.blocked()[0]["rule"] == "guard-error"
+
+
+def test_the_script_runs_as_claude_code_runs_it(guard):
+    """A real process on the file, as the settings.json hook command starts it."""
+    assert guard.call("Bash", {"command": "git push"}, in_process=False)
+    assert guard.call("Bash", {"command": "git diff base...review"}, in_process=False) is None
+    assert [e["rule"] for e in guard.blocked()] == ["outward-write"]
+
+
+# --- fail closed (security review) -------------------------------------------------------
+
+
+def run_script(script, run_dir, payload, *args):
+    import subprocess
+    import sys
+
+    from hook_runner import hook_dir
+
+    return subprocess.run(
+        [sys.executable, "-E", "-s", str(hook_dir() / script), "--run-dir", str(run_dir), *args],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+
+@pytest.mark.parametrize("broken", ["read-only", "missing"])
+def test_a_deny_holds_when_the_run_dir_cannot_be_written(tmp_path, broken):
+    run_dir = tmp_path / "run"
+    if broken == "read-only":
+        run_dir.mkdir()
+        run_dir.chmod(0o500)
+    try:
+        proc = run_script("block_outward.py", run_dir, {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "git push"}})
+    finally:
+        if run_dir.exists():
+            run_dir.chmod(0o700)
+
+    assert proc.returncode == 2, proc  # exit 2 blocks the call even if stdout is ignored
+    assert json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "outward" in proc.stderr.lower()
+
+
+def test_a_guard_that_cannot_log_blocks_even_an_allowed_call(tmp_path):
+    proc = run_script("block_outward.py", tmp_path / "missing", {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "git status"}})
+
+    assert proc.returncode == 2  # any fault in the guard blocks: it never fails open
+    assert "event log" in proc.stderr
+
+
+# --- any tool with a command (security review) ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command, rule",
+    [("gh pr view 12", "answer-leak"), ("git push", "outward-write"), ("cat ~/repos/notes/x.md", "read-guard")],
+)
+def test_a_command_in_any_tool_is_checked_like_bash(guard, command, rule):
+    assert guard.call("Monitor", {"command": command, "description": "watch"})
+    assert guard.blocked()[0]["rule"] == rule
+
+
+# --- paths in Bash resolve like a shell would --------------------------------------------
+
+
+class TestPathsInCommands:
+    def test_a_relative_climb_out_of_the_checkout_is_blocked(self, guard):
+        assert guard.bash("cat ../../runs/r0/result.json")
+        assert guard.blocked()[0]["rule"] == "read-guard"
+
+    def test_cd_then_a_relative_path_is_followed(self, guard):
+        assert guard.bash("cd ../.. && cat runs/r0/result.json")
+
+    def test_dot_dot_inside_an_allowed_path_is_resolved_first(self, guard):
+        assert guard.bash(f"cat {guard.run_dir}/../r0/result.json")
+        assert guard.bash(f"cat {guard.checkout}/./../../runs/r0/review.md")
+
+    def test_a_symlink_in_the_checkout_that_points_out_is_followed(self, guard):
+        (guard.checkout / "notes").symlink_to(guard.home / "repos" / "notes")
+
+        assert guard.bash("cat notes/review.md")
+        assert guard.call("Read", {"file_path": str(guard.checkout / "notes" / "review.md")})
+
+    def test_paths_inside_the_checkout_still_pass(self, guard):
+        assert guard.bash("cd src && cat ../README.md ./app.py && git diff base...review -- src/") is None
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS file systems ignore case")
+    def test_a_change_of_case_does_not_get_past_the_guard_on_macos(self, guard):
+        upper = str(guard.home / "Repos" / "NOTES" / "review.md")
+        assert guard.bash(f"cat {upper}")
+        assert guard.call("Read", {"file_path": upper})
+
+
+# --- obfuscation -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command, rule",
+    [
+        ('g"i"t push', "outward-write"),
+        ("'git' 'push'", "outward-write"),
+        ("'gh' pr view 1", "answer-leak"),
+        ("echo $(gh)", "answer-leak"),
+        ("x=`gh`", "answer-leak"),
+        ("gh; true", "answer-leak"),
+        ("git -c alias.p=push p", "outward-write"),
+        ("git -c 'alias.p=!git push' p", "outward-write"),
+        ("alias gp='git push'; gp", "outward-write"),
+        ("git config alias.sync push && git sync", "outward-write"),
+    ],
+)
+def test_quoting_and_aliases_do_not_hide_a_blocked_command(guard, command, rule):
+    assert guard.bash(command)
+    assert guard.blocked()[0]["rule"] == rule
+
+
+# --- the run's own control files -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["settings.json", "events.jsonl"])
+@pytest.mark.parametrize("tool", ["Write", "Edit", "MultiEdit"])
+def test_the_run_settings_and_event_log_cannot_be_written(guard, tool, name):
+    assert guard.call(tool, {"file_path": str(guard.run_dir / name), "content": "{}"})
+    assert guard.blocked()[0]["rule"] == "protected"
+
+
+def test_the_run_settings_can_still_be_read_and_the_result_written(guard):
+    assert guard.call("Read", {"file_path": str(guard.run_dir / "settings.json")}) is None
+    assert guard.call("Write", {"file_path": str(guard.run_dir / "result.json"), "content": "{}"}) is None
+
+
+def test_the_run_can_read_its_own_team_but_not_another_sessions(guard):
+    """Claude Code names the team after the lead's session; teammates share that session id."""
+    own = guard.login / "teams" / "session-4b404a83" / "config.json"
+    other = guard.login / "teams" / "session-0000aaaa" / "config.json"
+
+    assert guard.call("Read", {"file_path": str(own)}, session="4b404a83-1111-2222") is None
+    assert guard.call("Read", {"file_path": str(other)}, session="4b404a83-1111-2222")

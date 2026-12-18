@@ -1,0 +1,389 @@
+"""Start one run: one architecture on one task, in its own checkout and detached tmux session (R1).
+
+Three steps, so tests and the round loop can stop after any of them:
+
+  build_plan   check the login may see the task (R5), render the architecture's brief, and
+               work out the command, environment and paths. No side effects.
+  prepare_run  make the run dir (brief.md, settings.json, mcp.json, result.schema.json,
+               launch.sh, status.json) and the checkout, and copy the architecture's
+               agents/*.md into the checkout's .claude/agents/.
+  start_run    start `sh <run dir>/launch.sh` in a detached tmux session `ate-<run-id>`.
+
+Every tmux call (runs and the nightly loop) goes through `Tmux`: a named server, `ate` by
+default (config `tmux_socket`), started with a clean environment, so the server itself
+never holds the caller's variables (such as CLAUDECODE from a parent Claude Code session).
+
+The command is the real claude binary (config `claude_bin`), never a PATH wrapper:
+
+  claude --mcp-config <run>/mcp.json --strict-mcp-config --settings <run>/settings.json
+         --model <model> --effort <effort> [--teammate-mode in-process]
+         --dangerously-skip-permissions "<brief>"
+
+started by `env -i`: the session gets an empty environment plus ENV_ALLOWLIST (taken from
+the harness's environment; TERM from the tmux pane), CLAUDE_CONFIG_DIR set to the login's
+dir, ATE_RUN_DIR, and CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 only for the team
+architectures. Nothing else gets through: no token or API key (CLAUDE_CODE_OAUTH_TOKEN,
+ANTHROPIC_*), no parent Claude Code session's markers (CLAUDECODE), no effort or model
+override. A tmux session would otherwise inherit the tmux server's environment.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Mapping
+
+from harness import boundary, settings
+from harness.checkout import make_checkout
+from harness.config import Config, Login
+from harness.jsonio import read_json, write_json
+from harness.metrics import project_slug
+from harness.tasks import Task
+from harness.result import SCHEMA_PATH
+
+TEAM_ARCHITECTURES = frozenset({"c-team-generalists", "d-team-specialists"})
+"""Architectures that run as a Claude Code agent team (D4). Change with the round's architectures."""
+
+UNSET_ENV = (
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_SESSION_ID",
+    "CLAUDE_CODE_EFFORT_LEVEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_MODEL",
+)
+"""Variables that would change a headless claude call (judge, quota probe, build-tasks).
+A run's own session needs no list: it starts from `env -i` and ENV_ALLOWLIST."""
+
+ENV_ALLOWLIST = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM", "TMPDIR", "SHELL")
+"""The harness variables a run's session gets, with every LC_* variable. TERM comes from the
+tmux pane, not the harness."""
+
+PLACEHOLDERS = ("task_id", "task", "run_id", "run_dir", "checkout", "result_schema", "review_guide")
+_PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_]+)\s*\}\}")
+_RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
+
+
+class BriefError(Exception):
+    """An architecture's brief cannot be rendered."""
+
+
+@dataclass(frozen=True)
+class LaunchPlan:
+    run_id: str
+    architecture: str
+    architecture_dir: Path
+    team: bool
+    task: Task
+    repo: Path
+    login: str
+    config_dir: Path
+    data_dir: Path
+    run_dir: Path
+    checkout: Path
+    session: str
+    argv: tuple[str, ...]
+    env: dict[str, str]
+    prompt: str
+    allow: tuple[Path, ...] = field(default=())
+    deny: tuple[Path, ...] = field(default=())
+    review_guide_source: Path | None = None
+
+    @property
+    def settings_path(self) -> Path:
+        return self.run_dir / "settings.json"
+
+
+def build_plan(config: Config, login: Login, task: Task, architecture_dir: str | Path, run_id: str) -> LaunchPlan:
+    """Work out everything about the run without touching disk.
+
+    Refuses a login that may not see the task's data class (R5), and a task whose
+    `source_repo` has no `[repos.<key>]` table in the config.
+    """
+    boundary.check(login, task.data_class)
+    repo = config.repos.get(task.source_repo)
+    if repo is None:
+        raise ValueError(
+            f"task {task.id!r} names repo {task.source_repo!r}, which has no [repos.{task.source_repo}] table in {config.path}"
+        )
+    if not _RUN_ID.match(run_id):
+        raise ValueError(f"run id {run_id!r} must be letters, digits, '-' or '_'")
+    architecture_dir = Path(architecture_dir)
+    architecture = architecture_dir.name
+    team = architecture in TEAM_ARCHITECTURES
+    run_dir = config.data_dir / "runs" / run_id
+    checkout = config.data_dir / "checkouts" / run_id
+    session = f"ate-{run_id}"
+    guide_source = repo.review_guide or config.review_guide  # a repo's own guide wins
+    if guide_source is not None and not guide_source.is_file():
+        raise ValueError(f"review_guide {guide_source} in {config.path} is not a file")
+    review_guide = run_dir / "review-guide.md" if guide_source is not None else None
+
+    # The shell drops trailing newlines when launch.sh reads brief.md back, so drop them here too.
+    prompt = render_brief(
+        architecture_dir / "brief.md",
+        {
+            "task_id": task.id,
+            "task": task.review_instructions,
+            "run_id": run_id,
+            "run_dir": str(run_dir),
+            "checkout": str(checkout),
+            "result_schema": str(run_dir / "result.schema.json"),
+            "review_guide": str(review_guide) if review_guide else "",
+        },
+    ).rstrip("\n")
+    argv = [
+        str(config.claude_bin),
+        "--mcp-config",
+        str(run_dir / "mcp.json"),
+        "--strict-mcp-config",
+        "--settings",
+        str(run_dir / "settings.json"),
+        "--model",
+        config.model,
+        "--effort",
+        config.effort,
+    ]
+    if team:
+        argv += ["--teammate-mode", "in-process"]
+    argv += ["--dangerously-skip-permissions", prompt]
+
+    env = session_env(os.environ)
+    env.update({"CLAUDE_CONFIG_DIR": str(login.config_dir), "ATE_RUN_DIR": str(run_dir)})
+    if team:
+        env["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"] = "1"
+    deny = settings.guarded_roots(
+        home=Path.home(),
+        data_dir=config.data_dir,
+        login_config_dir=login.config_dir,
+        repos=[r.path for r in config.repos.values()],
+        review_records=config.build.review_records,
+    )
+    # The run's own project dir: Claude Code saves long tool output there and asks the agent to read it.
+    allow = (run_dir, checkout, login.config_dir / "projects" / project_slug(checkout))
+    return LaunchPlan(
+        run_id=run_id,
+        architecture=architecture,
+        architecture_dir=architecture_dir,
+        team=team,
+        task=task,
+        repo=repo.path,
+        login=login.name,
+        config_dir=login.config_dir,
+        data_dir=config.data_dir,
+        run_dir=run_dir,
+        checkout=checkout,
+        session=session,
+        argv=tuple(argv),
+        env=env,
+        prompt=prompt,
+        allow=allow,
+        deny=tuple(deny),
+        review_guide_source=guide_source,
+    )
+
+
+def session_env(source: Mapping[str, str]) -> dict[str, str]:
+    """ENV_ALLOWLIST and LC_* from `source` (TERM excepted: the pane sets it), with defaults
+    for PATH and HOME."""
+    env = {name: source[name] for name in ENV_ALLOWLIST if name != "TERM" and source.get(name)}
+    env.update({name: value for name, value in source.items() if name.startswith("LC_") and value})
+    env.setdefault("PATH", "/usr/bin:/bin")
+    env.setdefault("HOME", str(Path.home()))
+    return env
+
+
+def render_brief(path: Path, values: Mapping[str, str]) -> str:
+    """Replace each `{{name}}` with its value. An unknown name is an error; other braces are left alone."""
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        raise BriefError(f"architecture has no brief at {path}") from None
+    unknown = sorted({m.group(1) for m in _PLACEHOLDER.finditer(text)} - set(values))
+    if unknown:
+        raise BriefError(f"{path} uses unknown placeholders {unknown}; known: {', '.join(PLACEHOLDERS)}")
+    return _PLACEHOLDER.sub(lambda m: values[m.group(1)], text)
+
+
+def prepare_run(plan: LaunchPlan, *, env: Mapping[str, str] | None = None, now: float | None = None) -> None:
+    """Make the run dir and the checkout. `env` is for git (tests isolate it)."""
+    plan.run_dir.mkdir(parents=True, exist_ok=False)
+    make_checkout(plan.repo, plan.task.head_ref, plan.task.base_ref, plan.checkout, env=env)
+
+    agents_src = plan.architecture_dir / "agents"
+    if agents_src.is_dir():
+        agents_dst = plan.checkout / ".claude" / "agents"
+        agents_dst.mkdir(parents=True, exist_ok=True)
+        for definition in sorted(agents_src.glob("*.md")):
+            shutil.copyfile(definition, agents_dst / definition.name)
+
+    (plan.run_dir / "brief.md").write_text(plan.prompt)
+    if plan.review_guide_source is not None:
+        shutil.copyfile(plan.review_guide_source, plan.run_dir / "review-guide.md")
+    shutil.copyfile(SCHEMA_PATH, plan.run_dir / "result.schema.json")
+    (plan.run_dir / "mcp.json").write_text(json.dumps({"mcpServers": {}}))
+    run_settings = settings.build_settings(
+        run_dir=plan.run_dir,
+        allow=list(plan.allow),
+        deny=list(plan.deny),
+        teams=settings.team_roots(plan.config_dir, home=Path.home()),
+    )
+    plan.settings_path.write_text(json.dumps(run_settings, indent=2))
+    (plan.run_dir / "launch.sh").write_text(launch_script(plan))
+    write_status(
+        plan.run_dir,
+        run_id=plan.run_id,
+        architecture=plan.architecture,
+        task_id=plan.task.id,
+        login=plan.login,
+        session=plan.session,
+        status="prepared",
+        prepared_at=time.time() if now is None else now,
+    )
+
+
+def launch_script(plan: LaunchPlan) -> str:
+    """The shell script tmux runs. The prompt is read from brief.md, so no command line limit
+    applies. `env -i` drops everything the tmux server holds; TERM is the pane's own."""
+    assignments = shlex.join([f"{k}={v}" for k, v in plan.env.items()] + list(plan.argv[:-1]))
+    brief = shlex.quote(str(plan.run_dir / "brief.md"))
+    return f'#!/bin/sh\nexec /usr/bin/env -i "TERM=${{TERM:-xterm-256color}}" {assignments} "$(cat {brief})"\n'
+
+
+def start_run(plan: LaunchPlan, tmux: "Tmux", *, clock=time.time) -> float:
+    """Start the prepared run in its detached tmux session. Return the start time."""
+    started_at = clock()
+    tmux.new_session(plan.session, plan.checkout, shlex.join(["sh", str(plan.run_dir / "launch.sh")]))
+    write_status(plan.run_dir, status="running", started_at=started_at)
+    return started_at
+
+
+def write_status(run_dir: Path, **fields) -> dict:
+    """Merge `fields` into <run dir>/status.json, keeping fields written earlier. The file is
+    replaced whole, so a reader (the nightly loop, judge) never sees half of it."""
+    path = Path(run_dir) / "status.json"
+    current = read_json(path)
+    current.update(fields)
+    current = dict(sorted(current.items()))
+    write_json(path, current)
+    return current
+
+
+DEFAULT_TMUX_SOCKET = "ate"
+"""The tmux server (`tmux -L ate`) runs and the nightly loop use when the config names none."""
+
+
+def attach_command(socket: str | None, name: str) -> str:
+    """The command that shows session `name` on the harness's tmux server."""
+    return f"tmux -L {socket or DEFAULT_TMUX_SOCKET} attach -t {name}"
+
+
+@dataclass(frozen=True)
+class Tmux:
+    """tmux on the harness's own server (`-L <socket>`, default `ate`).
+
+    Every call runs with ENV_ALLOWLIST and LC_* only (plus TMUX_TMPDIR, so the client finds
+    the server). A server this starts holds nothing else in its global environment; the
+    run's own session is cleaned again by `env -i` in launch.sh.
+    """
+
+    socket: str | None = None
+
+    @property
+    def server(self) -> str:
+        return self.socket or DEFAULT_TMUX_SOCKET
+
+    def _run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        env = session_env(os.environ)
+        if os.environ.get("TMUX_TMPDIR"):
+            env["TMUX_TMPDIR"] = os.environ["TMUX_TMPDIR"]
+        proc = subprocess.run(["tmux", "-L", self.server, *args], capture_output=True, text=True, env=env)
+        if check and proc.returncode != 0:
+            raise RuntimeError(f"tmux {args[0]} failed: {proc.stderr.strip()}")
+        return proc
+
+    def new_session(self, name: str, cwd: Path, command: str) -> None:
+        self._run("new-session", "-d", "-s", name, "-c", str(cwd), "-x", "200", "-y", "50", command)
+
+    def has_session(self, name: str) -> bool:
+        return self._run("has-session", "-t", f"={name}", check=False).returncode == 0
+
+    def kill(self, name: str) -> None:
+        self._run("kill-session", "-t", f"={name}", check=False)
+
+    def send_keys(self, name: str, *keys: str, literal: bool = False) -> None:
+        self._run("send-keys", "-t", f"={name}:", *(["-l"] if literal else []), *keys)
+
+    def capture(self, name: str) -> str:
+        return self._run("capture-pane", "-p", "-t", f"={name}:", check=False).stdout
+
+    def pane_pid(self, name: str) -> int | None:
+        """The pid of the process in the session's pane (claude, after launch.sh's execs)."""
+        out = self._run("display-message", "-p", "-t", f"={name}:", "#{pane_pid}", check=False).stdout.strip()
+        return int(out) if out.isdigit() else None
+
+
+class TmuxSession:
+    """The watcher's handle on one run's session and the claude process in it."""
+
+    def __init__(self, tmux: Tmux, name: str):
+        self.tmux, self.name = tmux, name
+        self._pid: int | None = None
+
+    def alive(self) -> bool:
+        return self.tmux.has_session(self.name)
+
+    def _process(self) -> int | None:
+        """The pane's pid, read once while the session is up and kept."""
+        if self._pid is None:
+            self._pid = self.tmux.pane_pid(self.name)
+        return self._pid
+
+    def exited(self) -> bool:
+        """True once the claude process has ended (it can outlive its tmux session briefly)."""
+        pid = self._process()
+        if pid is None:
+            return not self.alive()
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        return False
+
+    def send_reply(self, text: str) -> None:
+        """Type the reply into the lead's input and press Enter."""
+        self.tmux.send_keys(self.name, text, literal=True)
+        time.sleep(0.2)
+        self.tmux.send_keys(self.name, "Enter")
+
+    def request_exit(self) -> None:
+        """Type /exit and Enter, so claude finishes its turn, writes its transcript and quits."""
+        self._process()
+        self.send_reply("/exit")
+
+    def press(self, *keys: str) -> None:
+        """Press named keys (Down, Enter, Escape), with a short pause after each."""
+        for key in keys:
+            self.tmux.send_keys(self.name, key)
+            time.sleep(0.2)
+
+    def capture(self) -> str:
+        return self.tmux.capture(self.name)
+
+    def kill(self) -> None:
+        self._process()
+        self.tmux.kill(self.name)
