@@ -4,6 +4,10 @@ Dated, human-readable log of notable changes to setups documented in this
 repo. This is the timeline view — for the structural map, see
 [`README.md`](README.md). Newest entries first.
 
+## 2026-12-18
+
+- **Agent team evaluation harness** ([`setups/agent-team-eval/`](setups/agent-team-eval/README.md)). Built a harness to compare four agent architectures (solo, hub and spoke, and two Claude Code agent teams) on finished work with a known answer. `build-tasks` turned past review records into a task set of 4 real and 2 planted-bug tasks, which ran only after the owner approved it. Each run was an interactive Claude Code session in a detached tmux session, in a fresh checkout with no remote and no later history, behind hooks that blocked outward writes, GitHub reads, MCP tools and reads of the owner's repos, notes and past transcripts. Questions and idle stops got one fixed reply and counted as interruptions; a second one marked the run stuck. A nightly Orca automation started the round loop, which ran one run at a time and stopped at a per-night share of the weekly limit or at the 5-hour cap, then resumed the next night. A blind headless judge scored each run, and `report` ranked the architectures by pass rate, interruptions, wall-clock and token cost, wrote a code-free summary (copied to the owner's notes when `[report] notes_dir` was set) and sent one alert per round. All evaluation data stayed outside the repo: every command refused a data or notes directory inside it, and a pre-commit hook and the setup's `.gitignore` kept task, run and diff files out. Everything was tested locally with stubs; round 1 had not run yet.
+
 ## 2026-11-21
 
 - **Runbook for onboarding a Claude account** ([`docs/handbook/onboard-a-claude-account.md`](docs/handbook/onboard-a-claude-account.md)). One page, in order, for adding a personal or work login to plain Claude Code, herdr and Orca: mirror vs standalone, telemetry, herdr hooks, router rules, verification (including a fake Orca CLI to test `project=` rules with Orca closed), offboarding and gotchas. Linked from the herdr, router and profiles READMEs.
