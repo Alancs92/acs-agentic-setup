@@ -396,11 +396,13 @@ def test_a_finished_round_is_judged_and_reported_by_the_real_judge_and_report(co
 
     # A second start on the finished round runs nothing, leaves the report alone and exits 0.
     round_dir = config.data_dir / "rounds" / rnd.id
-    before = {path.name: path.read_bytes() for path in round_dir.iterdir()}
+    files = lambda: {str(path.relative_to(round_dir)): path.read_bytes() for path in round_dir.rglob("*") if path.is_file()}
+    before = files()
+    assert any(name.startswith("judgements/") for name in before)  # the judge keeps judgements in the round dir
     again = nightly.run_nightly(config, run_fn=runs, read_quota=fake.read, judge=judge_with_stub_model,
                                 report=nightly.report_step, kill_session=lambda name: None, out=lambda line: None)
     assert again == 0
-    assert {path.name: path.read_bytes() for path in round_dir.iterdir()} == before
+    assert files() == before
 
 class FakeTmux:
     def __init__(self, running=False):

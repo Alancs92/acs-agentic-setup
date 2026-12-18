@@ -1,4 +1,5 @@
-"""Write a synthetic round to a temp data dir: a task set, a round state and finished runs.
+"""Write a synthetic round to a temp data dir: a task set, a round state, finished runs and
+their judgements (in rounds/<round-id>/judgements/, where the judge keeps them).
 
 Everything here is made up. The files have the shapes the harness writes: task.json
 (harness.tasks), status.json (harness.launch), result.json (the result schema) and
@@ -39,11 +40,12 @@ def finding(fid: str, title: str, *, severity: str = "high", file: str = "src/au
 
 
 def write_round(data_dir: Path, round_id: str, run_ids: list[str], *, seed: int | str = 7, set_id: str = "set-1",
-                nights: list[dict] | None = None) -> Path:
+                nights: list[dict] | None = None, plan: dict[str, dict] | None = None) -> Path:
+    """`plan` maps a run id to the round plan's own values for it (task_id, architecture)."""
     round_dir = Path(data_dir) / "rounds" / round_id
     round_dir.mkdir(parents=True, exist_ok=True)
-    state = {"round_id": round_id, "seed": seed, "set_id": set_id, "runs": [{"run_id": r} for r in run_ids],
-             "nights": nights or []}
+    state = {"round_id": round_id, "seed": seed, "set_id": set_id,
+             "runs": [{"run_id": r, **(plan or {}).get(r, {})} for r in run_ids], "nights": nights or []}
     (round_dir / "state.json").write_text(json.dumps(state))
     return round_dir
 
@@ -89,9 +91,18 @@ def write_run(
     return run_dir
 
 
-def write_judgement(run_dir: Path, *, score: float | None, passed: bool, status: str = "judged") -> None:
+def judgement_file(run_dir: Path, round_id: str = "round-1") -> Path:
+    """Where the judge keeps a run's judgement: the round dir, outside the run dir."""
+    run_dir = Path(run_dir)
+    return run_dir.parent.parent / "rounds" / round_id / "judgements" / f"{run_dir.name}.json"
+
+
+def write_judgement(run_dir: Path, *, score: float | None, passed: bool, status: str = "judged",
+                    round_id: str = "round-1") -> None:
     status_json = json.loads((Path(run_dir) / "status.json").read_text())
-    (Path(run_dir) / "judgement.json").write_text(json.dumps({
+    path = judgement_file(run_dir, round_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
         "run_id": status_json["run_id"], "task_id": status_json["task_id"],
         "architecture": status_json["architecture"], "run_status": status_json["status"],
         "status": status, "score": score, "passed": passed, "verdicts": [],

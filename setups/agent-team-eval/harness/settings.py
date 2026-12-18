@@ -9,7 +9,9 @@ the run's paths written into each command (not passed by environment variable):
   Stop                         unattended.py: records the stop, never blocks it
   Notification                 unattended.py: recorded; the watcher answers prompt ones
   UserPromptSubmit             unattended.py: notes the session as soon as it starts
-  statusLine                   statusline.py: rate-limit snapshots, refreshed on a timer
+  statusLine                   statusline.py: rate-limit snapshots, refreshed on a timer, saved
+                               to <data_dir>/quota-snapshots/<run-id>.jsonl (outside the
+                               run dir; the guard denies the data dir)
 
 Hooks given with `--settings` add to the login's own hooks; they do not replace them. So a
 run is not hermetic, but every architecture on a login gets the same extra hooks.
@@ -23,6 +25,8 @@ import shlex
 import sys
 from pathlib import Path
 from typing import Iterable
+
+from harness.metrics import snapshots_path
 
 HOOKS_DIR = Path(__file__).resolve().parent / "hooks"
 STATUS_REFRESH_SECONDS = 30
@@ -96,11 +100,14 @@ def build_settings(
     teams: list[Path] = (),
     home: Path | None = None,
     python: str | None = None,
+    snapshots: Path | None = None,
 ) -> dict:
     """Return the settings for one run. Paths under `deny` are guarded unless also under
-    `allow`; `teams` are the teams/ and tasks/ dirs whose `session-<8>` entry is the run's own."""
+    `allow`; `teams` are the teams/ and tasks/ dirs whose `session-<8>` entry is the run's own.
+    `snapshots` is where the status line saves readings (default: metrics.snapshots_path)."""
     python = python or sys.executable
     home = home or Path.home()
+    snapshots = snapshots or snapshots_path(run_dir)
 
     def command(script: str, *args: str | Path) -> str:
         return shlex.join([python, "-E", "-s", str(HOOKS_DIR / script), "--run-dir", str(run_dir), *map(str, args)])
@@ -133,7 +140,7 @@ def build_settings(
         },
         "statusLine": {
             "type": "command",
-            "command": command("statusline.py"),
+            "command": command("statusline.py", "--snapshots", snapshots),
             "refreshInterval": STATUS_REFRESH_SECONDS,
         },
     }

@@ -31,17 +31,22 @@ A key press or reply to a session that has just ended is dropped; the next poll 
 
 Then it finishes, in this order:
 
-  1. Saves the screen (pane.txt) unless done.
+  1. Captures the screen unless done.
   2. If result.json appeared (done or invalid-output), types `/exit` and waits until the
      claude process has ended, or no transcript has grown for 2 x poll_seconds (at least
      1 s), or 60 s have passed. Claude Code writes its closing message after result.json.
   3. Kills the session and waits, at most 10 s, for the claude process to end: it still
      writes on its way out.
-  4. Only then copies the transcripts into <run dir>/transcripts/ and deletes the run's own
-     project folder under the login's projects/. A write after the delete would make the
-     folder again and drop the last message from the token count.
-  5. Writes metrics.json, deletes the checkout and the run's agent-team state (and the
-     login's teams/ and tasks/ folders if they are empty), and writes status.json.
+  4. Deletes every HARNESS_FILES entry the run left in its run dir (judgement.json,
+     metrics.json, pane.txt, transcripts/, ...): the run can write its run dir, and nothing
+     it wrote may pass for the harness's own. Then saves the screen (pane.txt).
+  5. Copies the transcripts into <run dir>/transcripts/ and deletes the run's own project
+     folder under the login's projects/. A write after the delete would make the folder
+     again and drop the last message from the token count.
+  6. Writes metrics.json, deletes the checkout, the run's gh config dir and its agent-team
+     state (and the login's teams/ and tasks/ folders if they are empty), and writes
+     status.json whole: run_id, task_id, architecture, login, round_id and seed come from
+     the harness (the plan and `identity`), never from the status.json on disk.
 """
 
 from __future__ import annotations
@@ -50,12 +55,12 @@ import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Protocol
+from typing import Callable, Iterable, Mapping, Protocol
 
 from harness.checkout import remove_checkout
 from harness.hooks import events
 from harness.jsonio import write_json, write_text
-from harness.launch import TEAM_ARCHITECTURES, write_status
+from harness.launch import TEAM_ARCHITECTURES
 from harness.metrics import DEFAULT_LOCATORS, Locator, compute_metrics, locate_transcripts, project_slug
 from harness.result import check_result
 
@@ -90,6 +95,13 @@ EXIT_WAIT_SECONDS = 60  # longest wait for claude to exit after result.json
 EXIT_IDLE_SECONDS = 30  # with no Stop event, the lead's turn counts as over after this long with no transcript growth
 KILL_WAIT_SECONDS = 10  # longest wait for claude to end after the session is killed
 
+HARNESS_FILES = ("judgement.json", "metrics.json", "pane.txt", "transcripts",
+                 "metrics.json.tmp", "pane.txt.tmp", "status.json.tmp")
+"""Run-dir entries only the harness writes after a run (and the temporary names its atomic
+writes use). The finish deletes each one the run may have left before writing its own, so
+nothing the run planted is taken for the harness's. status.json is not deleted: it is
+rewritten whole from the run's identity (see `_finish`)."""
+
 
 def watch_run(
     run: RunTarget,
@@ -106,15 +118,21 @@ def watch_run(
     sleep: Callable[[float], None] = time.sleep,
     locators: Iterable[Locator] = DEFAULT_LOCATORS,
     home: Path | None = None,
+    identity: Mapping[str, object] | None = None,
 ) -> dict:
-    """Poll until the run ends; finish it; return its status.json content."""
+    """Poll until the run ends; finish it; return its status.json content.
+
+    `identity` holds the round plan's own values for the run (run_id, task_id,
+    architecture, login, round_id, seed); the finish writes them into status.json over
+    whatever the run left there."""
     run_dir = Path(run.run_dir)
     result_path = run_dir / "result.json"
     invalid_since: float | None = None
 
     def finish(status: str, now: float, result_at: float | None = None, **fields) -> dict:
         return _finish(run, session, status, started_at=started_at, ended_at=now, locators=locators, home=home,
-                       poll_seconds=poll_seconds, clock=clock, sleep=sleep, result_at=result_at, **fields)
+                       poll_seconds=poll_seconds, clock=clock, sleep=sleep, result_at=result_at,
+                       identity=identity, **fields)
 
     while True:
         now = clock()
@@ -232,14 +250,15 @@ def _deliver(session: Session, *keys: str, reply: bool = False) -> bool:
 
 
 def _finish(run, session: Session, status: str, *, started_at, ended_at, locators, home, poll_seconds,
-            clock, sleep, result_at: float | None = None, **fields) -> dict:
+            clock, sleep, result_at: float | None = None, identity: Mapping[str, object] | None = None,
+            **fields) -> dict:
     run_dir = Path(run.run_dir)
+    screen = None
     if status != "done":
         try:
             screen = session.capture()
         except Exception as exc:  # the screen is a diagnostic; never fail the finish on it
             screen = f"(could not capture the screen: {exc})\n"
-        write_text(run_dir / "pane.txt", screen)
     step = min(poll_seconds, 1.0)
     if (run_dir / "result.json").exists():
         if result_at is None:
@@ -251,6 +270,9 @@ def _finish(run, session: Session, status: str, *, started_at, ended_at, locator
     while not session.exited() and clock() < deadline:
         sleep(step)
 
+    _remove_harness_files(run_dir)  # the session has ended: from here on, only the harness writes
+    if screen is not None:
+        write_text(run_dir / "pane.txt", screen)
     files = _copy_transcripts(run, locate_transcripts(run, locators), run_dir / "transcripts")
     _remove_project_folder(run)
     metrics = {
@@ -262,14 +284,45 @@ def _finish(run, session: Session, status: str, *, started_at, ended_at, locator
     write_json(run_dir / "metrics.json", dict(sorted(metrics.items())))
 
     remove_checkout(run.checkout)
+    gh_config_dir = getattr(run, "gh_config_dir", None)  # a LaunchPlan has one; a bare RunTarget does not
+    if gh_config_dir is not None:
+        shutil.rmtree(gh_config_dir, ignore_errors=True)
     _remove_team_state(run, home or Path.home())
-    return write_status(
-        run_dir,
-        status=status,
-        ended_at=ended_at,
-        review_md=(run_dir / "review.md").exists(),
+    final = {
+        **run_identity(run, identity),
         **fields,
-    )
+        "status": status,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "review_md": (run_dir / "review.md").exists(),
+    }
+    final = dict(sorted(final.items()))
+    write_json(run_dir / "status.json", final)  # whole: nothing is merged from the file on disk
+    return final
+
+
+def run_identity(run, identity: Mapping[str, object] | None = None) -> dict:
+    """Who the run is, from the harness's own values: the run's plan (run_id, architecture,
+    and a LaunchPlan's task_id, login and session), then `identity` on top (round_id, seed)."""
+    found: dict[str, object] = {"run_id": run.run_id, "architecture": run.architecture}
+    task = getattr(run, "task", None)
+    if task is not None:
+        found["task_id"] = task.id
+    for name in ("login", "session"):
+        if isinstance(getattr(run, name, None), str):
+            found[name] = getattr(run, name)
+    found.update({k: v for k, v in (identity or {}).items() if v is not None})
+    return found
+
+
+def _remove_harness_files(run_dir: Path) -> None:
+    """Delete every HARNESS_FILES entry the run left. A symlink is removed, never followed."""
+    for name in HARNESS_FILES:
+        path = run_dir / name
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path)
 
 
 def _let_claude_exit(run, session: Session, locators, *, result_at: float, quiet_seconds: float, step: float,

@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import argparse
 import secrets
+import shutil
 import sys
 from pathlib import Path
 
 from harness.boundary import BoundaryError
 from harness.checkout import CheckoutError
 from harness.config import Config
-from harness.tasks import TaskError, load_task_file
+from harness.jsonio import read_json
+from harness.tasks import ID_PATTERN, TaskError, load_task_file
 from harness.launch import (
     BriefError,
     Tmux,
@@ -68,6 +70,7 @@ def run(config: Config, args: argparse.Namespace) -> int:
     except (CheckoutError, FileExistsError) as exc:
         if plan.run_dir.is_dir() and not isinstance(exc, FileExistsError):
             write_status(plan.run_dir, run_id=run_id, status="failed", reason=f"could not prepare: {exc}")
+            shutil.rmtree(plan.gh_config_dir, ignore_errors=True)
         print(f"run {run_id}: could not prepare: {exc}", file=sys.stderr)
         return 1
 
@@ -88,11 +91,26 @@ def run(config: Config, args: argparse.Namespace) -> int:
         poll_seconds=poll_seconds,
         stuck_minutes=config.stuck_minutes,
         idle_minutes=config.idle_minutes,
+        identity=run_identity(config, plan, args.round_id),
     )
     detail = status.get("reason") or "; ".join(status.get("errors", [])[:3])
     print(f"run {run_id}: {status['status']}{': ' + detail if detail else ''}")
     print(f"run dir: {plan.run_dir}")
     return 0 if status["status"] == "done" else 1
+
+
+def run_identity(config: Config, plan, round_id: str | None) -> dict:
+    """The values the finish writes into status.json, from the harness, never from the run
+    dir: the plan's run_id, task_id, architecture and login, and the round's id and seed
+    (from rounds/<round-id>/state.json, which no run can write)."""
+    identity = {"run_id": plan.run_id, "task_id": plan.task.id, "architecture": plan.architecture, "login": plan.login}
+    if round_id:
+        identity["round_id"] = round_id
+        if ID_PATTERN.match(round_id):
+            seed = read_json(Path(config.data_dir) / "rounds" / round_id / "state.json").get("seed")
+            if seed is not None:
+                identity["seed"] = seed
+    return identity
 
 
 def new_run_id() -> str:

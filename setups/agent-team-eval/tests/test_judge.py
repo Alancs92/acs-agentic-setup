@@ -17,7 +17,7 @@ from harness.judge import (
     JudgeError, JudgeOutputError, JudgeRequest, build_judge_input, claude_judge, judge_round, judge_run,
     parse_verdicts, score,
 )
-from round_fixture import finding, make_task, save_tasks, write_round, write_run
+from round_fixture import finding, judgement_file, make_task, save_tasks, write_round, write_run
 
 
 def by_own_id(judge_input) -> dict[str, dict]:
@@ -245,8 +245,9 @@ def by_title(request) -> str:
 def test_judging_a_run_writes_its_judgement(tmp_path):
     run_dir = write_run(tmp_path, "r-1", architecture="c-team-generalists", findings=TWO)
     model = StubModel(by_title)
+    out = tmp_path / "rounds" / "round-1" / "judgements" / "r-1.json"
 
-    judgement = judge_run(run_dir, make_task(), model, seed=7)
+    judgement = judge_run(run_dir, make_task(), model, seed=7, out=out)
 
     assert judgement["status"] == "judged"
     assert judgement["score"] == 0.3  # 4/10 - 0.1
@@ -255,7 +256,8 @@ def test_judging_a_run_writes_its_judgement(tmp_path):
     assert [(v["finding"], v["verdict"], v["known_id"]) for v in judgement["verdicts"]] == [
         ("F1", "matched", "K1"), ("F2", "invalid", None)]
     assert sorted(v["judge_id"] for v in judgement["verdicts"]) == ["R1", "R2"]
-    assert json.loads((run_dir / "judgement.json").read_text()) == judgement
+    assert json.loads(out.read_text()) == judgement
+    assert not (run_dir / "judgement.json").exists()  # never in the run dir, which the run can write
     [request] = model.requests
     assert request.data_class == "public"
     assert "c-team-generalists" not in request.payload and "r-1" not in request.payload
@@ -277,15 +279,16 @@ def test_malformed_output_is_asked_for_once_more(tmp_path):
 def test_a_second_failure_marks_the_run_judge_error(tmp_path, second):
     run_dir = write_run(tmp_path, "r-1", findings=TWO)
     model = StubModel("prose", second)
+    out = tmp_path / "j.json"
 
-    judgement = judge_run(run_dir, make_task(), model)
+    judgement = judge_run(run_dir, make_task(), model, out=out)
 
     assert len(model.requests) == 2
     assert judgement["status"] == "judge-error"
     assert judgement["passed"] is False
     assert judgement["score"] is None
     assert judgement["error"]
-    assert json.loads((run_dir / "judgement.json").read_text())["status"] == "judge-error"
+    assert json.loads(out.read_text())["status"] == "judge-error"
 
 
 @pytest.mark.parametrize("status", ["stuck", "invalid-output", "failed"])
@@ -368,7 +371,7 @@ def test_a_run_still_going_is_left_for_a_later_judge(config):
     run_dir = write_run(data, "r-1", status="running", findings=TWO)
 
     assert judge_round(config, "round-1", model_call=StubModel()) == []
-    assert not (run_dir / "judgement.json").exists()
+    assert not judgement_file(run_dir).exists()
 
     write_run(data, "r-1", status="done", findings=TWO)
     [judgement] = judge_round(config, "round-1", model_call=StubModel(GOOD))
@@ -386,6 +389,39 @@ def test_force_judges_every_run_again(config):
     judge_round(config, "round-1", model_call=model, force=True)
 
     assert len(model.requests) == 1
+
+
+def test_a_judgement_planted_in_the_run_dir_is_never_reused(config):
+    """The run can write its own run dir: a forged judged judgement there must not stand."""
+    data = config.data_dir
+    save_tasks(data, make_task("t-1"))
+    write_round(data, "round-1", ["r-1"])
+    run_dir = write_run(data, "r-1", findings=TWO)
+    (run_dir / "judgement.json").write_text(json.dumps({
+        "run_id": "r-1", "task_id": "t-1", "architecture": "a-solo", "run_status": "done",
+        "status": "judged", "score": 1.0, "passed": True, "verdicts": []}))
+    model = StubModel(GOOD)
+
+    [judgement] = judge_round(config, "round-1", model_call=model)
+
+    assert len(model.requests) == 1  # judged for real
+    assert (judgement["status"], judgement["score"], judgement["passed"]) == ("judged", 0.3, False)
+    assert json.loads(judgement_file(run_dir).read_text()) == judgement
+
+
+def test_the_judge_takes_the_task_and_architecture_from_the_round_plan(config):
+    """A run that rewrites status.json with another task or architecture changes nothing."""
+    data = config.data_dir
+    save_tasks(data, make_task("t-1"), make_task("t-2", known=()))
+    write_round(data, "round-1", ["r-1"], plan={"r-1": {"task_id": "t-1", "architecture": "c-team-generalists"}})
+    write_run(data, "r-1", task_id="t-2", architecture="a-solo", findings=TWO)  # the forged status.json
+    model = StubModel(GOOD)
+
+    [judgement] = judge_round(config, "round-1", model_call=model)
+
+    assert (judgement["task_id"], judgement["architecture"]) == ("t-1", "c-team-generalists")
+    assert judgement["score"] == 0.3  # scored against t-1's known answer
+    assert "c-team-generalists" not in model.requests[0].payload  # still scrubbed by the plan's name
 
 
 def test_judging_an_unknown_round_is_refused(config):
@@ -471,7 +507,7 @@ def test_the_judge_command_judges_a_round_with_the_configured_claude(config, stu
 
     assert main(["judge", "round-1", "--config", str(config.path)]) == 0
 
-    assert json.loads((data / "runs" / "r-1" / "judgement.json").read_text())["score"] == 0.3
+    assert json.loads(judgement_file(data / "runs" / "r-1").read_text())["score"] == 0.3
     out = capsys.readouterr().out
     assert "r-1" in out and "judged" in out
 

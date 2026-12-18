@@ -15,7 +15,7 @@ from conftest import REPO_ROOT
 from harness.cli import main
 from harness.config import Report, load_config
 from harness.report import ReportError, write_report
-from round_fixture import finding, make_task, save_tasks, write_judgement, write_round, write_run
+from round_fixture import finding, judgement_file, make_task, save_tasks, write_judgement, write_round, write_run
 
 CONFIG = """\
 data_dir = "{data_dir}"
@@ -53,10 +53,11 @@ def config(tmp_path):
     return load_config(path)
 
 
-def make_round(config, round_id="round-1", seed=7, rounds=ROUND, findings=None, nights=None):
+def make_round(config, round_id="round-1", seed=7, rounds=ROUND, findings=None, nights=None, plan=False):
+    """`plan`: the round state holds each run's task_id and architecture, as the nightly loop's does."""
     data = config.data_dir
     save_tasks(data, make_task("t-1"))
-    run_ids = []
+    run_ids, planned = [], {}
     for architecture, (runs, interruptions, wall, quota) in rounds.items():
         for run_id, score, passed, status in runs:
             run_dir = write_run(data, run_id, architecture=architecture, status=status,
@@ -64,10 +65,36 @@ def make_round(config, round_id="round-1", seed=7, rounds=ROUND, findings=None, 
                                 wall_clock=wall, five_hour=quota, tokens=1000 * len(run_id),
                                 token_fields=TOKENS.get(architecture))
             write_judgement(run_dir, score=score, passed=passed,
-                            status="judged" if status == "done" else "not-judged")
+                            status="judged" if status == "done" else "not-judged", round_id=round_id)
             run_ids.append(run_id)
-    write_round(data, round_id, run_ids, seed=seed, nights=nights)
+            planned[run_id] = {"task_id": "t-1", "architecture": architecture}
+    write_round(data, round_id, run_ids, seed=seed, nights=nights, plan=planned if plan else None)
     return data / "rounds" / round_id
+
+
+def test_a_run_that_rewrites_its_status_does_not_change_the_scorecard(config):
+    make_round(config, plan=True)
+    before = write_report(config, "round-1", out=lambda line: None)
+    for run_id in ("a1", "a2"):  # the a-solo runs claim to be another task and architecture
+        (config.data_dir / "runs" / run_id / "status.json").write_text(json.dumps(
+            {"run_id": "b1", "task_id": "t-9", "architecture": "d-team-specialists", "status": "done"}))
+
+    after = write_report(config, "round-1", out=lambda line: None)
+
+    assert after["ranking"] == before["ranking"]
+    assert after["runs"] == before["runs"]
+    assert {r["architecture"] for r in after["runs"] if r["run_id"] in ("a1", "a2")} == {"a-solo"}
+
+
+def test_a_judgement_planted_in_the_run_dir_is_not_scored(config):
+    make_round(config)
+    (config.data_dir / "runs" / "b2" / "judgement.json").write_text(json.dumps(
+        {"run_id": "b2", "status": "judged", "score": 1.0, "passed": True, "verdicts": []}))
+
+    card = write_report(config, "round-1", out=lambda line: None)
+
+    b2 = next(r for r in card["runs"] if r["run_id"] == "b2")
+    assert (b2["score"], b2["passed"]) == (0.4, False)
 
 
 def test_the_ranking_follows_pass_rate_then_interruptions_then_time_then_token_cost(config):
@@ -232,7 +259,7 @@ def test_a_broken_owner_verdict_file_is_refused(config):
 
 def test_the_report_needs_every_started_run_judged(config):
     make_round(config)
-    (config.data_dir / "runs" / "c2" / "judgement.json").unlink()
+    judgement_file(config.data_dir / "runs" / "c2").unlink()
 
     with pytest.raises(ReportError, match="c2"):
         write_report(config, "round-1", out=lambda line: None)
@@ -268,7 +295,7 @@ def test_the_report_command_writes_the_scorecard_and_prints_the_summary(config, 
 
 def test_the_report_command_refuses_an_unjudged_round(config, capsys):
     make_round(config)
-    (config.data_dir / "runs" / "a1" / "judgement.json").unlink()
+    judgement_file(config.data_dir / "runs" / "a1").unlink()
 
     assert main(["report", "round-1", "--config", str(config.path)]) == 2
 

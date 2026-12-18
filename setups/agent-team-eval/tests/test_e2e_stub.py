@@ -248,7 +248,7 @@ def test_a_stub_round_runs_four_architectures_twice_then_judges_ranks_and_alerts
         assert metrics["interruptions"] == interruptions, (arch, metrics)
         assert metrics["agents"] == 3  # the stub writes a lead, a subagent and a second session
         assert list((run_dir / "transcripts").rglob("*.jsonl")), f"{arch}: no transcripts copied"
-        judgement = read(run_dir / "judgement.json")
+        judgement = read(world.data / "rounds" / round_id / "judgements" / f"{run['run_id']}.json")
         assert judgement["status"] == "judged", judgement
         assert (judgement["score"], judgement["passed"]) == (score, passed), (arch, judgement)
 

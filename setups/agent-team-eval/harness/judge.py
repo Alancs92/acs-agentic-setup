@@ -15,10 +15,17 @@ For one run:
      finding of severity low or above (an invalid `info` finding costs nothing), never
      below 0. The run passes when every known critical and high finding
      is matched.
-  5. Write <run dir>/judgement.json.
+  5. Write the judgement to rounds/<round-id>/judgements/<run-id>.json, in the round dir.
 
-`judge <round-id>` judges every started run of a round. A run already judged is kept
-(`--force` judges it again); a `judge-error` run is asked again.
+The run can write its own run dir, so nothing it could write decides a score. The judge
+never reads or writes a judgement in the run dir (the finish step deletes any the run
+leaves), and the run's task and architecture come from the round plan (the run's entry in
+state.json `runs`), not from the run's status.json. status.json is only read for the
+run's status, which the harness wrote when the run finished, and as a fallback for a run
+the plan has no task_id or architecture for.
+
+`judge <round-id>` judges every started run of a round. A run already judged (a judgement
+in the round dir) is kept (`--force` judges it again); a `judge-error` run is asked again.
 
 A round's runs: the `run_id` of each entry in rounds/<round-id>/state.json `runs`, plus any
 run whose status.json names the round in `round_id`. A run with no run dir has not started
@@ -49,7 +56,8 @@ from harness.tasks import ID_PATTERN, Task, TaskError, load_task_file
 
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "judge.md"
 ARCHITECTURES_DIR = Path(__file__).resolve().parent.parent / "architectures"
-JUDGEMENT_FILE = "judgement.json"
+JUDGEMENT_FILE = "judgement.json"  # the old place, in the run dir: never read, deleted at the finish
+JUDGEMENTS_DIR = "judgements"  # rounds/<round-id>/judgements/<run-id>.json
 IN_FLIGHT = ("prepared", "running")  # run statuses that are not final yet
 EMPTY_MCP = '{"mcpServers": {}}'
 
@@ -161,7 +169,8 @@ def judge_round(config: Config, round_id: str, *, model_call: ModelCall | None =
     """Judge every finished run of the round, in the round's order. Returns the judgements.
 
     A run still going (`prepared` or `running`) is left for a later `judge`. A run already
-    `judged` or `not-judged` keeps its judgement unless `force` or its status has changed."""
+    `judged` or `not-judged` (in the round dir) keeps its judgement unless `force` or its
+    status has changed."""
     model_call = model_call or claude_judge(config)
     state = round_state(config.data_dir, round_id)
     judgements = []
@@ -169,15 +178,44 @@ def judge_round(config: Config, round_id: str, *, model_call: ModelCall | None =
         status = read_json(run_dir / "status.json")
         if status.get("status") in IN_FLIGHT:
             continue
-        previous = read_json(run_dir / JUDGEMENT_FILE)
+        out = judgement_path(config.data_dir, round_id, run_dir.name)
+        previous = read_json(out)
         if (not force and previous.get("status") in ("judged", "not-judged")
                 and previous.get("run_status") == status.get("status")):
             judgements.append(previous)
             continue
-        task_id = str(status.get("task_id") or "")
-        task = find_task(config.data_dir, task_id, prefer=state.get("set_id"))
-        judgements.append(judge_run(run_dir, task, model_call, seed=state.get("seed", round_id)))
+        identity = run_identity(state, run_dir)
+        task = find_task(config.data_dir, identity["task_id"], prefer=state.get("set_id"))
+        judgements.append(judge_run(run_dir, task, model_call, seed=state.get("seed", round_id), out=out,
+                                    architecture=identity["architecture"]))
     return judgements
+
+
+def judgement_path(data_dir: Path, round_id: str, run_id: str) -> Path:
+    """Where the judge keeps a run's judgement: in the round dir, which no run can write."""
+    return Path(data_dir) / "rounds" / round_id / JUDGEMENTS_DIR / f"{run_id}.json"
+
+
+def plan_entry(state: dict, run_id: str) -> dict:
+    """The round plan's entry for `run_id` (the current run id or an earlier attempt's), or {}."""
+    for entry in state.get("runs") or []:
+        if not isinstance(entry, dict):
+            continue
+        ids = [entry.get("run_id")] + [a.get("run_id") for a in entry.get("attempts") or [] if isinstance(a, dict)]
+        if run_id in ids:
+            return entry
+    return {}
+
+
+def run_identity(state: dict, run_dir: Path) -> dict:
+    """The run's task_id and architecture: the round plan's own values. The run's status.json
+    is read only for a value the plan lacks (a run started outside the nightly loop)."""
+    entry = plan_entry(state, Path(run_dir).name)
+    status = read_json(Path(run_dir) / "status.json") if not (entry.get("task_id") and entry.get("architecture")) else {}
+    return {
+        "task_id": str(entry.get("task_id") or status.get("task_id") or ""),
+        "architecture": str(entry.get("architecture") or status.get("architecture") or ""),
+    }
 
 
 def round_state(data_dir: Path, round_id: str) -> dict:
@@ -289,9 +327,14 @@ def run(config: Config, args: argparse.Namespace) -> int:
 
 
 def judge_run(
-    run_dir: Path, task: Task, model_call: ModelCall, *, seed: int | str = 0, clock: Callable[[], float] = time.time
+    run_dir: Path, task: Task, model_call: ModelCall, *, seed: int | str = 0, clock: Callable[[], float] = time.time,
+    out: Path | None = None, architecture: str | None = None,
 ) -> dict:
-    """Judge one run and write <run dir>/judgement.json. Returns the judgement.
+    """Judge one run and write the judgement to `out` (judge_round passes the round dir's
+    judgement_path; nothing is written without it). Returns the judgement.
+
+    The run id is the run dir's name and `architecture` the round plan's; status.json gives
+    only the run's status (and the architecture, if none is given).
 
     A run whose status is not `done` (stuck, invalid-output, failed, ...) is not sent to
     the model: it is `not-judged`, scores 0 and fails. A run with no findings needs no
@@ -300,11 +343,12 @@ def judge_run(
     """
     run_dir = Path(run_dir)
     status = read_json(run_dir / "status.json")
-    run_id = str(status.get("run_id") or run_dir.name)
+    run_id = run_dir.name
+    architecture = architecture or str(status.get("architecture") or "")
     base = {
         "run_id": run_id,
         "task_id": task.id,
-        "architecture": status.get("architecture"),
+        "architecture": architecture or None,
         "run_status": status.get("status"),
         "judged_at": clock(),
     }
@@ -312,18 +356,18 @@ def judge_run(
     findings = result.get("findings")
     if status.get("status") != "done" or not isinstance(findings, list):
         why = f"the run ended {status.get('status') or 'without a status'}" if status.get("status") != "done" else "result.json has no findings list"
-        return _write(run_dir, {**base, "status": "not-judged", "reason": f"{why}: scored as a fail",
+        return _write(out, {**base, "status": "not-judged", "reason": f"{why}: scored as a fail",
                                 "score": 0.0, "passed": False, "verdicts": []})
 
     judge_input = build_judge_input(
-        task, findings, run_id=run_id, architecture=str(status.get("architecture") or ""), seed=seed
+        task, findings, run_id=run_id, architecture=architecture, seed=seed
     )
     verdicts, attempts, error = _ask(judge_input, task, model_call)
     own_order = {str(item.get("id", "")): n for n, item in reversed(list(enumerate(findings)))}
     if verdicts is None:
-        return _write(run_dir, {**base, "status": "judge-error", "attempts": attempts, "error": error,
+        return _write(out, {**base, "status": "judge-error", "attempts": attempts, "error": error,
                                 "score": None, "passed": False, "verdicts": []})
-    return _write(run_dir, {
+    return _write(out, {
         **base,
         "status": "judged",
         "attempts": attempts,
@@ -433,6 +477,7 @@ def _json_object(text: str) -> dict:
     return data
 
 
-def _write(run_dir: Path, judgement: dict) -> dict:
-    write_json(Path(run_dir) / JUDGEMENT_FILE, judgement)
+def _write(out: Path | None, judgement: dict) -> dict:
+    if out is not None:
+        write_json(Path(out), judgement)
     return judgement

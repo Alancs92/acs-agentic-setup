@@ -62,8 +62,8 @@ and transcripts must never land here. Four guards keep them out:
    `check-config` lists each login's withheld classes and the check still missing.
 4. **Run guards (R4).** A hook in every run blocks `git push` and GitHub writes, GitHub
    reads (the real tasks were reviewed there), reads of the owner's repos and notes, past
-   transcripts and other runs' data, and every MCP tool and web fetch. See
-   [Guards](#guards).
+   transcripts and other runs' data, and every MCP tool and web fetch. The run's
+   environment holds no git or GitHub credentials. See [Guards](#guards).
 
 ## Install
 
@@ -357,16 +357,29 @@ What happens, in order:
    `TMPDIR` and `SHELL` from the harness, `TERM` from the tmux pane, and the variables
    above. No token or API key (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_*`), no parent
    session's markers (`CLAUDECODE`) and no effort or model override gets through.
+   `GH_TOKEN`, `GITHUB_TOKEN` and `GH_ENTERPRISE_TOKEN` never get through, even if the
+   allowlist grows. The run also holds no git or gh login: `GIT_CONFIG_GLOBAL=/dev/null`
+   and `GIT_CONFIG_NOSYSTEM=1` hide git's config files (and any credential helper in
+   them), `GIT_TERMINAL_PROMPT=0` stops git asking for a password, and `GH_CONFIG_DIR`
+   points at an empty dir made for the run, `<data_dir>/gh-config/<run-id>/` (outside the
+   checkout), so `gh` finds no login. The harness's own git (making the checkout) runs in
+   the harness's environment and is not affected.
 5. **Watch.** Every `poll_seconds` the watcher reads the run dir. It reads the screen for
    one thing only, the folder trust dialog (below).
 6. **Finish.** Claude Code writes its closing message after `result.json`, on its way out.
    So when `result.json` has appeared, the watcher types `/exit` and waits until the claude
    process has ended, or no transcript has grown for twice `poll_seconds`, at most 60
    seconds. Then it kills the session and waits (at most 10 seconds) for the process to
-   end. Only then does it copy the transcripts to `transcripts/` and delete the run's own
-   folder under the login's `projects/` (that one checkout slug only); a later write would
-   lose the last message and make the folder again. Then it writes `metrics.json`, deletes
-   the checkout and the run's agent-team state, and writes the final `status.json`.
+   end. The run can write its own run dir, so the harness then deletes every file there
+   that only the harness writes after a run (`judgement.json`, `metrics.json`, `pane.txt`,
+   `transcripts/`; the list is `HARNESS_FILES` in `harness/watch.py`), so nothing the run
+   planted passes for the harness's own. Only then does it copy the transcripts to
+   `transcripts/` and delete the run's own folder under the login's `projects/` (that one
+   checkout slug only); a later write would lose the last message and make the folder
+   again. Then it writes `metrics.json`, deletes the checkout, the run's gh config dir and
+   its agent-team state, and writes the final `status.json` whole. Its `run_id`,
+   `task_id`, `architecture`, `login`, `round_id` and `seed` come from the harness (the
+   launch plan and the round's `state.json`), never from the `status.json` on disk.
    Wall-clock still ends when `result.json` appeared.
 
 **The folder trust dialog.** Claude Code asks whether to trust each new folder, and every
@@ -452,8 +465,16 @@ Commands are checked as written and again with quotes and backslashes removed, s
 `g"i"t push` is still a push. The guard fails closed: it prints the deny before it logs,
 and if it cannot log or cannot read the call it exits 2, which blocks the call.
 
+The status line saves its quota readings to `<data_dir>/quota-snapshots/<run-id>.jsonl`,
+outside the run dir, so the read guard (which covers the data dir) denies the run's own
+tools that file.
+
 These guards match text and paths. They stop the usual ways a review run reaches outside
-its checkout. They are not a sandbox: a run that tries hard can get past them.
+its checkout. They are not a sandbox: a run that tries hard can get past them. So the
+harness also removes credentials from the run's environment (no git credential helper, no
+gh login, no GitHub token; see step 4 above), and nothing a run can write decides the
+quota gate, a score or a status: the gate asks the probe, the judge keeps its judgements in
+the round dir, and the finish step rebuilds `status.json` and `metrics.json` itself.
 
 **Runs are not hermetic.** Hooks given with `--settings` add to the login's own hooks and
 do not replace them, and the login's skills and `CLAUDE.md` load as usual. Every
@@ -465,7 +486,7 @@ architecture runs on the same login setup, so the comparison stays fair.
 |---|---|
 | `events.jsonl` | One line per event: `session` (with its transcript path), `blocked`, `stop`, `notification`, `startup-dialog`, `interruption` (source `ask`, `prompt` or `stop`), `stuck`. |
 | `activity/` | One empty file per session; its time is the session's last tool call or prompt. |
-| `quota-snapshots.jsonl` | Rate-limit readings from the status line (refreshed every 30 seconds), written when they change. |
+| `<data_dir>/quota-snapshots/<run-id>.jsonl` | Rate-limit readings from the status line (refreshed every 30 seconds), written when they change. Outside the run dir; feeds the quota change in `metrics.json` only. Runs from before this change kept the file in the run dir as `quota-snapshots.jsonl`; their `metrics.json` already holds the change. |
 | `metrics.json` | Run id, architecture, wall-clock (launch to result), tokens, messages, `agents`, `sessions`, `teammate_messages`, `team_degenerate`, interruptions, blocked calls by rule, quota change. |
 | `transcripts/` | Every transcript of the run: the lead, its subagents and its teammates. |
 
@@ -479,7 +500,9 @@ message a teammate sent the lead. For C and D, `team_degenerate` is true when it
 the teammates' work never reached the lead, so the run was a solo review.
 
 The quota change is the last snapshot minus the first, per window; a window that reset
-during the run has none. The first snapshot comes after the first model call, so that call
+during the run has none. A snapshot that could not be real is skipped: one stamped more
+than 60 seconds in the future, a used percentage outside 0 to 100, or a reset time more
+than 5 hours (5-hour window) or 7 days (weekly window) ahead. The first snapshot comes after the first model call, so that call
 is missed. Snapshots are whole percentage points, so one run's change is nearly always 0
 or 1 point. The ranking uses token cost instead (see [Write the scorecard](#write-the-scorecard)).
 
@@ -543,12 +566,11 @@ so it runs again too, under a new run id.
 
 ### The quota gate (R7, D9)
 
-Before each run, the loop reads the login's quota:
-
-- the newest status-line snapshot of any run on that login, if it is at most 15 minutes old
-  and neither window has passed its reset time; otherwise
-- a probe: `claude -p ok --model haiku --output-format stream-json --verbose` on the login,
-  which costs one tiny call. It reads the `rate_limit_event`.
+Before each run, the loop reads the login's quota with a probe:
+`claude -p ok --model haiku --output-format stream-json --verbose` on the login, which
+costs one tiny call. It reads the `rate_limit_event`. Status-line snapshots never decide
+the gate: a run can run shell commands, so it could forge them. They feed each run's
+quota change in `metrics.json` only.
 
 It stops the night when any of these is true, checked in this order:
 
@@ -557,7 +579,7 @@ It stops the night when any of these is true, checked in this order:
 | `weekly-max` | The login's 7-day utilization is at `weekly_max` (80%) or above, however little tonight has spent. | 0 |
 | `weekly-cap` | Tonight's runs have used `weekly_night_cap` (15%) of the login's weekly limit. | 0 |
 | `five-hour-cap` | The login's 5-hour window is at `five_hour_cap` (80%) or above. | 0 |
-| `quota-unknown` | No snapshot is fresh and the probe failed. The loop fails safe. | 1 |
+| `quota-unknown` | The probe failed. The loop fails safe. | 1 |
 
 The weekly cap is per night. A night runs from noon to noon in `night_timezone`
 (Australia/Sydney by default), so a start at 23:30 and another at 02:00 are one night and
@@ -661,7 +683,11 @@ events whose last `result` is the answer (`harness/claude_cli.py`).
 If the answer is not valid JSON with one verdict per finding, the judge is asked once more.
 A second bad answer marks the run `judge-error`. Run `judge` again to retry those runs.
 It skips runs it has judged already; `--force` judges every run again. It leaves runs that
-are still going for a later `judge`. It writes `runs/<run-id>/judgement.json`.
+are still going for a later `judge`. It writes each judgement to
+`rounds/<round-id>/judgements/<run-id>.json`, in the round dir, not the run dir: the run
+can write its run dir, so the judge never reuses a `judgement.json` found there (the
+finish step deletes it anyway). It takes each run's task and architecture from the round
+plan (`state.json`), not from the run's `status.json`.
 
 A run's score is the severity-weighted share of known findings it matched, minus 0.1 per
 invalid finding of severity low or above, never below 0. An invalid `info` finding costs
@@ -676,7 +702,9 @@ sent to the judge: it scores 0 and fails.
 uv run python -m harness.cli report <round-id> [--alert]
 ```
 
-`report` needs a judgement for every run that has started. It writes to
+`report` needs a judgement (in `rounds/<round-id>/judgements/`) for every run that has
+started. Like the judge, it takes each run's task and architecture from the round plan. It
+writes to
 `<data_dir>/rounds/<round-id>/`:
 
 - `scorecard.md` and `scorecard.json`: the full **scorecard**. It ranks the architectures

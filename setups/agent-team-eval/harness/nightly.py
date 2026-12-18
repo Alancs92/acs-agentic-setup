@@ -425,7 +425,8 @@ def _task_file(config: Config, task: Task) -> Path:
 
 
 def quota_reader(config: Config, *, probe: quota.Probe | None = None, clock: Callable[[], float] = time.time) -> quota.Reader:
-    """DEFAULT quota reader: a fresh status-line snapshot, else the headless probe."""
+    """DEFAULT quota reader: the headless probe, before every run. Status-line snapshots
+    never decide the gate (a run could forge them)."""
     probe = probe or quota.claude_probe(config)
     return lambda login: quota.current_reading(config.data_dir, login, probe=probe, now=clock())
 

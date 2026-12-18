@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Callable, Iterable, Protocol
@@ -41,7 +42,11 @@ from harness.hooks import events
 from harness.jsonio import read_jsonl
 
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-SNAPSHOTS_FILE = "quota-snapshots.jsonl"
+SNAPSHOTS_DIR = "quota-snapshots"
+"""<data_dir>/quota-snapshots/<run-id>.jsonl: a run's status-line readings. Outside the run
+dir, under the data dir the guard denies, so the run's own tools cannot read or write it."""
+FUTURE_TOLERANCE_SECONDS = 60  # a snapshot stamped later than now plus this is forged
+MAX_RESET_AHEAD = {"five_hour": 5 * 3600, "seven_day": 7 * 86400}  # seconds a window's reset can lie ahead
 _TEAMMATE_MESSAGE = re.compile(r"<teammate-message\b([^>]*)>(.*?)(?:</teammate-message>|$)", re.DOTALL)
 _SYSTEM_SENDER = re.compile(r"""\bteammate_id=["']system["']""")
 _REVIEW_CONTENT = re.compile(r"\[|\bfindings?\b", re.IGNORECASE)
@@ -93,9 +98,18 @@ def locate_transcripts(run: RunPaths, locators: Iterable[Locator] = DEFAULT_LOCA
     return list(seen.values())
 
 
+def snapshots_path(run_dir: Path) -> Path:
+    """Where the status line of the run at <data_dir>/runs/<run-id> saves its readings."""
+    run_dir = Path(run_dir)
+    return run_dir.parent.parent / SNAPSHOTS_DIR / f"{run_dir.name}.jsonl"
+
+
 def compute_metrics(
-    run_dir: Path, transcripts: Iterable[Path], *, started_at: float, ended_at: float, team: bool = False
+    run_dir: Path, transcripts: Iterable[Path], *, started_at: float, ended_at: float, team: bool = False,
+    snapshots: Path | None = None, now: float | None = None,
 ) -> dict:
+    """`snapshots` defaults to snapshots_path(run_dir); `now` (for checking them) to the
+    current time: the status line may still write after `ended_at`, while claude exits."""
     usage_by_id: dict[str, dict[str, int]] = {}
     model_by_id: dict[str, str] = {}
     sessions: set[str] = set()
@@ -136,17 +150,40 @@ def compute_metrics(
         "interruptions": sum(1 for e in run_events if e.get("kind") == "interruption"),
         "stuck": any(e.get("kind") == "stuck" for e in run_events),
         "blocked_calls": dict(Counter(str(e.get("rule")) for e in run_events if e.get("kind") == "blocked")),
-        "quota": quota_delta(Path(run_dir) / SNAPSHOTS_FILE),
+        "quota": quota_delta(snapshots or snapshots_path(run_dir), now=time.time() if now is None else now),
     }
 
 
-def quota_delta(path: Path) -> dict | None:
+def valid_snapshot(record: dict, *, now: float) -> bool:
+    """A status-line record that could be real: stamped no later than now + 60 s, every
+    window's used percentage a number from 0 to 100, and its reset time (if any) a number at
+    most 5 hours (five_hour) or 7 days (seven_day) after the stamp."""
+    ts, limits = record.get("ts"), record.get("rate_limits")
+    if not _is_number(ts) or ts > now + FUTURE_TOLERANCE_SECONDS or not isinstance(limits, dict) or not limits:
+        return False
+    for name, window in limits.items():
+        if not isinstance(window, dict):
+            return False
+        used, resets_at = window.get("used_percentage"), window.get("resets_at")
+        if used is not None and not (_is_number(used) and 0 <= used <= 100):
+            return False
+        if resets_at is not None and not (_is_number(resets_at) and resets_at <= ts + MAX_RESET_AHEAD.get(name, MAX_RESET_AHEAD["seven_day"])):
+            return False
+    return True
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def quota_delta(path: Path, *, now: float) -> dict | None:
     """Used percentage (0-100) per window at the first and last snapshot, and the change.
 
-    A window whose reset time moved during the run has no delta (`reset: true`). The first
-    snapshot comes after the run's first model call, so the delta misses that one call.
+    Records that fail valid_snapshot are skipped. A window whose reset time moved during the
+    run has no delta (`reset: true`). The first snapshot comes after the run's first model
+    call, so the delta misses that one call.
     """
-    snapshots = [s for s in read_jsonl(path) if isinstance(s.get("rate_limits"), dict)]
+    snapshots = [s for s in read_jsonl(path) if valid_snapshot(s, now=now)]
     if not snapshots:
         return None
     first, last = snapshots[0]["rate_limits"], snapshots[-1]["rate_limits"]
@@ -159,7 +196,7 @@ def quota_delta(path: Path) -> dict | None:
         entry = {"start": start, "end": end}
         if a.get("resets_at") != b.get("resets_at"):
             entry.update(delta=None, reset=True)
-        elif isinstance(start, (int, float)) and isinstance(end, (int, float)):
+        elif _is_number(start) and _is_number(end):
             entry["delta"] = round(end - start, 4)
         else:
             entry["delta"] = None

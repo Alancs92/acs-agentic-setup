@@ -23,6 +23,7 @@ import pytest
 from conftest import SETUP_DIR
 from harness.boundary import BoundaryError
 from harness.config import load_config
+from harness.hooks import block_outward
 from harness.launch import (
     ENV_ALLOWLIST,
     BriefError,
@@ -32,6 +33,7 @@ from harness.launch import (
     build_plan,
     launch_script,
     prepare_run,
+    session_env,
     start_run,
 )
 from harness.metrics import project_slug
@@ -248,7 +250,8 @@ def test_the_session_starts_from_an_empty_environment_plus_an_allowlist(world, m
         monkeypatch.setenv(name, value)
     plan = world.plan("c-team-generalists")
 
-    assert set(plan.env) <= set(ENV_ALLOWLIST) | {"LC_ALL", "CLAUDE_CONFIG_DIR", "ATE_RUN_DIR", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"}
+    assert set(plan.env) <= set(ENV_ALLOWLIST) | {"LC_ALL", "CLAUDE_CONFIG_DIR", "ATE_RUN_DIR", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
+                                                  "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GH_CONFIG_DIR"}
     assert plan.env["LC_ALL"] == "C" and plan.env["LOGNAME"] == "someone" and plan.env["TMPDIR"] == "/tmp/x"
     assert not set(LEAKY) & set(plan.env)
     head = launch_script(plan).splitlines()[1]
@@ -256,6 +259,54 @@ def test_the_session_starts_from_an_empty_environment_plus_an_allowlist(world, m
     assert '"TERM=${TERM:-xterm-256color}"' in head  # the pane's own terminal type
     for secret in ("secret-token", "secret-key", "example.invalid"):
         assert secret not in launch_script(plan)
+
+
+GH_TOKENS = {"GH_TOKEN": "gh-secret", "GITHUB_TOKEN": "github-secret", "GH_ENTERPRISE_TOKEN": "ghe-secret"}
+
+
+def test_the_run_environment_holds_no_git_or_gh_credentials(world, monkeypatch):
+    for name, value in GH_TOKENS.items():
+        monkeypatch.setenv(name, value)
+    plan = world.plan("a-solo")
+
+    assert plan.env["GIT_CONFIG_GLOBAL"] == "/dev/null"
+    assert plan.env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert plan.env["GIT_TERMINAL_PROMPT"] == "0"
+    assert plan.env["GH_CONFIG_DIR"] == str(plan.gh_config_dir)
+    assert not set(GH_TOKENS) & set(plan.env)
+    for secret in GH_TOKENS.values():
+        assert secret not in launch_script(plan)
+
+
+def test_the_token_variables_never_pass_the_allowlist_even_if_listed(monkeypatch):
+    monkeypatch.setattr("harness.launch.ENV_ALLOWLIST", (*ENV_ALLOWLIST, *GH_TOKENS))
+
+    env = session_env({"PATH": "/bin", **GH_TOKENS, "LC_GH_TOKEN": "x"})
+
+    assert not set(GH_TOKENS) & set(env)
+
+
+def test_the_gh_config_dir_is_empty_per_run_and_outside_the_checkout(world):
+    plan = world.plan("a-solo", run_id="r7")
+
+    prepare_run(plan, env=world.git_env)
+
+    gh_dir = Path(plan.env["GH_CONFIG_DIR"])
+    assert gh_dir.is_dir()
+    assert list(gh_dir.iterdir()) == []
+    assert plan.checkout.resolve() not in gh_dir.resolve().parents
+    assert gh_dir.resolve() != plan.checkout.resolve()
+    assert "r7" in gh_dir.name
+    assert plan.gh_config_dir != world.plan("a-solo", run_id="r8").gh_config_dir
+
+
+def test_harness_git_keeps_working_in_the_harness_environment(world):
+    """The checkout is made with the harness's own git setup, not the run's credential-free one."""
+    plan = world.plan("a-solo")
+
+    prepare_run(plan, env=world.git_env)
+
+    assert (plan.checkout / "app.py").read_text() == "x = 2\n"
 
 
 def test_an_unknown_placeholder_in_a_brief_is_refused(world):
@@ -343,6 +394,24 @@ def test_the_guard_also_covers_the_logins_session_state_and_protects_the_run_fil
     assert values("--protect") == [str(plan.run_dir / "settings.json"), str(plan.run_dir / "events.jsonl")]
 
 
+def test_the_status_line_writes_snapshots_to_a_harness_path_the_guard_denies(world):
+    plan = world.plan("a-solo")
+    prepare_run(plan, env=world.git_env)
+    settings = json.loads((plan.run_dir / "settings.json").read_text())
+    status_line = shlex.split(settings["statusLine"]["command"])
+    guard = shlex.split(next(g for g in settings["hooks"]["PreToolUse"] if g["matcher"] == "*")["hooks"][0]["command"])
+    values = lambda flag: [guard[i + 1] for i, a in enumerate(guard) if a == flag]
+
+    snapshots = Path(option(status_line, "--snapshots"))
+    assert snapshots == plan.snapshots_path
+    assert plan.run_dir not in snapshots.parents
+    for tool, key in (("Write", "file_path"), ("Read", "file_path")):
+        verdict = block_outward.check(
+            {"tool_name": tool, "tool_input": {key: str(snapshots)}, "cwd": str(plan.checkout)},
+            allow=block_outward._roots(values("--allow")), deny=block_outward._roots(values("--deny")), home=str(Path.home()))
+        assert verdict and verdict[0] == "read-guard", (tool, verdict)
+
+
 def test_a_records_glob_that_starts_too_high_guards_the_folders_it_matches(tmp_path):
     home = tmp_path / "home"
     record = home / "notes" / "p" / "pr-reviews" / "7" / "a.record.json"
@@ -363,7 +432,7 @@ def tmux():
 
 
 def test_one_stub_run_end_to_end(world, tmux, monkeypatch):
-    for name, value in LEAKY.items():  # inherited by the tmux server; the launch must drop them
+    for name, value in {**LEAKY, **GH_TOKENS}.items():  # inherited by the tmux server; the launch must drop them
         monkeypatch.setenv(name, value)
     plan = world.plan("c-team-generalists")
     prepare_run(plan, env=world.git_env)
@@ -374,6 +443,7 @@ def test_one_stub_run_end_to_end(world, tmux, monkeypatch):
     assert status["status"] == "done", status
     assert not tmux.has_session(plan.session)
     assert not plan.checkout.exists()
+    assert not plan.gh_config_dir.exists()  # removed at cleanup
     result = json.loads((plan.run_dir / "result.json").read_text())
     assert result["task_id"] == "t1"
     assert (plan.run_dir / "review.md").exists()
@@ -383,6 +453,8 @@ def test_one_stub_run_end_to_end(world, tmux, monkeypatch):
     assert seen["env"]["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"] == "1"
     assert seen["env"]["CLAUDE_CODE_EFFORT_LEVEL"] is None
     assert not set(LEAKY) & set(seen["env_names"])
+    assert not set(GH_TOKENS) & set(seen["env_names"])
+    assert {"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GH_CONFIG_DIR"} <= set(seen["env_names"])
     assert set(seen["env_names"]) <= set(plan.env) | {"TERM", "__CF_USER_TEXT_ENCODING"}, seen["env_names"]
     assert seen["argv"] == list(plan.argv[1:])
     assert Path(seen["cwd"]).resolve() == plan.checkout.resolve()

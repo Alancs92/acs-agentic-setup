@@ -192,6 +192,52 @@ def test_a_valid_result_finishes_the_run(run):
     assert json.loads((run.target.run_dir / "result.json").read_text())["architecture"] == "c-team-generalists"
 
 
+def plant_harness_files(run_dir):
+    """What a run could leave to fool the finish, the judge or the scorecard."""
+    (run_dir / "judgement.json").write_text(json.dumps({"status": "judged", "run_status": "done", "score": 1.0, "passed": True}))
+    (run_dir / "metrics.json").write_text(json.dumps({"interruptions": 0, "wall_clock_seconds": 1}))
+    (run_dir / "transcripts").mkdir()
+    (run_dir / "transcripts" / "forged.jsonl").write_text("{}\n")
+    (run_dir / "status.json").write_text(json.dumps({
+        "run_id": "r-other", "task_id": "t-other", "architecture": "a-solo", "round_id": "round-other",
+        "seed": 1, "status": "done", "login": "someone-else"}))
+
+
+def test_the_finish_deletes_harness_files_the_run_planted_and_rebuilds_status_from_the_plan(run):
+    plant_harness_files(run.target.run_dir)
+    run.write_result()
+    identity = {"run_id": "r1", "task_id": "t1", "architecture": "c-team-generalists", "round_id": "round-1",
+                "seed": 7, "login": "personal"}
+
+    run.watch(identity=identity)
+
+    run_dir = run.target.run_dir
+    assert not (run_dir / "judgement.json").exists()
+    assert not (run_dir / "transcripts" / "forged.jsonl").exists()
+    assert run.metrics()["wall_clock_seconds"] != 1  # the harness's own metrics.json
+    status = run.status()
+    assert {k: status[k] for k in identity} == identity
+    assert status["status"] == "done"
+
+
+def test_the_finish_never_keeps_identity_fields_from_the_status_on_disk(run):
+    plant_harness_files(run.target.run_dir)
+    run.write_result()
+
+    run.watch()
+
+    status = run.status()
+    assert (status["run_id"], status["architecture"]) == ("r1", "c-team-generalists")
+    assert "t-other" not in status.values() and "round-other" not in status.values()
+    assert "someone-else" not in status.values() and status.get("seed") != 1
+
+
+def test_the_harness_files_are_listed_in_one_place():
+    from harness.watch import HARNESS_FILES
+
+    assert {"judgement.json", "metrics.json", "pane.txt", "transcripts"} <= set(HARNESS_FILES)
+
+
 def test_the_run_s_transcripts_are_copied_into_the_run_dir(run):
     shutil.copytree(FIXTURES, run.slug)
     run.write_result()

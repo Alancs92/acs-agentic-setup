@@ -5,8 +5,8 @@ Three steps, so tests and the round loop can stop after any of them:
   build_plan   check the login may see the task (R5), render the architecture's brief, and
                work out the command, environment and paths. No side effects.
   prepare_run  make the run dir (brief.md, settings.json, mcp.json, result.schema.json,
-               launch.sh, status.json) and the checkout, and copy the architecture's
-               agents/*.md into the checkout's .claude/agents/.
+               launch.sh, status.json), the run's empty gh config dir and the checkout,
+               and copy the architecture's agents/*.md into the checkout's .claude/agents/.
   start_run    start `sh <run dir>/launch.sh` in a detached tmux session `ate-<run-id>`.
 
 Every tmux call (runs and the nightly loop) goes through `Tmux`: a named server, `ate` by
@@ -23,8 +23,15 @@ started by `env -i`: the session gets an empty environment plus ENV_ALLOWLIST (t
 the harness's environment; TERM from the tmux pane), CLAUDE_CONFIG_DIR set to the login's
 dir, ATE_RUN_DIR, and CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 only for the team
 architectures. Nothing else gets through: no token or API key (CLAUDE_CODE_OAUTH_TOKEN,
-ANTHROPIC_*), no parent Claude Code session's markers (CLAUDECODE), no effort or model
-override. A tmux session would otherwise inherit the tmux server's environment.
+ANTHROPIC_*, and never GH_TOKEN, GITHUB_TOKEN or GH_ENTERPRISE_TOKEN), no parent Claude Code
+session's markers (CLAUDECODE), no effort or model override. A tmux session would otherwise
+inherit the tmux server's environment.
+
+The run holds no git or gh credentials: GIT_CONFIG_GLOBAL=/dev/null and
+GIT_CONFIG_NOSYSTEM=1 hide git's config files (and any credential helper in them),
+GIT_TERMINAL_PROMPT=0 stops git asking for a password, and GH_CONFIG_DIR points at an empty
+per-run dir, <data_dir>/gh-config/<run-id>, so gh finds no login. The harness's own git
+(making the checkout) runs in the harness's environment and keeps working.
 """
 
 from __future__ import annotations
@@ -44,7 +51,7 @@ from harness import boundary, settings
 from harness.checkout import make_checkout
 from harness.config import Config, Login
 from harness.jsonio import read_json, write_json
-from harness.metrics import project_slug
+from harness.metrics import project_slug, snapshots_path
 from harness.tasks import Task
 from harness.result import SCHEMA_PATH
 
@@ -63,13 +70,34 @@ UNSET_ENV = (
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_MODEL",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
 )
-"""Variables that would change a headless claude call (judge, quota probe, build-tasks).
-A run's own session needs no list: it starts from `env -i` and ENV_ALLOWLIST."""
+"""Variables that would change a headless claude call (judge, quota probe, build-tasks), and
+the GitHub tokens no harness-started claude needs. A run's own session starts from `env -i`
+and ENV_ALLOWLIST, and NEVER_PASSED is taken out again on top."""
 
 ENV_ALLOWLIST = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM", "TMPDIR", "SHELL")
 """The harness variables a run's session gets, with every LC_* variable. TERM comes from the
 tmux pane, not the harness."""
+
+NEVER_PASSED = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
+"""GitHub tokens: never in a run's environment, even if ENV_ALLOWLIST grows to name them."""
+
+GH_CONFIG_DIRS = "gh-config"
+"""<data_dir>/gh-config/<run-id>: the empty gh config dir each run gets, so gh finds no login."""
+
+
+def credential_env(gh_config_dir: Path) -> dict[str, str]:
+    """What a run's session gets so git and gh hold no credentials: no global or system git
+    config (where a credential helper lives), no git password prompt, and an empty gh config."""
+    return {
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GH_CONFIG_DIR": str(gh_config_dir),
+    }
 
 PLACEHOLDERS = ("task_id", "task", "run_id", "run_dir", "checkout", "result_schema", "review_guide")
 _PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_]+)\s*\}\}")
@@ -104,6 +132,16 @@ class LaunchPlan:
     @property
     def settings_path(self) -> Path:
         return self.run_dir / "settings.json"
+
+    @property
+    def gh_config_dir(self) -> Path:
+        """Outside the run dir and the checkout; made by prepare_run, removed at the finish."""
+        return self.data_dir / GH_CONFIG_DIRS / self.run_id
+
+    @property
+    def snapshots_path(self) -> Path:
+        """The status line's quota readings: harness-owned, outside the run dir."""
+        return snapshots_path(self.run_dir)
 
 
 def build_plan(config: Config, login: Login, task: Task, architecture_dir: str | Path, run_id: str) -> LaunchPlan:
@@ -162,6 +200,7 @@ def build_plan(config: Config, login: Login, task: Task, architecture_dir: str |
 
     env = session_env(os.environ)
     env.update({"CLAUDE_CONFIG_DIR": str(login.config_dir), "ATE_RUN_DIR": str(run_dir)})
+    env.update(credential_env(config.data_dir / GH_CONFIG_DIRS / run_id))
     if team:
         env["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"] = "1"
     deny = settings.guarded_roots(
@@ -202,6 +241,8 @@ def session_env(source: Mapping[str, str]) -> dict[str, str]:
     env.update({name: value for name, value in source.items() if name.startswith("LC_") and value})
     env.setdefault("PATH", "/usr/bin:/bin")
     env.setdefault("HOME", str(Path.home()))
+    for name in NEVER_PASSED:
+        env.pop(name, None)
     return env
 
 
@@ -220,6 +261,8 @@ def render_brief(path: Path, values: Mapping[str, str]) -> str:
 def prepare_run(plan: LaunchPlan, *, env: Mapping[str, str] | None = None, now: float | None = None) -> None:
     """Make the run dir and the checkout. `env` is for git (tests isolate it)."""
     plan.run_dir.mkdir(parents=True, exist_ok=False)
+    shutil.rmtree(plan.gh_config_dir, ignore_errors=True)  # empty, whatever an earlier attempt left
+    plan.gh_config_dir.mkdir(mode=0o700, parents=True)
     make_checkout(plan.repo, plan.task.head_ref, plan.task.base_ref, plan.checkout, env=env)
 
     agents_src = plan.architecture_dir / "agents"
@@ -239,6 +282,7 @@ def prepare_run(plan: LaunchPlan, *, env: Mapping[str, str] | None = None, now: 
         allow=list(plan.allow),
         deny=list(plan.deny),
         teams=settings.team_roots(plan.config_dir, home=Path.home()),
+        snapshots=plan.snapshots_path,
     )
     plan.settings_path.write_text(json.dumps(run_settings, indent=2))
     (plan.run_dir / "launch.sh").write_text(launch_script(plan))

@@ -57,7 +57,7 @@ work content. `tests/test_docs.py` fails when a module or test file below has no
 |---|---|
 | [`harness/hooks/block_outward.py`](harness/hooks/block_outward.py) | The PreToolUse guard: outward writes, answer leaks, the read guard, MCP and web tools. |
 | [`harness/hooks/unattended.py`](harness/hooks/unattended.py) | Questions, prompts and stops: the fixed reply and the interruption count (R2). |
-| [`harness/hooks/statusline.py`](harness/hooks/statusline.py) | Writes the status line's quota readings to the run dir. |
+| [`harness/hooks/statusline.py`](harness/hooks/statusline.py) | Writes the status line's quota readings to a harness-owned file outside the run dir. |
 | [`harness/hooks/events.py`](harness/hooks/events.py) | The run's event log (`events.jsonl`) and its lock. |
 
 ## Tests

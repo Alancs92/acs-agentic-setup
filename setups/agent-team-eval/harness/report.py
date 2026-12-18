@@ -1,7 +1,9 @@
 """The scorecard: rank the architectures of a round, show spread and cost, and summarise (R8, R9).
 
 `report <round-id>` reads every started run of the round (see harness/judge.py for which
-runs those are) with its status.json, judgement.json and metrics.json, and writes to
+runs those are) with its status.json and metrics.json (both rebuilt by the harness when the
+run finished), its judgement (rounds/<round-id>/judgements/<run-id>.json, the judge's own)
+and its task and architecture from the round plan, never from the run dir, and writes to
 rounds/<round-id>/:
 
   scorecard.json, scorecard.md  the full scorecard: ranking, every run with its cost, the
@@ -53,7 +55,7 @@ from typing import Callable, Iterable
 from harness import notify
 from harness.config import Config, ConfigError, ensure_outside_repo
 from harness.jsonio import read_json, write_json, write_text
-from harness.judge import JUDGEMENT_FILE, JudgeError, round_run_dirs, round_state
+from harness.judge import JudgeError, judgement_path, round_run_dirs, round_state, run_identity
 from harness.launch import TEAM_ARCHITECTURES
 
 TOKEN_COST_WEIGHTS = {
@@ -88,12 +90,13 @@ def write_report(config: Config, round_id: str, *, out: Callable[[str], None] = 
     if not run_dirs:
         raise ReportError(f"round {round_id!r} has no started run yet, so there is nothing to report")
 
+    judgements = {d.name: judgement_path(config.data_dir, round_id, d.name) for d in run_dirs}
     unjudged = [f"{d.name} ({read_json(d / 'status.json').get('status') or 'no status'})"
-                for d in run_dirs if not (d / JUDGEMENT_FILE).is_file()]
+                for d in run_dirs if not judgements[d.name].is_file()]
     if unjudged:
         raise ReportError(f"runs {', '.join(unjudged)} have no judgement; run `judge {round_id}` first, "
                           "after every run has ended")
-    runs = [_run_row(d) for d in run_dirs]
+    runs = [_run_row(d, judgements[d.name], run_identity(state, d)) for d in run_dirs]
 
     picks = _picks(round_dir, state.get("seed", round_id), runs)
     overridden = _apply_owner_verdicts(round_dir / SPOT_CHECKS_FILE, runs, picks, warn=lambda m: out(f"warning: {m}"))
@@ -133,15 +136,19 @@ def _copy_to_notes(config: Config, round_id: str, summary: str, *, warn: Callabl
     return target
 
 
-def _run_row(run_dir: Path) -> dict:
-    status, judgement, metrics = (read_json(run_dir / name) for name in ("status.json", JUDGEMENT_FILE, "metrics.json"))
+def _run_row(run_dir: Path, judgement_file: Path, identity: dict) -> dict:
+    """One run's row. Task and architecture are the round plan's (`identity`), the judgement
+    is the judge's own in the round dir; status.json and metrics.json are the files the
+    finish step rebuilt after the run."""
+    status, metrics = (read_json(run_dir / name) for name in ("status.json", "metrics.json"))
+    judgement = read_json(judgement_file)
     quota = metrics.get("quota") if isinstance(metrics.get("quota"), dict) else {}
     tokens = metrics.get("tokens")
     judged = judgement.get("status") == "judged" and status.get("status") == "done"
-    architecture = status.get("architecture") or judgement.get("architecture")
+    architecture = identity.get("architecture") or judgement.get("architecture")
     return {
         "run_id": run_dir.name,
-        "task_id": status.get("task_id") or judgement.get("task_id"),
+        "task_id": identity.get("task_id") or judgement.get("task_id"),
         "architecture": architecture,
         "status": status.get("status"),
         "judge_status": judgement.get("status"),

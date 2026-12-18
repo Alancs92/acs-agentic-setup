@@ -15,7 +15,16 @@ import pytest
 
 from conftest import SETUP_DIR
 from harness.hooks import events
-from harness.metrics import compute_metrics, locate_transcripts, project_slug, session_event_locator, slug_dir_locator
+from harness.metrics import (
+    compute_metrics,
+    locate_transcripts,
+    project_slug,
+    quota_delta,
+    session_event_locator,
+    slug_dir_locator,
+    snapshots_path,
+    valid_snapshot,
+)
 from hook_runner import run_hook
 
 FIXTURES = SETUP_DIR / "tests" / "fixtures" / "transcripts"
@@ -124,7 +133,8 @@ def test_interruptions_blocked_calls_and_stuck_come_from_the_events(target):
 
 
 def statusline(target, payload: dict) -> str:
-    code, out = run_hook("statusline.py", ["--run-dir", str(target.run_dir)], json.dumps(payload))
+    code, out = run_hook("statusline.py", ["--run-dir", str(target.run_dir), "--snapshots", str(snapshots_path(target.run_dir))],
+                         json.dumps(payload))
     assert code == 0
     return out
 
@@ -142,9 +152,66 @@ def test_the_status_line_saves_rate_limit_snapshots_only_when_they_change(target
     statusline(target, {"session_id": "s-lead", "rate_limits": windows(10, 40)})
     statusline(target, {"session_id": "s-lead", "rate_limits": windows(14, 41)})
 
-    lines = (target.run_dir / "quota-snapshots.jsonl").read_text().splitlines()
+    lines = snapshots_path(target.run_dir).read_text().splitlines()
     assert [json.loads(line)["rate_limits"]["five_hour"]["used_percentage"] for line in lines] == [10, 14]
     assert out.strip()
+
+
+def test_snapshots_live_outside_the_run_dir_in_a_harness_path(target):
+    statusline(target, {"rate_limits": windows(10, 40)})
+
+    path = snapshots_path(target.run_dir)
+    assert path == target.run_dir.parent.parent / "quota-snapshots" / "r1.jsonl"
+    assert path.is_file()
+    assert sorted(p.name for p in target.run_dir.iterdir()) == []  # nothing in the run dir
+
+
+def test_a_snapshot_planted_in_the_run_dir_is_not_read(target):
+    (target.run_dir / "quota-snapshots.jsonl").write_text(json.dumps({"ts": 100.0, "rate_limits": windows(0, 0)}) + "\n")
+
+    assert compute_metrics(target.run_dir, [], started_at=0, ended_at=1)["quota"] is None
+
+
+NOW = 1_800_000_000.0
+HOUR, DAY = 3600.0, 86400.0
+
+
+def record(ts=NOW, five=10.0, seven=40.0, five_reset=NOW + HOUR, seven_reset=NOW + DAY):
+    return {"ts": ts, "rate_limits": {"five_hour": {"used_percentage": five, "resets_at": five_reset},
+                                      "seven_day": {"used_percentage": seven, "resets_at": seven_reset}}}
+
+
+def test_a_plausible_snapshot_is_valid():
+    assert valid_snapshot(record(), now=NOW)
+    assert valid_snapshot(record(ts=NOW + 59), now=NOW)
+    assert valid_snapshot(record(five=0, seven=100, five_reset=NOW + 5 * HOUR, seven_reset=NOW + 7 * DAY), now=NOW)
+
+
+@pytest.mark.parametrize("bad", [
+    record(ts=NOW + 61),  # written in the future
+    record(ts="soon"),
+    record(seven_reset=NOW + 7 * DAY + 1),  # the weekly window never resets more than 7 days ahead
+    record(five_reset=NOW + 5 * HOUR + 1),  # the 5-hour window never resets more than 5 hours ahead
+    record(five=-1),
+    record(seven=100.5),
+    record(five=True),
+    {"ts": NOW, "rate_limits": {"five_hour": {"used_percentage": 10, "resets_at": "later"}}},
+    {"ts": NOW, "rate_limits": "low"},
+])
+def test_a_future_or_impossible_snapshot_is_rejected(bad):
+    assert not valid_snapshot(bad, now=NOW)
+
+
+def test_the_quota_delta_skips_rejected_snapshots(tmp_path):
+    path = tmp_path / "s.jsonl"
+    lines = [record(five=10, seven=40), record(ts=NOW + 10 * DAY, five=0, seven=0), record(five=12, seven=200),
+             record(ts=NOW + 30, five=14, seven=41)]
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+    quota = quota_delta(path, now=NOW + 40)
+
+    assert quota["five_hour"] == {"start": 10, "end": 14, "delta": 4}
+    assert quota["seven_day"] == {"start": 40, "end": 41, "delta": 1}
 
 
 def test_the_quota_delta_is_last_snapshot_minus_first(target):

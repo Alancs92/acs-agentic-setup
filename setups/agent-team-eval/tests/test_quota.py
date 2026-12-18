@@ -32,53 +32,49 @@ def write_snapshots(data_dir, run_id, login, *snapshots):
     (run_dir / "quota-snapshots.jsonl").write_text("\n".join(lines) + "\n")
 
 
-# The reader: status-line snapshots.
+# The reader: always the probe. A run can write status-line snapshots, so they never decide the gate.
 
 
-def test_the_newest_snapshot_of_the_login_is_read_as_fractions_with_its_age(tmp_path):
-    write_snapshots(tmp_path, "r-1", "personal", (100.0, 10.0, 40.0), (200.0, 12.0, 41.0))
-    write_snapshots(tmp_path, "r-2", "personal", (300.0, 20.0, 45.0))
-    write_snapshots(tmp_path, "r-3", "work", (400.0, 90.0, 90.0))
-
-    snap = quota.newest_snapshot(tmp_path, "personal", now=350.0)
-
-    assert snap.reading.five_hour == pytest.approx(0.20)
-    assert snap.reading.seven_day == pytest.approx(0.45)
-    assert snap.reading.seven_day_resets_at == 9000
-    assert snap.reading.source == "statusline"
-    assert snap.age == pytest.approx(50.0)
+def forge_low_snapshots(data_dir, run_id="r-1", *, ts=1000.0):
+    """A run that writes snapshots showing almost no use, in its run dir and the harness path."""
+    write_snapshots(data_dir, run_id, "personal", (ts, 1.0, 1.0))
+    harness_copy = data_dir / "quota-snapshots" / f"{run_id}.jsonl"
+    harness_copy.parent.mkdir(parents=True, exist_ok=True)
+    harness_copy.write_text((data_dir / "runs" / run_id / "quota-snapshots.jsonl").read_text())
 
 
-def test_a_half_written_or_broken_snapshot_line_is_skipped(tmp_path):
-    write_snapshots(tmp_path, "r-1", "personal", (100.0, 10.0, 40.0))
-    with (tmp_path / "runs" / "r-1" / "quota-snapshots.jsonl").open("a") as out:
-        out.write('[1, 2]\n{"ts": 900.0, "rate_limits": {"five_hour": {"used_perc')
-
-    assert quota.newest_snapshot(tmp_path, "personal", now=150.0).reading.at == 100.0
-
-
-def test_no_snapshot_reads_as_none(tmp_path):
-    write_snapshots(tmp_path, "r-3", "work", (400.0, 90.0, 90.0))
-
-    assert quota.newest_snapshot(tmp_path, "personal", now=500.0) is None
-
-
-def test_a_fresh_snapshot_is_used_without_a_probe(tmp_path):
-    write_snapshots(tmp_path, "r-1", "personal", (1000.0, 30.0, 50.0))
-
-    got = quota.current_reading(tmp_path, LOGIN, probe=_no_probe, now=1060.0)
-
-    assert got.seven_day == pytest.approx(0.50)
-
-
-@pytest.mark.parametrize("now", [1000.0 + quota.MAX_SNAPSHOT_AGE_SECONDS + 1, 5001.0])
-def test_an_old_snapshot_or_one_past_its_reset_is_unknown_so_the_probe_answers(tmp_path, now):
-    write_snapshots(tmp_path, "r-1", "personal", (1000.0, 30.0, 50.0))
+def test_a_forged_low_snapshot_does_not_open_the_gate_when_the_probe_shows_high_use(tmp_path):
+    forge_low_snapshots(tmp_path)
     probed = []
 
-    got = quota.current_reading(tmp_path, LOGIN, probe=lambda login: probed.append(login) or reading(0.61), now=now)
+    def high(login):
+        probed.append(login)
+        return reading(0.95, five_hour=0.95, at=1060.0)
+
+    gate = quota.QuotaGate(CAPS, {}, lambda login: quota.current_reading(tmp_path, login, probe=high, now=1060.0))
+    stop = gate.check(LOGIN)
 
     assert probed == [LOGIN]
+    assert not stop.go
+    assert stop.kind == "weekly-max"
+
+
+def test_a_failed_probe_stops_the_gate_even_with_a_fresh_snapshot(tmp_path):
+    forge_low_snapshots(tmp_path)
+
+    def broken(login):
+        raise quota.QuotaError("probe exited with 1")
+
+    gate = quota.QuotaGate(CAPS, {}, lambda login: quota.current_reading(tmp_path, login, probe=broken, now=1060.0))
+    stop = gate.check(LOGIN)
+
+    assert not stop.go
+    assert stop.kind == "quota-unknown"
+
+
+def test_the_reader_is_the_probe(tmp_path):
+    got = quota.current_reading(tmp_path, LOGIN, probe=lambda login: reading(0.61), now=10.0)
+
     assert got.seven_day == 0.61
 
 
@@ -263,7 +259,3 @@ def test_each_night_takes_its_own_baseline_so_a_new_night_may_run_again():
     assert last.go
     assert last.night_weekly == pytest.approx(0.04)
     assert (log_one["personal"]["weekly_used"], log_two["personal"]["weekly_used"]) == pytest.approx((0.16, 0.04))
-
-
-def _no_probe(login):
-    raise AssertionError("the probe must not run when a fresh snapshot exists")
