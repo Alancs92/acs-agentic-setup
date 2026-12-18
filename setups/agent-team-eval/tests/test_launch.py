@@ -1,0 +1,573 @@
+"""R1: the launch plan for a run, and one run end to end with a stub `claude` in a real tmux.
+
+The stub (tests/fixtures/stub-claude) records the argv and environment it got, runs the
+guard hook and the question hook from the run's settings.json the way Claude Code would,
+writes a transcript with a repeated message id and a subagent file, writes review.md and
+result.json, and then waits like an interactive session until it is killed.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import re
+import shlex
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+
+from conftest import SETUP_DIR
+from harness.boundary import BoundaryError
+from harness.config import load_config
+from harness.launch import (
+    ENV_ALLOWLIST,
+    BriefError,
+    Tmux,
+    TmuxSession,
+    attach_command,
+    build_plan,
+    launch_script,
+    prepare_run,
+    start_run,
+)
+from harness.metrics import project_slug
+from harness.settings import review_record_dirs
+from harness.tasks import APPROVED, PENDING, Finding, Task, TaskSet, load_task_file, save_set
+from harness.watch import watch_run
+
+STUB = SETUP_DIR / "tests" / "fixtures" / "stub-claude"
+
+BRIEF = """# Review
+TASK_ID={{task_id}}
+RUN_DIR={{run_dir}}
+Schema: {{result_schema}}
+Guide: {{review_guide}}
+
+{{task}}
+
+Example: {"findings": []}
+"""
+
+CONFIG = """\
+data_dir = "{data_dir}"
+claude_bin = "{claude_bin}"
+
+[logins.personal]
+config_dir = "{login_dir}"
+classes = ["public", "personal"]
+
+[repos.sample]
+path = "{repo}"
+record_repo = "example/sample"
+data_class = "personal"
+
+[repos.other]
+path = "{other_repo}"
+record_repo = "example/other"
+data_class = "personal"
+
+[build]
+review_records = ["{notes}/Projects/*/pr-reviews/*/*.record.json"]
+"""
+
+
+@pytest.fixture
+def world(tmp_path, git_env):
+    """Config, login dir, four architecture dirs and a task over a small source repo."""
+    data = tmp_path / "data"
+    login_dir = tmp_path / "login"
+    login_dir.mkdir()
+    repo = tmp_path / "source-repo"
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        CONFIG.replace("{data_dir}", str(data))
+        .replace("{claude_bin}", str(STUB))
+        .replace("{login_dir}", str(login_dir))
+        .replace("{repo}", str(repo))
+        .replace("{other_repo}", str(tmp_path / "elsewhere" / "other-repo"))
+        .replace("{notes}", str(tmp_path / "notes"))
+    )
+    config = load_config(config_path)
+
+    archs = tmp_path / "architectures"
+    for name, teammates in {
+        "a-solo": [],
+        "b-hub-and-spoke": [],
+        "c-team-generalists": ["generalist-1", "generalist-2", "generalist-3"],
+        "d-team-specialists": ["security", "correctness", "tests", "maintainability"],
+    }.items():
+        (archs / name).mkdir(parents=True)
+        (archs / name / "brief.md").write_text(BRIEF)
+        for mate in teammates:
+            (archs / name / "agents").mkdir(exist_ok=True)
+            (archs / name / "agents" / f"{mate}.md").write_text(f"---\nname: {mate}\ndescription: x\n---\nReview.\n")
+
+    repo.mkdir()
+    run = lambda *a: subprocess.run(["git", "-C", str(repo), *a], env=git_env, check=True, capture_output=True)
+    run("init", "-q", "-b", "main")
+    (repo / "app.py").write_text("x = 1\n")
+    run("add", ".")
+    run("commit", "-qm", "base")
+    run("checkout", "-qb", "feature")
+    (repo / "app.py").write_text("x = 2\n")
+    run("commit", "-qam", "change")
+    task = Task(
+        id="t1",
+        kind="planted",
+        source_repo="sample",
+        head_ref="feature",
+        base_ref="main",
+        data_class="personal",
+        known_answer=(Finding(id="K1", severity="high", file="app.py", line=1, title="x", description="y"),),
+        review_instructions="Review the change on `review` against `base`.",
+    )
+
+    def save(status=APPROVED, set_id="set-1", t=task):
+        save_set(data, TaskSet(id=set_id, status=status, created_at="2026-12-18", tasks=(t,)))
+        return data / "tasks" / set_id / t.id / "task.json"
+
+    task_path = save()
+
+    class World:
+        pass
+
+    w = World()
+    w.config, w.login = config, config.logins["personal"]
+    w.archs, w.task, w.task_path, w.data, w.login_dir, w.git_env = archs, load_task_file(task_path), task_path, data, login_dir, git_env
+    w.save, w.tmp = save, tmp_path
+    w.plan = lambda arch, run_id="r1": build_plan(w.config, w.login, w.task, archs / arch, run_id)
+    return w
+
+
+def option(argv, flag):
+    return argv[argv.index(flag) + 1]
+
+
+@pytest.mark.parametrize("arch", ["a-solo", "b-hub-and-spoke", "c-team-generalists", "d-team-specialists"])
+def test_every_plan_has_the_login_model_effort_bypass_and_run_settings(world, arch):
+    plan = world.plan(arch)
+
+    assert plan.argv[0] == str(STUB)
+    assert option(plan.argv, "--model") == "claude-opus-5-5"
+    assert option(plan.argv, "--effort") == "high"
+    assert "--dangerously-skip-permissions" in plan.argv
+    assert option(plan.argv, "--settings") == str(plan.run_dir / "settings.json")
+    assert "--strict-mcp-config" in plan.argv
+    assert option(plan.argv, "--mcp-config") == str(plan.run_dir / "mcp.json")
+    assert plan.env["CLAUDE_CONFIG_DIR"] == str(world.login_dir)
+    assert plan.session == "ate-r1"
+    assert plan.run_dir == world.config.data_dir / "runs" / "r1"
+    assert plan.checkout == world.config.data_dir / "checkouts" / "r1"
+
+
+@pytest.mark.parametrize("arch", ["a-solo", "b-hub-and-spoke"])
+def test_solo_and_hub_and_spoke_plans_have_agent_teams_off(world, arch):
+    plan = world.plan(arch)
+
+    assert not plan.team
+    assert "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS" not in plan.env
+    assert "--teammate-mode" not in plan.argv
+
+
+@pytest.mark.parametrize("arch", ["c-team-generalists", "d-team-specialists"])
+def test_team_plans_turn_agent_teams_on_in_process(world, arch):
+    plan = world.plan(arch)
+
+    assert plan.team
+    assert plan.env["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"] == "1"
+    assert option(plan.argv, "--teammate-mode") == "in-process"
+
+
+def test_a_variadic_mcp_config_never_swallows_the_prompt(world):
+    argv = world.plan("a-solo").argv
+
+    after = argv[argv.index("--mcp-config") + 2]
+    assert after.startswith("--")
+
+
+def test_the_prompt_is_the_brief_rendered_with_the_task_and_run_dir(world):
+    plan = world.plan("c-team-generalists")
+
+    assert plan.argv[-1] == plan.prompt
+    assert "TASK_ID=t1" in plan.prompt
+    assert f"RUN_DIR={plan.run_dir}" in plan.prompt
+    assert f"Schema: {plan.run_dir / 'result.schema.json'}" in plan.prompt
+    assert "Review the change on `review` against `base`." in plan.prompt
+    assert 'Example: {"findings": []}' in plan.prompt
+    assert "Guide: \n" in plan.prompt  # no review_guide configured
+
+
+def test_a_configured_review_guide_is_copied_into_the_run_dir_and_named_in_the_brief(world):
+    guide = world.tmp / "REVIEW.md"
+    guide.write_text("# How we review\n")
+    config = dataclasses.replace(world.config, review_guide=guide)
+    plan = build_plan(config, world.login, world.task, world.archs / "a-solo", "r1")
+
+    prepare_run(plan, env=world.git_env)
+
+    copied = plan.run_dir / "review-guide.md"
+    assert copied.read_text() == "# How we review\n"
+    assert f"Guide: {copied}" in plan.prompt
+
+
+def test_a_repo_review_guide_overrides_the_global_one(world):
+    (world.tmp / "ALL.md").write_text("# Everyone\n")
+    (world.tmp / "SAMPLE.md").write_text("# This repo\n")
+    repos = {**world.config.repos, "sample": dataclasses.replace(world.config.repos["sample"], review_guide=world.tmp / "SAMPLE.md")}
+    config = dataclasses.replace(world.config, review_guide=world.tmp / "ALL.md", repos=repos)
+    plan = build_plan(config, world.login, world.task, world.archs / "a-solo", "r1")
+
+    prepare_run(plan, env=world.git_env)
+
+    assert (plan.run_dir / "review-guide.md").read_text() == "# This repo\n"
+
+
+def test_a_missing_review_guide_is_refused(world):
+    config = dataclasses.replace(world.config, review_guide=world.tmp / "nope.md")
+
+    with pytest.raises(ValueError, match="review_guide"):
+        build_plan(config, world.login, world.task, world.archs / "a-solo", "r1")
+
+
+LEAKY = {
+    "CLAUDE_CODE_OAUTH_TOKEN": "secret-token",
+    "ANTHROPIC_API_KEY": "secret-key",
+    "ANTHROPIC_BASE_URL": "https://example.invalid",
+    "CLAUDECODE": "1",
+    "CLAUDE_CODE_EFFORT_LEVEL": "low",
+    "SOME_OTHER_TOOL_TOKEN": "x",
+}
+
+
+def test_the_session_starts_from_an_empty_environment_plus_an_allowlist(world, monkeypatch):
+    for name, value in {**LEAKY, "LC_ALL": "C", "LOGNAME": "someone", "SHELL": "/bin/sh", "TMPDIR": "/tmp/x"}.items():
+        monkeypatch.setenv(name, value)
+    plan = world.plan("c-team-generalists")
+
+    assert set(plan.env) <= set(ENV_ALLOWLIST) | {"LC_ALL", "CLAUDE_CONFIG_DIR", "ATE_RUN_DIR", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"}
+    assert plan.env["LC_ALL"] == "C" and plan.env["LOGNAME"] == "someone" and plan.env["TMPDIR"] == "/tmp/x"
+    assert not set(LEAKY) & set(plan.env)
+    head = launch_script(plan).splitlines()[1]
+    assert head.startswith("exec /usr/bin/env -i ")
+    assert '"TERM=${TERM:-xterm-256color}"' in head  # the pane's own terminal type
+    for secret in ("secret-token", "secret-key", "example.invalid"):
+        assert secret not in launch_script(plan)
+
+
+def test_an_unknown_placeholder_in_a_brief_is_refused(world):
+    (world.archs / "a-solo" / "brief.md").write_text("Run {{run_dri}}")
+
+    with pytest.raises(BriefError, match="run_dri"):
+        world.plan("a-solo")
+
+
+def test_a_task_the_login_may_not_see_is_refused_before_anything_is_made(world):
+    task = dataclasses.replace(world.task, data_class="work-code")
+
+    with pytest.raises(BoundaryError, match="work-code"):
+        prepare_run(build_plan(world.config, world.login, task, world.archs / "a-solo", "r1"), env=world.git_env)
+    assert not (world.data / "runs" / "r1").exists()
+
+
+def test_a_task_whose_repo_has_no_config_table_is_refused(world):
+    task = dataclasses.replace(world.task, source_repo="elsewhere")
+
+    with pytest.raises(ValueError, match=r"\[repos.elsewhere\]"):
+        build_plan(world.config, world.login, task, world.archs / "a-solo", "r1")
+
+
+def test_prepare_writes_the_run_files_and_the_teammates_into_the_checkout(world):
+    plan = world.plan("d-team-specialists")
+
+    prepare_run(plan, env=world.git_env)
+
+    assert (plan.run_dir / "brief.md").read_text() == plan.prompt
+    assert json.loads((plan.run_dir / "mcp.json").read_text()) == {"mcpServers": {}}
+    assert json.loads((plan.run_dir / "result.schema.json").read_text())["title"]
+    agents = sorted(p.name for p in (plan.checkout / ".claude" / "agents").iterdir())
+    assert agents == ["correctness.md", "maintainability.md", "security.md", "tests.md"]
+    status = json.loads((plan.run_dir / "status.json").read_text())
+    assert status["status"] == "prepared"
+    assert status["architecture"] == "d-team-specialists"
+
+
+def test_the_run_settings_wire_every_hook_and_the_status_line(world):
+    plan = world.plan("c-team-generalists")
+    prepare_run(plan, env=world.git_env)
+    settings = json.loads((plan.run_dir / "settings.json").read_text())
+
+    pre = {group["matcher"]: shlex.split(group["hooks"][0]["command"]) for group in settings["hooks"]["PreToolUse"]}
+    guard = pre["*"]
+    assert guard[3].endswith("block_outward.py")
+    denied = [guard[i + 1] for i, a in enumerate(guard) if a == "--deny"]
+    allowed = [guard[i + 1] for i, a in enumerate(guard) if a == "--allow"]
+    home = Path.home()
+    assert str(home / "repos") in denied
+    assert str(world.config.data_dir) in denied
+    assert str(world.login_dir / "projects") in denied
+    assert str(home / ".claude" / "projects") in denied
+    assert str(world.tmp / "source-repo") in denied  # every configured repo, even outside ~/repos
+    assert str(world.tmp / "elsewhere" / "other-repo") in denied
+    assert str(world.tmp / "notes" / "Projects") in denied  # where past review records live
+    own_project = world.login_dir / "projects" / project_slug(plan.checkout)
+    assert allowed == [str(plan.run_dir), str(plan.checkout), str(own_project)]  # Claude Code saves long tool output there
+    assert pre["AskUserQuestion"][3].endswith("unattended.py")
+    stop = shlex.split(settings["hooks"]["Stop"][0]["hooks"][0]["command"])
+    assert stop[3].endswith("unattended.py")
+    assert settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].split()[3].endswith("unattended.py")
+    notify = {g["matcher"]: shlex.split(g["hooks"][0]["command"]) for g in settings["hooks"]["Notification"]}
+    assert option(notify["idle_prompt"], "--notification") == "idle"
+    assert option(notify["permission_prompt|elicitation_dialog"], "--notification") == "prompt"
+    assert settings["statusLine"]["type"] == "command"
+    assert settings["statusLine"]["refreshInterval"] >= 1
+    assert "statusline.py" in settings["statusLine"]["command"]
+
+
+def test_the_guard_also_covers_the_logins_session_state_and_protects_the_run_files(world):
+    plan = world.plan("c-team-generalists")
+    prepare_run(plan, env=world.git_env)
+    settings = json.loads((plan.run_dir / "settings.json").read_text())
+    guard = shlex.split(next(g for g in settings["hooks"]["PreToolUse"] if g["matcher"] == "*")["hooks"][0]["command"])
+    values = lambda flag: [guard[i + 1] for i, a in enumerate(guard) if a == flag]
+
+    for config_dir in (world.login_dir, Path.home() / ".claude"):
+        for name in ("tasks", "teams", "file-history", "plans", "todos", "history.jsonl"):
+            assert str(config_dir / name) in values("--deny"), (config_dir, name)
+    # The run's own team, `session-<8>` under these, stays readable (the guard works it out per call).
+    assert values("--team-root") == [str(world.login_dir / "teams"), str(world.login_dir / "tasks"),
+                                     str(Path.home() / ".claude" / "teams"), str(Path.home() / ".claude" / "tasks")]
+    assert values("--protect") == [str(plan.run_dir / "settings.json"), str(plan.run_dir / "events.jsonl")]
+
+
+def test_a_records_glob_that_starts_too_high_guards_the_folders_it_matches(tmp_path):
+    home = tmp_path / "home"
+    record = home / "notes" / "p" / "pr-reviews" / "7" / "a.record.json"
+    record.parent.mkdir(parents=True)
+    record.write_text("{}")
+
+    assert review_record_dirs([f"{home}/**/*.record.json"], home=home) == [record.parent]
+    assert review_record_dirs([f"{home}/notes/*/pr-reviews/*/*.record.json"], home=home) == [home / "notes"]
+
+
+@pytest.fixture
+def tmux():
+    t = Tmux(socket=f"ate-test-{os.getpid()}-{uuid.uuid4().hex[:6]}")
+    yield t
+    subprocess.run(["tmux", "-L", t.socket, "kill-server"], capture_output=True)
+    tmpdir = Path(os.environ.get("TMUX_TMPDIR", "/tmp")) / f"tmux-{os.getuid()}"
+    (tmpdir / t.socket).unlink(missing_ok=True)  # kill-server leaves the socket file
+
+
+def test_one_stub_run_end_to_end(world, tmux, monkeypatch):
+    for name, value in LEAKY.items():  # inherited by the tmux server; the launch must drop them
+        monkeypatch.setenv(name, value)
+    plan = world.plan("c-team-generalists")
+    prepare_run(plan, env=world.git_env)
+    started_at = start_run(plan, tmux)
+
+    status = watch_run(plan, TmuxSession(tmux, plan.session), started_at=started_at, poll_seconds=0.05, stuck_minutes=1)
+
+    assert status["status"] == "done", status
+    assert not tmux.has_session(plan.session)
+    assert not plan.checkout.exists()
+    result = json.loads((plan.run_dir / "result.json").read_text())
+    assert result["task_id"] == "t1"
+    assert (plan.run_dir / "review.md").exists()
+
+    seen = json.loads((plan.run_dir / "stub-seen.json").read_text())
+    assert seen["env"]["CLAUDE_CONFIG_DIR"] == str(world.login_dir)
+    assert seen["env"]["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"] == "1"
+    assert seen["env"]["CLAUDE_CODE_EFFORT_LEVEL"] is None
+    assert not set(LEAKY) & set(seen["env_names"])
+    assert set(seen["env_names"]) <= set(plan.env) | {"TERM", "__CF_USER_TEXT_ENCODING"}, seen["env_names"]
+    assert seen["argv"] == list(plan.argv[1:])
+    assert Path(seen["cwd"]).resolve() == plan.checkout.resolve()
+    assert seen["agents"] == ["generalist-1.md", "generalist-2.md", "generalist-3.md"]
+
+    metrics = json.loads((plan.run_dir / "metrics.json").read_text())
+    assert metrics["interruptions"] == 1
+    assert metrics["blocked_calls"] == {"outward-write": 1}
+    assert metrics["tokens"]["output_tokens"] == 50 + 7 + 3 + 9  # msg-1 once, though written twice; msg-4 on /exit
+    assert metrics["sessions"] == 2
+    assert (plan.run_dir / "transcripts").is_dir()
+
+
+def test_a_stub_run_behind_the_folder_trust_dialog_gets_through(world, tmux):
+    (world.login_dir / "stub-trust").touch()  # the stub shows the dialog and waits for a key
+    plan = world.plan("a-solo")
+    prepare_run(plan, env=world.git_env)
+    started_at = start_run(plan, tmux)
+
+    status = watch_run(plan, TmuxSession(tmux, plan.session), started_at=started_at, poll_seconds=0.05, stuck_minutes=1)
+
+    assert status["status"] == "done", status
+    assert json.loads((plan.run_dir / "stub-trust.json").read_text()) == {"choice": "yes"}
+    dialogs = [json.loads(line) for line in (plan.run_dir / "events.jsonl").read_text().splitlines()]
+    assert [d["keys"] for d in dialogs if d["kind"] == "startup-dialog"] == [["Down", "Enter"]]
+    assert json.loads((plan.run_dir / "metrics.json").read_text())["interruptions"] == 1  # the stub's question only
+
+
+def test_send_reply_types_the_text_into_the_session(tmux, tmp_path):
+    out = tmp_path / "typed.txt"
+    tmux.new_session("ate-typing", tmp_path, f"cat > {shlex.quote(str(out))}")
+    session = TmuxSession(tmux, "ate-typing")
+
+    session.send_reply("No one is available.")
+    session.kill()
+
+    assert "No one is available." in out.read_text()
+    assert not tmux.has_session("ate-typing")
+
+
+def test_runs_use_their_own_tmux_server_by_default():
+    assert Tmux().server == "ate"
+    assert Tmux("ate-test").server == "ate-test"
+    assert attach_command(None, "ate-r1") == "tmux -L ate attach -t ate-r1"
+
+
+def test_a_tmux_server_the_harness_starts_holds_none_of_the_callers_variables(tmux, tmp_path, monkeypatch):
+    for name, value in LEAKY.items():
+        monkeypatch.setenv(name, value)
+
+    tmux.new_session("ate-env", tmp_path, "sleep 30")
+
+    server_env = subprocess.run(["tmux", "-L", tmux.socket, "show-environment", "-g"], capture_output=True, text=True).stdout
+    assert "PATH=" in server_env
+    assert not [name for name in LEAKY if f"{name}=" in server_env], server_env
+
+
+def test_a_session_knows_when_its_process_has_ended(tmux, tmp_path):
+    tmux.new_session("ate-proc", tmp_path, "sleep 30")
+    session = TmuxSession(tmux, "ate-proc")
+    assert not session.exited()
+
+    session.kill()
+
+    deadline = time.time() + 5
+    while not session.exited() and time.time() < deadline:
+        time.sleep(0.05)
+    assert session.exited()
+
+
+def test_request_exit_types_the_exit_command(tmux, tmp_path):
+    out = tmp_path / "typed.txt"
+    tmux.new_session("ate-exit", tmp_path, f"cat > {shlex.quote(str(out))}")
+    session = TmuxSession(tmux, "ate-exit")
+
+    session.request_exit()
+    session.kill()
+
+    assert out.read_text() == "/exit\n"
+
+
+def run_one_args(world, tmux, *extra):
+    return [
+        "run-one",
+        "--config",
+        str(world.config.path),
+        "--task",
+        str(world.task_path),
+        "--architecture",
+        "a-solo",
+        "--login",
+        "personal",
+        "--architectures-dir",
+        str(world.archs),
+        "--tmux-socket",
+        tmux.socket,
+        "--poll-seconds",
+        "0.05",
+        *extra,
+    ]
+
+
+def test_run_one_runs_a_run_to_the_end_and_reports_it(world, tmux, capsys):
+    from harness.cli import main
+
+    code = main(run_one_args(world, tmux, "--run-id", "cli-1"))
+
+    out = capsys.readouterr().out
+    assert code == 0, out
+    run_dir = world.data / "runs" / "cli-1"
+    assert json.loads((run_dir / "status.json").read_text())["status"] == "done"
+    assert "done" in out and str(run_dir) in out
+    assert not tmux.has_session("ate-cli-1")
+
+
+def test_run_one_refuses_a_task_the_login_may_not_see(world, tmux, capsys):
+    from harness.cli import main
+
+    raw = json.loads(world.task_path.read_text())
+    world.task_path.write_text(json.dumps({**raw, "data_class": "work-code"}))
+
+    code = main(run_one_args(world, tmux, "--run-id", "cli-2"))
+
+    assert code == 2
+    assert "work-code" in capsys.readouterr().err
+    assert not (world.data / "runs" / "cli-2").exists()
+
+
+def test_run_one_gives_each_run_an_id_that_does_not_name_the_architecture(world, tmux, capsys):
+    from harness.cli import main
+
+    assert main(run_one_args(world, tmux)) == 0
+
+    [run_dir] = list((world.data / "runs").iterdir())
+    assert re.fullmatch(r"r-[0-9a-f]{8}", run_dir.name)
+    status = json.loads((run_dir / "status.json").read_text())
+    assert status["architecture"] == "a-solo"
+    assert status["session"] == f"ate-{run_dir.name}"
+    assert "a-solo" not in (run_dir / "brief.md").read_text()
+
+
+def test_run_one_refuses_a_task_from_a_set_that_is_not_approved(world, tmux, capsys):
+    from harness.cli import main
+
+    world.save(status=PENDING)
+
+    code = main(run_one_args(world, tmux, "--run-id", "cli-3"))
+
+    assert code == 2
+    assert "not approved" in capsys.readouterr().err
+    assert not (world.data / "runs" / "cli-3").exists()
+
+
+def test_run_one_refuses_an_unknown_login(world, tmux, capsys):
+    from harness.cli import main
+
+    args = run_one_args(world, tmux)
+    args[args.index("personal")] = "nobody"
+
+    assert main(args) == 2
+    assert "nobody" in capsys.readouterr().err
+
+
+def test_run_one_takes_its_tmux_server_and_poll_from_the_config_and_records_the_round(world, tmux, monkeypatch, capsys):
+    import argparse
+
+    from harness import run_one
+
+    seen = {}
+    real_watch = run_one.watch_run
+
+    def watch(*a, **kw):
+        seen.update(kw)
+        return real_watch(*a, **kw)
+
+    monkeypatch.setattr(run_one, "watch_run", watch)
+    config = dataclasses.replace(world.config, tmux_socket=tmux.socket, poll_seconds=0.05)
+    parser = argparse.ArgumentParser()
+    run_one.add_arguments(parser)
+    args = parser.parse_args(["--task", str(world.task_path), "--architecture", "a-solo", "--login", "personal",
+                              "--architectures-dir", str(world.archs), "--run-id", "cli-4", "--round-id", "round-7"])
+
+    assert run_one.run(config, args) == 0
+
+    assert seen["poll_seconds"] == 0.05
+    assert f"tmux -L {tmux.socket} attach -t ate-cli-4" in capsys.readouterr().out
+    status = json.loads((world.data / "runs" / "cli-4" / "status.json").read_text())
+    assert (status["status"], status["round_id"]) == ("done", "round-7")

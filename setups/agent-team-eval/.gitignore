@@ -1,0 +1,13 @@
+# uv's environment for this setup
+.venv/
+__pycache__/
+
+# Evaluation data belongs in data_dir, outside the repo (ADR 0001). These rules are defence
+# in depth next to hooks/pre-commit, which rejects the same paths: git add -f gets past
+# an ignore rule, not past the hook.
+tasks/
+runs/
+rounds/
+checkouts/
+*.diff
+*.patch

@@ -1,0 +1,10 @@
+[project]
+name = "acs-agent-team-eval"
+version = "0.1.0"
+description = "Run agent architectures on tasks with a known answer, judge each run blind, and rank the architectures"
+requires-python = ">=3.11"
+dependencies = ["jsonschema"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

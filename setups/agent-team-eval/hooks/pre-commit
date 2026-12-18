@@ -1,0 +1,27 @@
+#!/bin/sh
+# agent-team-eval pre-commit hook (R3, ADR 0001): keep evaluation data out of this public repo.
+#
+# Rejects a commit that adds, changes or renames into:
+#   - any path anywhere in the repo with a directory or file named `tasks` or `runs`,
+#   - any path under setups/agent-team-eval/ with one named `checkouts` or `rounds`
+#     (both at any depth, so test fixtures need other names), or
+#   - any *.diff or *.patch file anywhere in the repo, in any letter case.
+# Deletions pass, so a leaked file can always be removed.
+# Install with: sh setups/agent-team-eval/hooks/install.sh
+set -eu
+
+staged=$(git diff --cached --name-only --diff-filter=d -z | tr '\0' '\n')
+offending=$(printf '%s\n' "$staged" | grep -E \
+  -e '(^|/)(tasks|runs)(/|$)' \
+  -e '^setups/agent-team-eval/(.*/)?(checkouts|rounds)(/|$)' \
+  -e '\.([Dd][Ii][Ff][Ff]|[Pp][Aa][Tt][Cc][Hh])$' || true)
+
+if [ -n "$offending" ]; then
+  {
+    echo "agent-team-eval pre-commit: refusing to commit evaluation data (ADR 0001):"
+    printf '%s\n' "$offending" | sed 's/^/  /'
+    echo "Keep task sets, runs and diffs in the data directory outside the repo."
+    echo "Unstage (the file stays on disk): git rm --cached -- <path>"
+  } >&2
+  exit 1
+fi

@@ -1,0 +1,139 @@
+"""The per-run settings.json passed to Claude Code with `--settings`.
+
+It wires the run's hooks and status line, all pointing at scripts in harness/hooks/, with
+the run's paths written into each command (not passed by environment variable):
+
+  PreToolUse "*"               block_outward.py: outward writes, answer leaks, read guard,
+                               no writes to the run's settings.json or events.jsonl
+  PreToolUse AskUserQuestion   unattended.py: first question auto-reply, second = stuck
+  Stop                         unattended.py: records the stop, never blocks it
+  Notification                 unattended.py: recorded; the watcher answers prompt ones
+  UserPromptSubmit             unattended.py: notes the session as soon as it starts
+  statusLine                   statusline.py: rate-limit snapshots, refreshed on a timer
+
+Hooks given with `--settings` add to the login's own hooks; they do not replace them. So a
+run is not hermetic, but every architecture on a login gets the same extra hooks.
+"""
+
+from __future__ import annotations
+
+import glob
+import os
+import shlex
+import sys
+from pathlib import Path
+from typing import Iterable
+
+HOOKS_DIR = Path(__file__).resolve().parent / "hooks"
+STATUS_REFRESH_SECONDS = 30
+HOOK_TIMEOUT_SECONDS = 30
+SESSION_STATE = ("projects", "tasks", "teams", "file-history", "plans", "todos", "history.jsonl")
+"""What a config dir keeps about past sessions: transcripts, team and task lists, file
+snapshots, plans, todos and the prompt history. A run may read none of it."""
+PROTECTED = ("settings.json", "events.jsonl")
+"""Run files no Write or Edit may touch: the run's hook wiring and its event log."""
+
+
+def guarded_roots(
+    *,
+    home: Path,
+    data_dir: Path,
+    login_config_dir: Path,
+    repos: Iterable[Path] = (),
+    review_records: Iterable[str] = (),
+) -> list[Path]:
+    """Paths no run may read or write.
+
+    The owner's repos and notes (~/repos), every configured work repository wherever it is,
+    the folders that hold past review records (the known answers), the data dir (other runs
+    and the task sets), and past session state (SESSION_STATE) in the login's and the default
+    config dir. The run's own team under teams/ and tasks/ is let through by the guard.
+    """
+    roots = [home / "repos", *repos, *review_record_dirs(review_records, home=home), data_dir]
+    roots += [config_dir / name for config_dir in (login_config_dir, home / ".claude") for name in SESSION_STATE]
+    unique: list[Path] = []
+    for root in roots:
+        if root not in unique:
+            unique.append(root)
+    return unique
+
+
+def team_roots(login_config_dir: Path, *, home: Path) -> list[Path]:
+    """Where Claude Code keeps agent-team state: teams/ and tasks/ in both config dirs."""
+    return [config_dir / name for config_dir in (login_config_dir, home / ".claude") for name in ("teams", "tasks")]
+
+
+def review_record_dirs(globs: Iterable[str], *, home: Path) -> list[Path]:
+    """The folders a review-records glob can reach: the part before its first wildcard.
+
+    If that part is the home dir or above (for example `~/**/*.record.json`), guarding it
+    would fence off everything, so the folders of the files it matches now are used instead.
+    """
+    dirs: list[Path] = []
+    for pattern in globs:
+        expanded = Path(os.path.expanduser(pattern.replace("~", str(home), 1) if pattern.startswith("~") else pattern))
+        fixed: list[str] = []
+        for part in expanded.parts:
+            if any(ch in part for ch in "*?["):
+                break
+            fixed.append(part)
+        prefix = Path(*fixed) if fixed else Path("/")
+        if len(fixed) == len(expanded.parts):  # no wildcard: one file or folder
+            prefix = prefix if prefix.is_dir() else prefix.parent
+        if prefix == home or prefix in home.parents:
+            found = sorted({Path(match).parent for match in glob.glob(str(expanded), recursive=True)})
+        else:
+            found = [prefix]
+        dirs += [d for d in found if d not in dirs]
+    return dirs
+
+
+def build_settings(
+    *,
+    run_dir: Path,
+    allow: list[Path],
+    deny: list[Path],
+    teams: list[Path] = (),
+    home: Path | None = None,
+    python: str | None = None,
+) -> dict:
+    """Return the settings for one run. Paths under `deny` are guarded unless also under
+    `allow`; `teams` are the teams/ and tasks/ dirs whose `session-<8>` entry is the run's own."""
+    python = python or sys.executable
+    home = home or Path.home()
+
+    def command(script: str, *args: str | Path) -> str:
+        return shlex.join([python, "-E", "-s", str(HOOKS_DIR / script), "--run-dir", str(run_dir), *map(str, args)])
+
+    def hook(script: str, *args: str | Path) -> list[dict]:
+        return [{"type": "command", "command": command(script, *args), "timeout": HOOK_TIMEOUT_SECONDS}]
+
+    guard_args: list[str | Path] = ["--home", home]
+    for root in allow:
+        guard_args += ["--allow", root]
+    for root in deny:
+        guard_args += ["--deny", root]
+    for root in teams:
+        guard_args += ["--team-root", root]
+    for name in PROTECTED:
+        guard_args += ["--protect", run_dir / name]
+
+    return {
+        "hooks": {
+            "PreToolUse": [
+                {"matcher": "*", "hooks": hook("block_outward.py", *guard_args)},
+                {"matcher": "AskUserQuestion", "hooks": hook("unattended.py")},
+            ],
+            "Stop": [{"hooks": hook("unattended.py")}],
+            "Notification": [
+                {"matcher": "permission_prompt|elicitation_dialog", "hooks": hook("unattended.py", "--notification", "prompt")},
+                {"matcher": "idle_prompt", "hooks": hook("unattended.py", "--notification", "idle")},
+            ],
+            "UserPromptSubmit": [{"hooks": hook("unattended.py")}],
+        },
+        "statusLine": {
+            "type": "command",
+            "command": command("statusline.py"),
+            "refreshInterval": STATUS_REFRESH_SECONDS,
+        },
+    }

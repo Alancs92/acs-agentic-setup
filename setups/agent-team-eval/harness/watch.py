@@ -1,0 +1,390 @@
+"""Watch one running run until it ends, then close it and save what it left (R1, R2).
+
+The watcher decides from files in the run dir. It reads the screen for one thing only:
+the folder trust dialog at startup. Each poll, in this order:
+
+  1. A `stuck` event (a second interruption): the run is `stuck`.
+  2. result.json valid against the schema: `done`. Not valid, and still not valid after
+     `settle_seconds` (the agent may be mid-write): `invalid-output`.
+  3. Startup: until the first hook fires, for at most `dialog_seconds` (90), capture the
+     screen. If it shows the folder trust dialog ("Yes, I trust this folder"; the default
+     is "No, exit"), move to "Yes" and press Enter, and record a `startup-dialog` event.
+     Every run gets this dialog (each checkout is a new folder), so it is not an
+     interruption. If the dialog is still there 15 s later, try again.
+  4. A `prompt` notification (a permission or input prompt) not yet handled: press Escape,
+     type the auto-reply and Enter, and record an interruption (source prompt). If the run
+     already had one: `stuck`. `idle` notifications are only recorded.
+  5. Waiting for a person: the last `stop` event's session has made no tool call and got no
+     prompt since that stop, and no transcript of the run (lead, subagents, teammates) has
+     grown for `idle_minutes`. A lead that stops while its teammates work is not waiting:
+     their transcripts grow. The first time, type the auto-reply and Enter into the
+     session and record an interruption (source stop). If the run already had one: `stuck`.
+     Teammates share the lead's session id in hook payloads, so `activity/<session>` mixes
+     the lead and its teammates. That is fine here; it cannot tell who made a call.
+  6. `stuck_minutes` since launch: record stuck (source time-limit); the run is `stuck`.
+  7. The session has ended with no result: `failed`.
+  8. No hook has fired `startup_minutes` after launch: `failed` (a startup dialog the
+     watcher does not know holds the session; see pane.txt).
+
+Interruptions are counted in one place, `events.count_interruption`, shared with the hooks.
+A key press or reply to a session that has just ended is dropped; the next poll sees it end.
+
+Then it finishes, in this order:
+
+  1. Saves the screen (pane.txt) unless done.
+  2. If result.json appeared (done or invalid-output), types `/exit` and waits until the
+     claude process has ended, or no transcript has grown for 2 x poll_seconds (at least
+     1 s), or 60 s have passed. Claude Code writes its closing message after result.json.
+  3. Kills the session and waits, at most 10 s, for the claude process to end: it still
+     writes on its way out.
+  4. Only then copies the transcripts into <run dir>/transcripts/ and deletes the run's own
+     project folder under the login's projects/. A write after the delete would make the
+     folder again and drop the last message from the token count.
+  5. Writes metrics.json, deletes the checkout and the run's agent-team state (and the
+     login's teams/ and tasks/ folders if they are empty), and writes status.json.
+"""
+
+from __future__ import annotations
+
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Iterable, Protocol
+
+from harness.checkout import remove_checkout
+from harness.hooks import events
+from harness.jsonio import write_json, write_text
+from harness.launch import TEAM_ARCHITECTURES, write_status
+from harness.metrics import DEFAULT_LOCATORS, Locator, compute_metrics, locate_transcripts, project_slug
+from harness.result import check_result
+
+
+@dataclass(frozen=True)
+class RunTarget:
+    """What the watcher needs to know about a run. A LaunchPlan has the same fields."""
+
+    run_id: str
+    architecture: str
+    run_dir: Path
+    checkout: Path
+    config_dir: Path
+
+
+class Session(Protocol):
+    def alive(self) -> bool: ...  # the tmux session is there
+    def exited(self) -> bool: ...  # the claude process in its pane has ended
+    def send_reply(self, text: str) -> None: ...  # type the text, then Enter
+    def press(self, *keys: str) -> None: ...  # named keys, such as Down, Enter, Escape
+    def request_exit(self) -> None: ...  # type /exit, then Enter
+    def capture(self) -> str: ...
+    def kill(self) -> None: ...
+
+
+TRUST_DIALOG = "Yes, I trust this folder"
+"""Text of the folder trust dialog's accept option (Claude Code 2.1.352, seen in the smoke test)."""
+_CURSOR = "❯"
+STARTUP_DIALOG = "startup-dialog"
+_DIALOG_RETRY_SECONDS = 15
+EXIT_WAIT_SECONDS = 60  # longest wait for claude to exit after result.json
+EXIT_IDLE_SECONDS = 30  # with no Stop event, the lead's turn counts as over after this long with no transcript growth
+KILL_WAIT_SECONDS = 10  # longest wait for claude to end after the session is killed
+
+
+def watch_run(
+    run: RunTarget,
+    session: Session,
+    *,
+    started_at: float,
+    poll_seconds: float = 5.0,
+    stuck_minutes: float = 45,
+    startup_minutes: float = 5,
+    idle_minutes: float = 3,
+    settle_seconds: float = 10.0,
+    dialog_seconds: float = 90,
+    clock: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
+    locators: Iterable[Locator] = DEFAULT_LOCATORS,
+    home: Path | None = None,
+) -> dict:
+    """Poll until the run ends; finish it; return its status.json content."""
+    run_dir = Path(run.run_dir)
+    result_path = run_dir / "result.json"
+    invalid_since: float | None = None
+
+    def finish(status: str, now: float, result_at: float | None = None, **fields) -> dict:
+        return _finish(run, session, status, started_at=started_at, ended_at=now, locators=locators, home=home,
+                       poll_seconds=poll_seconds, clock=clock, sleep=sleep, result_at=result_at, **fields)
+
+    while True:
+        now = clock()
+        run_events = events.read(run_dir)
+
+        stuck = next((e for e in run_events if e.get("kind") == "stuck"), None)
+        if stuck:
+            return finish("stuck", now, reason=f"stuck: {stuck.get('source', 'unknown')}")
+
+        if result_path.exists():
+            check = check_result(result_path, architecture=run.architecture)
+            if check.valid:
+                written_at = _mtime(result_path, now)  # before the rewrite below changes it
+                write_json(result_path, check.data)
+                return finish("done", now, result_at=written_at)
+            invalid_since = now if invalid_since is None else invalid_since
+            if now - invalid_since >= settle_seconds:
+                return finish("invalid-output", now, errors=check.errors)
+
+        hooks_fired = any(e.get("kind") != STARTUP_DIALOG for e in run_events)
+        if not hooks_fired and now - started_at < dialog_seconds:
+            _accept_trust_dialog(run_dir, run_events, session, now)
+
+        for prompt in _unhandled_prompts(run_events):
+            outcome = events.count_interruption(run_dir, "prompt", prompt.get("session_id"), ref=prompt.get("ts"), now=now)
+            if outcome != "interruption":
+                return finish("stuck", now, reason="stuck: a permission or input prompt after an earlier interruption")
+            _deliver(session, "Escape", reply=True)
+
+        quiet_since = _waiting_since(run, run_events, locators)
+        if quiet_since is not None and now - quiet_since >= idle_minutes * 60:
+            last_stop = [e for e in run_events if e.get("kind") == "stop"][-1]
+            outcome = events.count_interruption(run_dir, "stop", last_stop.get("session_id"), ref=last_stop.get("ts"), now=now)
+            if outcome != "interruption":
+                return finish("stuck", now, reason="stuck: waited for someone a second time")
+            _deliver(session, reply=True)
+            continue
+
+        elapsed = now - started_at
+        if elapsed >= stuck_minutes * 60:
+            events.append(run_dir, {"kind": "stuck", "source": "time-limit"}, now=now)
+            return finish("stuck", now, reason=f"stuck: no result after {stuck_minutes:g} minutes")
+
+        if not session.alive():
+            if result_path.exists():  # possibly written just before the session ended; no one will fix it now
+                check = check_result(result_path, architecture=run.architecture)
+                if check.valid:
+                    write_json(result_path, check.data)
+                    return finish("done", now)
+                return finish("invalid-output", now, errors=check.errors)
+            return finish("failed", now, reason="the session ended without a result")
+
+        if not hooks_fired and elapsed >= startup_minutes * 60:
+            return finish(
+                "failed",
+                now,
+                reason=f"no hook fired in the first {startup_minutes:g} minutes: a startup dialog may hold "
+                "the session (see pane.txt)",
+            )
+        sleep(poll_seconds)
+
+
+def _waiting_since(run, run_events: list[dict], locators) -> float | None:
+    """If the run looks like it waits for a person, return when it went quiet; else None."""
+    stops = [e for e in run_events if e.get("kind") == "stop" and isinstance(e.get("ts"), (int, float))]
+    if not stops:
+        return None
+    last_stop = stops[-1]
+    resumed = events.activity_at(run.run_dir, last_stop.get("session_id"))
+    if resumed is not None and resumed > last_stop["ts"]:
+        return None  # the session made a tool call or got a prompt after it stopped
+    marks = [last_stop["ts"]]
+    marks += [e["ts"] for e in run_events if e.get("kind") == "interruption" and e.get("source") == "stop"]
+    for path in locate_transcripts(run, locators):
+        try:
+            marks.append(path.stat().st_mtime)
+        except FileNotFoundError:
+            pass
+    return max(marks)
+
+
+def _accept_trust_dialog(run_dir: Path, run_events: list[dict], session: Session, now: float) -> None:
+    """If the screen shows the folder trust dialog, choose "Yes" and record it."""
+    last = max((e["ts"] for e in run_events if e.get("kind") == STARTUP_DIALOG and isinstance(e.get("ts"), (int, float))), default=None)
+    if last is not None and now - last < _DIALOG_RETRY_SECONDS:
+        return
+    try:
+        screen = session.capture()
+    except Exception:  # the screen is a hint; a failed capture just means no dialog seen
+        return
+    lines = [line for line in screen.splitlines() if TRUST_DIALOG in line]
+    if not lines:
+        return
+    keys = ("Enter",) if _CURSOR in lines[0] else ("Down", "Enter")
+    if _deliver(session, *keys):
+        events.append(run_dir, {"kind": STARTUP_DIALOG, "dialog": "trust", "keys": list(keys)}, now=now)
+
+
+def _unhandled_prompts(run_events: list[dict]) -> list[dict]:
+    """`prompt` notifications no interruption or stuck event refers to yet."""
+    handled = {e.get("ref") for e in run_events if e.get("kind") in ("interruption", "stuck") and e.get("source") == "prompt"}
+    return [e for e in run_events if e.get("kind") == "notification" and e.get("type") == "prompt" and e.get("ts") not in handled]
+
+
+def _deliver(session: Session, *keys: str, reply: bool = False) -> bool:
+    """Press `keys`, then type the auto-reply if `reply`. False if the session has gone."""
+    try:
+        if keys:
+            session.press(*keys)
+        if reply:
+            session.send_reply(events.AUTO_REPLY)
+    except (RuntimeError, OSError):  # tmux failed: the session ended between polls; the next poll sees it
+        return False
+    return True
+
+
+def _finish(run, session: Session, status: str, *, started_at, ended_at, locators, home, poll_seconds,
+            clock, sleep, result_at: float | None = None, **fields) -> dict:
+    run_dir = Path(run.run_dir)
+    if status != "done":
+        try:
+            screen = session.capture()
+        except Exception as exc:  # the screen is a diagnostic; never fail the finish on it
+            screen = f"(could not capture the screen: {exc})\n"
+        write_text(run_dir / "pane.txt", screen)
+    step = min(poll_seconds, 1.0)
+    if (run_dir / "result.json").exists():
+        if result_at is None:
+            result_at = _mtime(run_dir / "result.json", clock())
+        _let_claude_exit(run, session, locators, result_at=result_at, quiet_seconds=max(2 * poll_seconds, 1.0),
+                         step=step, clock=clock, sleep=sleep)
+    session.kill()
+    deadline = clock() + KILL_WAIT_SECONDS
+    while not session.exited() and clock() < deadline:
+        sleep(step)
+
+    files = _copy_transcripts(run, locate_transcripts(run, locators), run_dir / "transcripts")
+    _remove_project_folder(run)
+    metrics = {
+        "run_id": run.run_id,
+        "architecture": run.architecture,
+        **compute_metrics(run_dir, files, started_at=started_at, ended_at=ended_at,
+                          team=run.architecture in TEAM_ARCHITECTURES),
+    }
+    write_json(run_dir / "metrics.json", dict(sorted(metrics.items())))
+
+    remove_checkout(run.checkout)
+    _remove_team_state(run, home or Path.home())
+    return write_status(
+        run_dir,
+        status=status,
+        ended_at=ended_at,
+        review_md=(run_dir / "review.md").exists(),
+        **fields,
+    )
+
+
+def _let_claude_exit(run, session: Session, locators, *, result_at: float, quiet_seconds: float, step: float,
+                     clock, sleep) -> str:
+    """Let claude end on its own, within EXIT_WAIT_SECONDS. Return why the wait stopped:
+    exited | quiet | cap.
+
+    1. Wait for the lead's turn to end: a `stop` event at or after result.json was written,
+       or EXIT_IDLE_SECONDS with no transcript growth. /exit typed while the lead is still
+       answering cuts its closing message (smoke 3). A teammate shares the lead's session id,
+       so any `stop` counts.
+    2. Type /exit, then wait for the process to end, or for quiet_seconds with no transcript
+       growth (claude writes its last lines on the way out).
+    At the cap the wait stops; the caller then kills the session.
+    """
+    deadline = clock() + EXIT_WAIT_SECONDS
+    waiting_from = clock()
+    while not (_stopped_since(run, result_at) or clock() - _last_growth(run, locators, waiting_from) >= EXIT_IDLE_SECONDS):
+        if session.exited():
+            return "exited"
+        if clock() >= deadline:
+            return "cap"
+        sleep(step)
+    if session.exited():
+        return "exited"
+    try:
+        session.request_exit()
+    except (RuntimeError, OSError):  # the session ended meanwhile
+        return "exited"
+    asked = clock()
+    while True:
+        if session.exited():
+            return "exited"
+        now = clock()
+        if now >= deadline:
+            return "cap"
+        if now - _last_growth(run, locators, asked) >= quiet_seconds:
+            return "quiet"
+        sleep(step)
+
+
+def _stopped_since(run, since: float) -> bool:
+    """True if a `stop` event (a turn ended) was logged at or after `since`."""
+    return any(
+        e.get("kind") == "stop" and isinstance(e.get("ts"), (int, float)) and e["ts"] >= since
+        for e in events.read(run.run_dir)
+    )
+
+
+def _last_growth(run, locators, floor: float) -> float:
+    """The latest transcript write, or `floor` if none is later."""
+    marks = [floor]
+    for path in locate_transcripts(run, locators):
+        try:
+            marks.append(path.stat().st_mtime)
+        except FileNotFoundError:
+            pass
+    return max(marks)
+
+
+def _mtime(path: Path, default: float) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return default
+
+
+def _copy_transcripts(run, files: list[Path], dest: Path) -> list[Path]:
+    """Copy each file under dest, keeping its place under the run's project dir."""
+    slug_root = (Path(run.config_dir) / "projects" / project_slug(run.checkout)).resolve()
+    copies = []
+    for source in files:
+        resolved = source.resolve()
+        if slug_root in resolved.parents:
+            target = dest / resolved.relative_to(slug_root)
+        else:
+            target = dest / "elsewhere" / resolved.parent.name / resolved.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        copies.append(target)
+    return copies
+
+
+def _remove_project_folder(run) -> None:
+    """Delete the run's own folder under the login's projects/ (its transcripts are copied).
+    Only that exact slug: the checkout path is unique to the run."""
+    projects = Path(run.config_dir) / "projects"
+    folder = projects / project_slug(run.checkout)
+    if folder.parent == projects and len(folder.name) > 1:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _remove_team_state(run, home: Path) -> None:
+    """Delete the run's agent-team state under the login's config dir and ~/.claude.
+
+    Claude Code names a team after the lead's session, `session-<first 8 characters>`, and
+    keeps it in teams/ and tasks/. The lead's session id comes from the `session` events.
+    Then the login's teams/ and tasks/ folders are removed if they are empty (Claude Code may
+    have removed the team itself and left an empty teams/). A folder with anything in it is
+    never touched.
+    """
+    names = {
+        f"session-{e['session_id'][:8]}"
+        for e in events.read(run.run_dir)
+        if e.get("kind") == "session" and isinstance(e.get("session_id"), str) and e["session_id"]
+    }
+    for root in (Path(run.config_dir), home / ".claude"):
+        for kind in ("teams", "tasks"):
+            for name in names:
+                folder = root / kind / name
+                if "/" in name or name in (".", "..") or not folder.exists():
+                    continue
+                shutil.rmtree(folder, ignore_errors=True)
+    for kind in ("teams", "tasks"):  # Claude Code leaves these empty; rmdir never removes content
+        try:
+            (Path(run.config_dir) / kind).rmdir()
+        except OSError:
+            pass

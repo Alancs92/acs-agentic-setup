@@ -1,0 +1,781 @@
+# Agent team evaluation
+
+- **Created:** 2026-12-18
+- **Status:** active (built and tested with stubs; round 1 has not run yet, see [Status](#status))
+- **Agents involved:** Claude Code (solo, hub and spoke, and Claude Code agent teams), a Claude judge
+- **Environment:** local (tmux, nightly Orca automation)
+- **Topology:** multi-agent
+
+Design: [spec](../../docs/specs/hai-agentic-dev-2026-12-18-agent-team-eval-design.md) ·
+[plan](../../docs/plans/hai-agentic-dev-2026-12-18-agent-team-eval.md) ·
+[ADR 0001: evaluation data outside the repo](docs/adr/0001-evaluation-data-outside-the-repo.md) ·
+[ADR 0002: interactive tmux runs](docs/adr/0002-interactive-tmux-runs-not-delegate-hub.md) ·
+[glossary](UBIQUITOUS_LANGUAGE.md) · [file map](INDEX.md)
+
+## What this is
+
+A harness that answers one question: which **architecture** works best for the owner's work?
+It compares one agent (**solo**), a lead with one-shot helpers (**hub and spoke**), and two
+**Claude Code agent teams** (**generalists** and **specialists**).
+
+It replays finished work that has a **known answer**. Every architecture gets the same
+**tasks**, overnight, one **run** at a time, with the same model, effort, brief and review
+rules (D5). The owner's private handbook and notes are left out for every architecture:
+they may hold lessons from the very reviews being replayed. A blind **judge** scores each
+run against the known answer, and the **scorecard** ranks the architectures. Round 1 covers
+code review.
+
+The commands, in the order you use them (`uv run python -m harness.cli <command>`; every
+command loads the config first):
+
+| Command | What it does | Section |
+|---|---|---|
+| `check-config` | Checks the config and shows the data classes each login may see. | [Configure](#configure) |
+| `build-tasks` | Builds a task set (4 real, 2 planted) as `pending-approval`. | [Task sets](#task-sets) |
+| `list-sets`, `approve <set-id>` | Shows the sets; makes one runnable. | [Task sets](#task-sets) |
+| `run-one` | One run by hand: a smoke test before a round. | [Running a round](#running-a-round) |
+| `nightly` | The round loop: quota gate, runs, then judge, report and alert. | [Nightly automation](#nightly-automation) |
+| `judge <round-id>`, `report <round-id>` | Scores the runs blind; writes the scorecard and summary. | [Judging and the scorecard](#judging-and-the-scorecard) |
+
+## Safety boundary
+
+This repo is public. Tasks come from work repositories, so their code, diffs, review history
+and transcripts must never land here. Four guards keep them out:
+
+1. **Data directory outside the repo (R3).** Task sets, runs, transcripts, judge output and
+   full scorecards live in `data_dir` (default `~/.local/share/agent-team-eval`). Every
+   command loads the config first and refuses, with exit code 2, when `data_dir` resolves
+   inside any worktree of this repository. `~`, symlinks and letter case are handled before
+   the check. An empty `data_dir`, or one with `$` in it, is refused too. If git cannot
+   name the repository, the command refuses rather than guess. `[report] notes_dir`, where
+   the summary is copied, gets the same check.
+2. **Pre-commit hook (R3).** It rejects a commit that adds, changes or renames into a path
+   with a directory or file named `tasks` or `runs` anywhere in the repo, a path under
+   `setups/agent-team-eval/` with one named `checkouts` or `rounds`, or any `*.diff` or
+   `*.patch` file. It prints each offending path. Deletions pass. So give test fixture
+   folders other names, such as `fixtures/transcripts/`.
+3. **Data classes per login (R5, D7).** Each task has one class: `public`, `personal`,
+   `work-code` or `work-customer-data`. Each login lists the classes it may see. On every
+   login, the two work classes only count once both checks are true: the employer's AI-use
+   policy allows it (`ai_use_policy`) and model training is off (`training_off`). A task on
+   a login without its class is refused, and the message names the missing class.
+   `check-config` lists each login's withheld classes and the check still missing.
+4. **Run guards (R4).** A hook in every run blocks `git push` and GitHub writes, GitHub
+   reads (the real tasks were reviewed there), reads of the owner's repos and notes, past
+   transcripts and other runs' data, and every MCP tool and web fetch. See
+   [Guards](#guards).
+
+## Install
+
+You need Python 3.11+, [uv](https://docs.astral.sh/uv/), git, tmux and Claude Code.
+
+```bash
+cd setups/agent-team-eval
+uv run --with pytest python -m pytest -q     # the tests (below)
+sh hooks/install.sh                          # the pre-commit hook, once per clone
+```
+
+`hooks/install.sh` writes a small shim to the repo's shared hooks directory. The shim runs
+`setups/agent-team-eval/hooks/pre-commit` from whichever worktree is committing, so it works
+with linked worktrees. It does not set `core.hooksPath`. If a different `pre-commit` hook is
+already there, it changes nothing and prints the line to add to that hook. `git commit
+--no-verify` skips the hook, so do not use it here.
+
+The setup's own `.gitignore` also ignores `tasks/`, `runs/`, `rounds/`, `checkouts/`,
+`*.diff` and `*.patch`, as defence in depth. `git add -f` gets past an ignore rule, but not
+past the hook.
+
+The tests use stubs for `claude`, the judge model, the quota reader and the alert hub, and
+start a real tmux server. They make no model call and reach no network.
+
+## Configure
+
+```bash
+mkdir -p ~/.config/agent-team-eval
+cp config.example.toml ~/.config/agent-team-eval/config.toml
+# edit logins, config_dir paths and the two checks per login
+uv run python -m harness.cli check-config
+```
+
+The config path is `--config PATH`, else `$AGENT_TEAM_EVAL_CONFIG`, else
+`~/.config/agent-team-eval/config.toml`. `--data-dir PATH` overrides `data_dir`. Every
+command takes both options. `check-config` prints the data directory and the classes each
+login may see now, plus any it withholds and why. It exits 0 when the config is usable and
+2 when it refuses.
+
+Every key (see [`config.example.toml`](config.example.toml) for comments). Paths take `~`.
+A table such as `[report]` may be left out; its keys then take their defaults.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `data_dir` | `~/.local/share/agent-team-eval` | All evaluation data. Refused inside any worktree of this repo, when empty, or with `$` in it (R3). |
+| `claude_bin` | `~/.local/bin/claude` | The real Claude Code binary, not a PATH wrapper. A symlink is kept, so an update does not strand it. |
+| `model` | `claude-opus-5-5` | The model of every agent in every architecture, and of the judge and the planter (D5). |
+| `effort` | `high` | The effort of the same (D5). The architectures' `agents/*.md` must match it. |
+| `runs_per_task` | `2` | Runs of each architecture on each task in a round. |
+| `max_concurrent` | `1` | Runs at once (D8). The loop runs one at a time whatever it is set to, and says so. |
+| `stuck_minutes` | `45` | A run still going after this is stuck (R2). |
+| `idle_minutes` | `3` | A lead that stopped with no result, while every transcript of the run stayed this quiet, is waiting for someone (R2). |
+| `poll_seconds` | `5` | How often the watcher checks a run. Must be above 0. |
+| `tmux_socket` | `ate` | The tmux server (`tmux -L`) for runs and the nightly loop. A plain word. |
+| `review_guide` | none | A review guide (such as a `REVIEW.md`) copied into every run dir as `review-guide.md`. |
+| `[quota] weekly_night_cap` | `0.15` | The share of a login's weekly limit one night may use (D9). More than 0, at most 1. |
+| `[quota] five_hour_cap` | `0.80` | No run starts while the login's 5-hour window is at this share or above. More than 0, at most 1. |
+| `[quota] night_timezone` | `Australia/Sydney` | A night runs noon to noon in this IANA zone; every start in one night shares its cap. |
+| `[quota] weekly_max` | `0.80` | An absolute ceiling: no run starts while the login's 7-day utilization is at this share or above, whatever the night has spent. More than 0, at most 1. |
+| `[logins.<name>] config_dir` | required | The login's `CLAUDE_CONFIG_DIR`. |
+| `[logins.<name>] classes` | none | The data classes the login may see: `public`, `personal`, `work-code`, `work-customer-data` (R5). |
+| `[logins.<name>.checks] ai_use_policy` | `false` | The employer's AI-use policy allows this login on work code. Work classes need both checks `true` (D7). |
+| `[logins.<name>.checks] training_off` | `false` | Model training on this login's data is off. |
+| `[build] review_records` | none | A glob, or a list of globs, for your past review records (`*.record.json`). `**` works. |
+| `[repos.<key>] path` | required | A local clone of a work repository. The key is a plain word, the only repo name a task holds. |
+| `[repos.<key>] record_repo` | required | The repository as your review records name it (`OWNER/NAME`). |
+| `[repos.<key>] data_class` | required | The data class of every task from this repository. |
+| `[repos.<key>] review_guide` | none | This repository's review guide; it wins over the top-level `review_guide`. |
+| `[alerts] hub_url` | none | The alert hub's base URL, `https://` only. Without it no alert is sent; each is recorded as `skipped` (not configured). |
+| `[alerts] category` | `Personal` | The hub category for the alerts. |
+| `[alerts] sub` | `Develop` | Its sub-category. |
+| `[alerts] headers_command` | `~/.local/bin/alert-hub-mcp-headers` | Prints the hub's request headers as JSON. Never logged. |
+| `[report] notes_dir` | none | Your private notes folder. `report` copies each round's summary there as `agent-team-eval-<round-id>.md` (R9). Refused inside the repo, like `data_dir`. |
+
+The old key `[quota] weekly_round_cap` is refused with its new name. `tests/test_docs.py`
+fails when this table misses a key of `config.example.toml` or shows a default the loader
+does not use.
+
+## Task sets
+
+A **task set** holds the tasks for one use case. It lives in the data directory, never in
+the repo:
+
+```text
+<data_dir>/tasks/<set-id>/set.json             status: pending-approval | approved
+<data_dir>/tasks/<set-id>/<task-id>/task.json  one task, with its data class and known answer
+```
+
+An agent builds the set; the owner approves it before any round uses it (R6). Each task
+carries one data class, and a run only goes to a login allowed to see it.
+
+### Configure the sources
+
+Add these to your own config (the example file has placeholders only):
+
+- `[build] review_records`: a glob for your past review records (`*.record.json`).
+- `[repos.<key>]` for each work repository: `path` (a local clone), `record_repo` (the repo
+  as the records name it, `OWNER/NAME`) and `data_class`. A task file holds only `<key>`,
+  never a path or a repo name.
+
+### Build a set
+
+```bash
+uv run python -m harness.cli build-tasks
+```
+
+It makes 6 candidate tasks:
+
+- **4 real tasks.** Each is a reviewed pull request; its first review pass is the known
+  answer. A finding's severity comes from the reviewer's `label` when it names one
+  (Critical, High, Major, Medium, Low, Minor, Info). Otherwise `important` -> high,
+  `pre-existing` -> medium, `nit` -> low. Each finding's `summary` becomes its title.
+  Findings whose recorded outcome is `wrong` or `intentional` are left out. Pull requests
+  are ranked by known critical, then high findings, and taken from each repository in turn.
+- **2 planted tasks.** The two cleanest remaining pull requests (fewest known findings),
+  again one per repository in turn. A planter (headless `claude -p` on the first login
+  allowed for the class, with no tools, no MCP servers, and no API key or effort variable
+  from your shell) writes one bug and its finding. The finding must be critical or high
+  and point at a line inside the bug patch, or the next pull request is tried. The harness
+  then makes one squashed commit, PR change plus bug, on a local branch `eval/<task-id>`.
+  The commit copies the PR head commit's author, committer, dates and subject. The branch
+  has no upstream and is never pushed. The known answer is the PR's own known findings
+  plus the planted one.
+
+In each work repository it writes local refs `refs/ate/tasks/<task-id>/base` and, for real
+tasks, `refs/ate/tasks/<task-id>/head`. If a pull request's commits are not in the clone, it
+runs `git fetch origin pull/<n>/head` once. Real and planted tasks get the same review
+instructions, and a planted commit looks like its PR's own last commit. One difference
+remains: a planted change is one commit, where a real one keeps the PR's commits. If the
+build cannot make all 6, it stops, saves nothing and deletes every ref and branch it made.
+
+It prints a summary with no code: each task's id, kind, repo key, data class, pull request
+number and how many known findings it has per severity.
+
+### Inspect and edit a known answer
+
+```bash
+uv run python -m harness.cli list-sets
+cat <data_dir>/tasks/<set-id>/<task-id>/task.json
+git -C <repo path> diff refs/ate/tasks/<task-id>/base...<head_ref from task.json>
+```
+
+Edit `known_answer` in `task.json` by hand: fix a severity, drop a finding that is not a
+real problem, or add one the review missed. Each finding needs `id`, `severity`
+(`critical`, `high`, `medium`, `low` or `info`), `file`, `line` (a number or `null`),
+`title` and `description`.
+
+### Approve
+
+```bash
+uv run python -m harness.cli approve <set-id>
+```
+
+`approve` loads every task first and refuses a set with a broken `task.json`, naming the
+file and field. Only approved sets are runnable: the nightly loop never runs a set that is
+still `pending-approval`, and `run-one` refuses a task file whose set is not approved.
+
+## Architectures
+
+Round 1 compares four **architectures** (D4). Each is a folder in
+[`architectures/`](architectures) with a `brief.md` (the lead's prompt) and, if it uses
+helpers, an `agents/` folder of agent definitions. The harness copies those into the
+run's checkout as `.claude/agents/`, so the lead can start them by name.
+
+**A: solo (`a-solo`).** One agent reviews the change alone, with the method of the
+incumbent `pr-code-review` skill at the `quick` depth: one pass, no helpers. The skill
+expects a pull request, so the brief tells the agent to skip every step that fetches or
+checks out a pull request, reads its description or prior findings, loads review context
+from outside the checkout, opens or saves a review record, makes a board task or posts.
+The guards also block those steps (R4).
+
+**B: hub and spoke (`b-hub-and-spoke`), `standard` minus docs-check.** The incumbent
+`standard` depth without its separate docs-check layer. The lead does the same quick
+review as A, then starts a `no-context-reviewer` (the diff and the review guide only, not
+the lead's findings), merges both lists, and starts a `refuter` that tries to disprove
+each finding. A finding is dropped only when its mechanism is disproved. Kept findings are
+numbered `F1` to `Fn` with no gaps; dropped ones stay out of `result.json` and may be
+listed as `D1`, `D2` and so on under "Dropped" in `review.md`. The helpers are one-shot subagents started with the
+Agent tool, not an agent team. The brief has the lead run them in the foreground, one after
+another, with the Agent tool's `run_in_background` set to false. In Claude Code 2.1.352 the
+Agent tool starts helpers in the background by default; if it still does, the lead ends its
+turn and the answer arrives as a new turn. A stop while a helper works is not an
+interruption: the helper's transcript grows, so the watcher's idle rule does not fire. The
+docs-check layer is left out because D4 lists three layers; the quick review still checks
+docs in its own pass.
+
+**C: team of generalists (`c-team-generalists`).** A Claude Code agent team: the lead
+and three teammates, `generalist-1` to `generalist-3`. The lead
+splits the changed files three ways by changed lines, keeping a module and its tests
+together. Each teammate reviews its group with the same `pr-code-review` method as A,
+with the same steps skipped, and sends its findings to the lead. The lead waits by ending
+its turn: a teammate's message reaches the lead only as a new turn, after its turn ends.
+The brief forbids waiting with `sleep` or a shell loop, and forbids the lead from reviewing
+the files itself; it merges only what its teammates report. (In the second smoke test a D
+lead slept in a shell, got none of its four teammates' messages and reviewed alone.) The
+lead then dedupes and refutes the findings, asks each teammate to shut down, waits for
+each to confirm, cleans up the team, and writes the result. `metrics.json` counts the
+teammate messages that reached the lead (`teammate_messages`); a team run with none gets
+`team_degenerate: true`.
+
+**D: team of specialists (`d-team-specialists`).** Like C, but with four teammates that
+split the work by concern: `security`, `correctness`, `tests` and `maintainability`. Each
+reviews every changed file with the same `pr-code-review` method, reporting through its
+own lens. In C and D the method is the same as in A and B; only the split differs.
+
+### Fairness rules (D5)
+
+- **Same model and effort.** The lead gets `--model` and `--effort` from the config. Every
+  agent definition sets `model: inherit` (the lead's model) and `effort: high`. The briefs
+  tell the lead never to set a model or effort for a helper. If you change `effort` in the
+  config, change it in every `agents/*.md` too; a test checks they match the example
+  config.
+- **Same brief.** The sections "The change", "Rules" and "What to write" are word for
+  word the same in all four briefs, and the parts every agent definition shares are too.
+  The result schema the agent reads (`result.schema.json`) is neutral as well.
+  `tests/test_architectures.py` fails if they drift. Only "How to work" differs.
+- **Nothing that changes behaviour.** A brief says "review this change". It never says the
+  run is measured, and never names an architecture. The run dir path is the one exception:
+  it sits under `data_dir`, so pick a neutral `data_dir` if that matters to you.
+- **Same review rules.** Every architecture reads the project's own rules in the checkout
+  (`REVIEW.md`, `CLAUDE.md` and the like). When the config names a review guide for the
+  task's repository, the harness copies it into the run dir, and every brief tells the
+  lead to read it (`{{review_guide}}`, blank when there is none). The lead passes its path
+  to every helper. The owner's private notes stay behind the read guard.
+- **Same method.** A, B and every C and D teammate use the `pr-code-review` method and skip
+  the same incumbent steps, word for word (a test checks the line).
+- **Same everything else.** The same task, a fresh checkout per run, the same login setup,
+  the same guards and the same result contract. Each task runs `runs_per_task` times (2)
+  per architecture, one run at a time.
+
+To add an architecture, add a folder with a `brief.md` that keeps the shared sections as
+they are. A team architecture also needs its name in `TEAM_ARCHITECTURES` in
+`harness/launch.py`.
+
+## Running a round
+
+A round is made of runs. This part covers one run. [Nightly automation](#nightly-automation)
+covers the loop that runs a whole round.
+
+### One run
+
+Try one run by hand before a round, as a smoke test:
+
+```bash
+uv run python -m harness.cli run-one \
+  --task ~/.local/share/agent-team-eval/tasks/<set-id>/<task-id>/task.json \
+  --architecture a-solo --login <login>
+```
+
+It prints the tmux command to watch the run, waits until the run ends, and prints the
+status and the run dir. It exits 0 when the run is `done`, 1 for any other end, and 2 when
+it refuses: an unknown login, a task from a set that is not approved (R6), a login that may
+not see the task's data class (R5), or a task whose `source_repo` has no `[repos.<key>]`
+table.
+
+Each run gets an opaque id such as `r-3f9a0c12`. The architecture never appears in a path
+or name the run can see (run dir, checkout, tmux session). It is recorded only in
+`status.json` and `metrics.json`. A run started by the nightly loop also has its
+`round_id` in `status.json`.
+
+`--tmux-socket` and `--poll-seconds` default to the config's `tmux_socket` and
+`poll_seconds` (default 5). Runs and the nightly loop use the harness's own tmux server,
+`tmux -L ate` unless `tmux_socket` names another, so attach with
+`tmux -L ate attach -t ate-<run-id>`. The harness starts that server with a clean
+environment, so the server itself never holds the caller's variables (such as
+`CLAUDECODE`, when run-one is started from inside a Claude Code session).
+
+What happens, in order:
+
+1. **Check.** The task loads through `harness/tasks.py`, which refuses a task from a set
+   that is not approved. The login must be allowed the task's data class (R5).
+2. **Checkout.** A new repository at `<data_dir>/checkouts/<run-id>/`. It is not a clone:
+   it fetches only the task's head and base into local branches `review` and `base`, so
+   later commits (which hold the fixes, the answer) never arrive. It has no remote, and the
+   files that would name the source path (`FETCH_HEAD`, `logs/`) are deleted. The run
+   reviews `git diff base...review`.
+3. **Run dir.** `<data_dir>/runs/<run-id>/` gets `brief.md` (the architecture's brief with
+   its placeholders filled), `settings.json` (the hooks below), an empty `mcp.json`, a copy
+   of `result.schema.json`, `launch.sh` and `status.json`. If the config sets
+   `review_guide`, that file is copied in as `review-guide.md`. A task's own
+   `[repos.<key>].review_guide` wins over the top-level one. An architecture's
+   `agents/*.md` files are copied into the checkout's `.claude/agents/`, which git ignores
+   there.
+4. **Launch.** A detached tmux session `ate-<run-id>` runs `launch.sh`: the real `claude`
+   binary from `claude_bin`, with `CLAUDE_CONFIG_DIR` set to the login's dir and these flags:
+   `--mcp-config mcp.json --strict-mcp-config` (no MCP servers), `--settings settings.json`,
+   `--model`, `--effort` (from the config), `--dangerously-skip-permissions`, and the brief
+   as the prompt. Team architectures (`c-team-generalists`, `d-team-specialists`) also get
+   `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` and `--teammate-mode in-process`. The session
+   starts from `env -i`: it gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`,
+   `TMPDIR` and `SHELL` from the harness, `TERM` from the tmux pane, and the variables
+   above. No token or API key (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_*`), no parent
+   session's markers (`CLAUDECODE`) and no effort or model override gets through.
+5. **Watch.** Every `poll_seconds` the watcher reads the run dir. It reads the screen for
+   one thing only, the folder trust dialog (below).
+6. **Finish.** Claude Code writes its closing message after `result.json`, on its way out.
+   So when `result.json` has appeared, the watcher types `/exit` and waits until the claude
+   process has ended, or no transcript has grown for twice `poll_seconds`, at most 60
+   seconds. Then it kills the session and waits (at most 10 seconds) for the process to
+   end. Only then does it copy the transcripts to `transcripts/` and delete the run's own
+   folder under the login's `projects/` (that one checkout slug only); a later write would
+   lose the last message and make the folder again. Then it writes `metrics.json`, deletes
+   the checkout and the run's agent-team state, and writes the final `status.json`.
+   Wall-clock still ends when `result.json` appeared.
+
+**The folder trust dialog.** Claude Code asks whether to trust each new folder, and every
+run has a new checkout, so every run gets the dialog, with "No, exit" chosen.
+`--dangerously-skip-permissions` does not skip it, and a trusted parent folder does not
+cover it. Until the first hook fires, for at most 90 seconds, the watcher captures the
+screen. When it shows "Yes, I trust this folder", the watcher presses Down and Enter (or
+only Enter if "Yes" is already chosen) and records a `startup-dialog` event. This is not
+an interruption: every run gets it.
+
+**Agent-team state.** Claude Code names a team `session-<first 8 characters of the lead's
+session id>` and ignores a name given in the brief. It keeps the team's config and task
+list in `teams/` and `tasks/` under the login's config dir. The harness finds them by the
+lead's session id and deletes them when the run ends (it checks `~/.claude` too). If
+that leaves `teams/` or `tasks/` empty, the folder goes too. Teammates share the lead's session id in hook payloads, so hook events cannot tell the
+lead from a teammate.
+
+**What a run leaves on the login.** Accepting the trust dialog adds an entry for the
+checkout path to `<config_dir>/.claude.json` (`projects["<checkout>"]` with
+`hasTrustDialogAccepted`). The harness does not remove it: the login's live sessions
+rewrite that file, so an edit could race with them. One stale entry per run builds up.
+They are harmless, and you can clear them while no session runs on the login.
+
+A run ends in one of these states:
+
+| Status | When |
+|---|---|
+| `done` | `result.json` matches `architectures/result.schema.json`. The harness adds `architecture`. |
+| `invalid-output` | `result.json` does not match, 10 seconds after it appeared (or at once if the session has ended). Scores as a fail. |
+| `stuck` | The run needed someone a second time, or `stuck_minutes` passed without a result. Partial transcripts are kept. |
+| `failed` | The session ended with no result, or no hook fired in the first 5 minutes. |
+
+`stuck` and `failed` runs also keep `pane.txt`, the last screen. The usual cause of a
+`failed` launch is a startup dialog the watcher does not answer. Before the first run on a
+login, start `claude --dangerously-skip-permissions` once with that login's
+`CLAUDE_CONFIG_DIR` and accept the bypass-mode warning. That one acceptance does not cover
+the folder trust dialog: the folder is new each run, so the watcher answers it each run.
+
+### Brief placeholders
+
+An architecture's `brief.md` may use `{{task_id}}`, `{{task}}` (the task's review
+instructions), `{{run_id}}`, `{{run_dir}}`, `{{checkout}}`, `{{result_schema}}` (the schema's copy in the run dir, since the repo is out of bounds) and
+`{{review_guide}}` (the copied `review-guide.md`, or empty when none is configured).
+Any other `{{name}}` is an error. Other braces are left alone. The brief should ask for
+`review.md` first and `result.json` last, because `result.json` ends the run.
+
+### Questions and prompts (R2)
+
+No one watches a run, so a question must not wait. The reply is always: "No one is
+available. Decide, state your assumption in the result, and continue."
+
+- **AskUserQuestion**: a hook denies the call with the reply as the reason. A question is
+  never ambiguous, so this counts at once.
+- **Sitting idle after a stop**: the Stop hook never blocks; it only records a `stop`. A
+  lead often ends its turn while its teammates or background helpers work, and that is
+  not a question. The watcher counts a wait only when all three hold: there is no
+  `result.json`; the session that stopped has made no tool call and got no prompt since;
+  and no transcript of the run (lead, subagents, teammates) has grown for `idle_minutes`
+  (default 3). Then it types the reply and Enter into the session with `tmux send-keys`.
+- **Permission and input prompts**: a Notification hook records them. The watcher presses
+  Escape to close the prompt, then types the reply and Enter.
+- **Idle notifications** are recorded only. The stop rule above decides.
+
+All of these share one count (`events.count_interruption`). The first counts as one
+interruption. The second marks the run `stuck`, as does a typed reply that changes nothing
+for another `idle_minutes`. The folder trust dialog does not count.
+
+### Guards
+
+A PreToolUse hook (`harness/hooks/block_outward.py`) sees every tool call. It denies the
+call, tells the agent why, and records a `blocked` event:
+
+| Rule | Denies |
+|---|---|
+| `outward-write` | `git push`, also through `git -c alias.x=...push`, `git config alias.x push` or a shell `alias` that holds a push; `gh pr comment`, `review`, `edit` and other `gh` writes; `gh issue comment`; `gh api` with `-X`/`--method` POST, PUT, PATCH or DELETE, or with `-f`/`-F` fields. |
+| `answer-leak` | Every other `gh` call, any command naming `github.com`, and `git fetch`, `pull`, `clone`, `ls-remote`, `remote add`. Real tasks were reviewed on GitHub. |
+| `read-guard` | Paths under `~/repos/` (the owner's repos and notes), every configured `[repos.<key>].path` wherever it is, the folders the `[build] review_records` globs reach (past reviews hold the known answers), the data dir except this run's dir and checkout, and past session state in the login's config dir and in `~/.claude`: `projects/` (transcripts), `tasks/`, `teams/`, `file-history/`, `plans/`, `todos/` and `history.jsonl`. Two exceptions: this run's own project dir, where Claude Code saves long tool output for the agent to read, and this run's own team in `teams/` and `tasks/`. Checked in file tools' paths and in the `command` of any tool (Bash, Monitor and others): each word is resolved against the call's directory, following `cd X &&`, with `..`, `~`, `$HOME` and symlinks resolved, and the whole text is searched too. On macOS paths are compared without case. A records glob that starts at `~` or above guards the folders it matches instead. |
+| `protected` | Write or Edit on the run's `settings.json` or `events.jsonl`. |
+| `side-effect` | The incumbent skills' review-record and board-task scripts. |
+| `mcp-off`, `web-off` | Every `mcp__*` tool, WebFetch and WebSearch. |
+
+Commands are checked as written and again with quotes and backslashes removed, so
+`g"i"t push` is still a push. The guard fails closed: it prints the deny before it logs,
+and if it cannot log or cannot read the call it exits 2, which blocks the call.
+
+These guards match text and paths. They stop the usual ways a review run reaches outside
+its checkout. They are not a sandbox: a run that tries hard can get past them.
+
+**Runs are not hermetic.** Hooks given with `--settings` add to the login's own hooks and
+do not replace them, and the login's skills and `CLAUDE.md` load as usual. Every
+architecture runs on the same login setup, so the comparison stays fair.
+
+### What a run records
+
+| File | Holds |
+|---|---|
+| `events.jsonl` | One line per event: `session` (with its transcript path), `blocked`, `stop`, `notification`, `startup-dialog`, `interruption` (source `ask`, `prompt` or `stop`), `stuck`. |
+| `activity/` | One empty file per session; its time is the session's last tool call or prompt. |
+| `quota-snapshots.jsonl` | Rate-limit readings from the status line (refreshed every 30 seconds), written when they change. |
+| `metrics.json` | Run id, architecture, wall-clock (launch to result), tokens, messages, `agents`, `sessions`, `teammate_messages`, `team_degenerate`, interruptions, blocked calls by rule, quota change. |
+| `transcripts/` | Every transcript of the run: the lead, its subagents and its teammates. |
+
+Tokens come from every transcript under the login's `projects/<checkout slug>/`, including
+`subagents/` folders, and from any session a hook saw elsewhere. A streamed message repeats
+its id on several lines; it is counted once. `agents` is the number of transcript files:
+one for the lead, each subagent and each teammate. `sessions` counts session ids, and
+subagents and teammates carry the lead's, so it is 1 for a team run.
+`teammate_messages` counts the `<teammate-message>` blocks in the lead's transcript: each
+message a teammate sent the lead. For C and D, `team_degenerate` is true when it is 0:
+the teammates' work never reached the lead, so the run was a solo review.
+
+The quota change is the last snapshot minus the first, per window; a window that reset
+during the run has none. The first snapshot comes after the first model call, so that call
+is missed. Snapshots are whole percentage points, so one run's change is nearly always 0
+or 1 point. The ranking uses token cost instead (see [Write the scorecard](#write-the-scorecard)).
+
+## Nightly automation
+
+```bash
+uv run python -m harness.cli nightly [--detach] [--set <set-id>] [--round <round-id>]
+```
+
+`nightly` runs the next part of a **round**, one **run** at a time (D8), until a quota cap
+stops it or the round ends. Run it again the next night and it carries on where it
+stopped.
+
+One start, in order:
+
+1. **Lock.** It takes `<data_dir>/nightly.lock`, so only one loop runs at a time. A second
+   `nightly` exits 1. The lock is freed when the process ends, even if it crashes.
+2. **Pick the round.** It takes the newest approved **task set**, or the one `--set` names.
+   A set that is still `pending-approval` never runs (R6). It resumes that set's open
+   round, or plans a new one. When every round of the set has finished, it runs nothing;
+   pass `--round <new id>` to run the set again. `--round <id>` resumes that round, or
+   plans a new round with that id.
+3. **Tidy up.** A run that a dead loop left `running` is closed (its tmux session is
+   killed) and runs again under a new run id. A pending run whose login may no longer see
+   its task's data class (the config changed) is `skipped`, with the reason. It never
+   starts and is not a failed launch.
+4. **Loop.** Before each run it checks the quota gate. Then it runs the run (the same steps
+   as `run-one`) and saves the round's state.
+5. **Judge and report.** When every run has ended, it runs `judge <round-id>`, then
+   `report <round-id> --alert`. If either fails, the next start tries both again. The
+   round is `finished` once `alerts.json` shows the round-end alert as sent, or as
+   `skipped` because no `[alerts]` is configured. Only a configured alert that failed to
+   send keeps the round `alert-pending`, and each start runs `report --alert` again. A
+   start on a finished round runs nothing, leaves the report as it is and exits 0.
+
+### The plan (R7)
+
+The plan is made once and saved with its seed in `<data_dir>/rounds/<round-id>/state.json`.
+Round ids are `<set-id>-r1`, `<set-id>-r2`, and so on. Runs go task by task. Inside a task,
+pass 1 runs every architecture once in a seeded random order, then pass 2 does the same in
+another order, up to `runs_per_task`. So a round cut short has still given every
+architecture the same tasks. The same seed always gives the same order.
+
+Each task runs on the first login in the config that may see its data class (R5). Every
+architecture on a task gets the same login setup.
+
+`state.json` holds the seed, the set id, the position (the next run that has not ended),
+every early stop with its reason, and every run in order: its `run_id`, `order`, task,
+architecture, pass, login, status and attempts. `judge` and `report` read the run ids from
+it. Run ids are opaque, `r-<8 hex digits>` as with `run-one`: a run can see its own id, so
+it names no set, round, task or architecture and gives no place in the order. The order is
+kept here only. It also keeps a log of each night (`nights`): the night's date, each start, when it
+ended and how, the runs it started, and per login the share of the weekly limit it used
+(`quota.<login>.weekly_used`) and its last 5-hour reading. So you can see what each night
+cost.
+
+A run ends as `done`, `stuck`, `invalid-output`, `failed-launch` or `skipped`. A run that
+has ended is never run again, with one exception: failed launches that come three in a
+row go back to pending (see below). A run that a dead loop left `running` had not ended,
+so it runs again too, under a new run id.
+
+### The quota gate (R7, D9)
+
+Before each run, the loop reads the login's quota:
+
+- the newest status-line snapshot of any run on that login, if it is at most 15 minutes old
+  and neither window has passed its reset time; otherwise
+- a probe: `claude -p ok --model haiku --output-format stream-json --verbose` on the login,
+  which costs one tiny call. It reads the `rate_limit_event`.
+
+It stops the night when any of these is true, checked in this order:
+
+| Stop | When | Exit |
+|---|---|---|
+| `weekly-max` | The login's 7-day utilization is at `weekly_max` (80%) or above, however little tonight has spent. | 0 |
+| `weekly-cap` | Tonight's runs have used `weekly_night_cap` (15%) of the login's weekly limit. | 0 |
+| `five-hour-cap` | The login's 5-hour window is at `five_hour_cap` (80%) or above. | 0 |
+| `quota-unknown` | No snapshot is fresh and the probe failed. The loop fails safe. | 1 |
+
+The weekly cap is per night. A night runs from noon to noon in `night_timezone`
+(Australia/Sydney by default), so a start at 23:30 and another at 02:00 are one night and
+share one budget. The night's first reading per login is its baseline. So a night may use
+up to `weekly_night_cap`, and a round stopped at the cap runs again the next night. Your
+own use between nights is not counted. A weekly reset during a night is handled: the use
+before and after it is added up. Only a fall of more than 5 points, or a new reset time,
+counts as a reset.
+
+The weekly cap only limits what one night spends, so on its own a round could use up the
+last of your week. `weekly_max` is the absolute ceiling that stops this: once the login's
+7-day utilization reaches it, no run starts until the weekly window resets. The stop and
+its reason (the reading and the ceiling) are saved in `stops` in the round's `state.json`.
+Like the other caps, it ends the night normally with exit 0, and the round resumes at the
+next pending run on the first night after the weekly window resets.
+
+The judge's calls after the last run are not gated.
+
+### Failed launches
+
+A failed launch is a run that ended `failed`: run-one refused it, the checkout or tmux
+failed, no hook fired in the first minutes (a startup dialog), or the session ended with no
+result. Three failed launches in a row stop the loop
+(exit 1) and send one alert-hub alert for the round (`agent-team-eval-loop-<round-id>`,
+priority 2). The cause is the setup, not the architectures, so those three runs go back to
+pending under new run ids (`<run-id>-a2`, and so on). The next start tries them again. A
+failed launch on its own (not three in a row) stays `failed-launch`, and the scorecard
+counts it as a fail.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | The night ended as planned: a quota cap (`weekly-max`, `weekly-cap` or `five-hour-cap`), the round finished, nothing to run, or `--detach` started the loop. A round with no `[alerts]` configured finishes with its alert recorded as `skipped`. |
+| 1 | It stopped on a problem: three failed launches, unknown quota, judge or report failed, a configured round-end alert that was not sent, or another loop is running. |
+| 2 | Refused: the config, an unknown or unapproved set or round, or a task no login may see. |
+
+### Detached start
+
+`nightly --detach` picks or plans the round in the foreground, so its exit code means
+something. Then it starts `nightly --round <round-id>` in the detached tmux session
+`ate-nightly` and returns at once. The loop's output goes to `<data_dir>/nightly.log`.
+Watch it with `tmux -L ate attach -t ate-nightly` (the loop and its runs share the
+harness's tmux server; see [One run](#one-run)). If that session already exists,
+`--detach` exits 1.
+
+The loop starts with a clean environment: `env -i` with only `PATH`, `HOME`, `USER`,
+`LANG` and, if set, `TMPDIR` and `AGENT_TEAM_EVAL_CONFIG`. The tmux server is started with
+a clean one too. So the caller's API keys, base URLs and Claude Code session markers never
+reach the loop or the server.
+
+### The Orca automation (D9)
+
+An Orca automation runs an agent prompt, not a plain command. So the prompt asks its agent
+to run `nightly --detach` from the long-lived worktree and report the exit code. The run
+itself goes on in tmux after the agent has finished.
+
+Create it once, from a terminal. The worktree must be open in Orca as a workspace.
+Replace the path:
+
+```bash
+orca automations create \
+  --name "agent-team-eval nightly" \
+  --trigger daily --time 23:30 --timezone Australia/Sydney \
+  --provider claude --extra-agent-args="--model haiku" \
+  --workspace "path:/absolute/path/to/the/long-lived/worktree" \
+  --disabled \
+  --prompt 'Run this one command from the workspace root and nothing else: cd setups/agent-team-eval && uv run python -m harness.cli nightly --detach; echo "nightly exit code: $?". Reply with the exit code and the last 10 lines of output. Do not retry, fix or change anything.'
+```
+
+It is created switched off (`--disabled`). Test it with `orca automations run <id>`, check
+`nightly.log`, then switch it on with `orca automations edit <id> --enabled`. The prompt is
+in single quotes, so `$?` reaches the agent's shell. `--model haiku` keeps the agent's own
+use small; it only runs one command.
+
+## Judging and the scorecard
+
+### Judge a round
+
+```bash
+uv run python -m harness.cli judge <round-id>
+```
+
+The **judge** scores each run that has ended against its task's **known answer** (R8). It
+is blind: it gets the known answer and the run's **findings** only. The harness shuffles
+the findings (seeded by the round's seed and the run id), so their order reveals nothing,
+and renumbers them R1, R2, and so on. It replaces the run id, every architecture name and
+phrases about how agents worked ("team lead", "the lead", "teammate", "specialist",
+"generalist", "agent team", "subagent", "hub and spoke") with the word "reviewer". Code
+words such as "Teams table", "event hub" or "Lead time" stay. A finding's `file` keeps its
+path, minus the run's checkout prefix.
+
+The judge is headless `claude -p` with the configured model and effort. It runs on the
+first login allowed to see the task's data class, with no tools, no MCP servers and no
+saved session. The prompt is in [`harness/prompts/judge.md`](harness/prompts/judge.md).
+It marks each finding `matched` (with the known finding's id), `valid-extra` or `invalid`.
+The judge, the planter of `build-tasks` and the round planner pick the login the same way,
+and the judge and the planter read the reply the same way: one result object, or a list of
+events whose last `result` is the answer (`harness/claude_cli.py`).
+
+If the answer is not valid JSON with one verdict per finding, the judge is asked once more.
+A second bad answer marks the run `judge-error`. Run `judge` again to retry those runs.
+It skips runs it has judged already; `--force` judges every run again. It leaves runs that
+are still going for a later `judge`. It writes `runs/<run-id>/judgement.json`.
+
+A run's score is the severity-weighted share of known findings it matched, minus 0.1 per
+invalid finding of severity low or above, never below 0. An invalid `info` finding costs
+nothing, so a run is not punished for a remark that claims no problem. Weights: critical 4, high 3, medium 2, low 1, info 0. A
+known finding matched twice counts once. A run **passes** when it matches every known
+critical and high finding. A run that ended `stuck`, `invalid-output` or `failed` is not
+sent to the judge: it scores 0 and fails.
+
+### Write the scorecard
+
+```bash
+uv run python -m harness.cli report <round-id> [--alert]
+```
+
+`report` needs a judgement for every run that has started. It writes to
+`<data_dir>/rounds/<round-id>/`:
+
+- `scorecard.md` and `scorecard.json`: the full **scorecard**. It ranks the architectures
+  (D6) by pass rate, then mean **interruptions**, then mean wall-clock time, then mean
+  token cost. Token cost weights each run's tokens like price: input 1, output 5, cache
+  write 1.25, cache read 0.1. It lists every run with its cost (token cost, tokens, 5-hour
+  and 7-day quota points), each night's share of the weekly limit, and the spread per
+  task: the gap between the highest and lowest score of one architecture's runs on one
+  task.
+
+  Token cost ranks instead of quota because quota readings come in whole percentage
+  points, so one run's quota change is nearly always 0 or 1.
+
+  The runs table has a **Warning** column. It marks a team run (C or D) whose lead got no
+  message from any teammate (`team_degenerate` in `metrics.json`): the lead reviewed
+  alone, so the result is not a team result. The run still counts. A `metrics.json`
+  without the field counts as not flagged.
+- `summary.md`: a short summary for your private notes. It is also printed. It holds
+  numbers and architecture names only: no code, no diffs, no file paths, no repo names.
+  If it would hold any of these, `report` refuses to write it. When any C or D run is
+  flagged, the summary says how many, per architecture.
+
+When the config sets `[report] notes_dir`, `report` also copies `summary.md` there as
+`agent-team-eval-<round-id>.md` (R9) and prints where. It never writes inside the repo: the
+config refuses such a `notes_dir`, and the copy runs the same check again. A copy that
+fails is a warning only. The scorecard, the summary and the round-end alert still go ahead.
+
+A run that did not end `done`, or that the judge could not score, counts as a fail. Its
+metrics still show and still count in the means.
+
+### Spot-check two runs
+
+`report` picks two judged runs for you to check by hand. The picks come from the round's
+seed, and `spot-check-picks.json` keeps them, so they do not move. To overrule the judge,
+write `rounds/<round-id>/spot-checks.json` and run `report` again:
+
+```json
+{"<run-id>": {"passed": false, "score": 0.5, "note": "optional"}}
+```
+
+Your `passed`, and your `score` if you give one, replace the judge's for a picked run.
+`report` ignores, with a warning, a verdict for a run it did not pick.
+
+### Alerts
+
+`report --alert` sends one alert-hub alert at priority 2 when a round ends, with dedupe key
+`agent-team-eval-round-<round-id>`. The nightly loop sends one more, with dedupe key
+`agent-team-eval-loop-<round-id>`, if it stops after three failed launches in a row
+(`harness.notify.loop_stopped`). Each alert is recorded in `rounds/<round-id>/alerts.json`
+with its status. A `sent` alert is never sent again. With no `[alerts] hub_url`, nothing
+is sent: the alert is recorded as `skipped` (reason "not configured"), and the round
+finishes. A configured send that fails never stops the round or `report`: it is recorded
+as `unsent` with the reason, and the next run tries again. Alert bodies never hold a path.
+
+Add an `[alerts]` table to your own config, never to this repo. `config.example.toml` has
+commented placeholders, and [Configure](#configure) lists its keys. Alerts go to
+`<hub_url>/api/alerts`. A `hub_url` that is not `https://` stops the config from loading.
+
+The harness reads the headers from that command's output for each send. It never logs
+them, writes them to a file or puts them on a command line. It also sets a `User-Agent`.
+
+## Status
+
+Round 1 has not run yet. It runs after merge, from the long-lived worktree, through the
+nightly automation above.
+
+Every part is built and tested locally, test-first, with stubs: a stub `claude`, stub runs,
+a stub quota reader, a stub judge model, a stub planter and a stub alert transport. No test
+makes a model call or reaches the network. `tests/test_e2e_stub.py` runs a whole stub round
+(one task, four architectures) to a scorecard and one alert.
+
+A smoke test with real sessions (Claude Code 2.1.352, one solo run and two team runs)
+checked these points:
+
+- [x] **Teammates and hooks (C, D).** Teammates pick up the `.claude/agents/` definitions,
+  and the run's PreToolUse hooks fire inside teammates (a command planted in each teammate
+  was blocked). Teammates share the lead's session id in hook payloads.
+- [x] **Teammate transcripts.** They are under the login's
+  `projects/<checkout slug>/<lead session id>/subagents/`, so a run's cost includes them
+  (R7).
+- [x] **Project folder name.** The checkout path with each character that is not a letter
+  or digit turned into `-`.
+- [x] **Team name and state.** `session-<first 8 of the lead's session id>` under the
+  login's `teams/` and `tasks/`.
+- [x] **The folder trust dialog** appears in every run; Down then Enter accepts it.
+- [x] **The trust-dialog answer by the watcher.** A second smoke test (one A, one B and
+  one D run) reached `done` with no person involved; the watcher answered the dialog about
+  5 seconds after launch.
+- [x] **Quota readings** are whole percentage points.
+
+These points still need one real session before round 1 counts:
+
+- **The quota probe.** The probe adds `--tools ""`, `--strict-mcp-config`, an empty
+  `--mcp-config` and `--no-session-persistence` to the command that was checked by hand.
+  Probe each login once:
+  `uv run python -c "from harness.config import load_config; from harness.quota import claude_probe; c = load_config(); print(claude_probe(c)(c.logins['<login>']))"`
+- **The judge and the planter.** Both call `claude -p --output-format json` for real; the
+  tests use a stub. Run `build-tasks` once, and `judge` on the smoke runs, before round 1.
+- **The Orca automation.** It is created switched off. Run it once with
+  `orca automations run <id>`, check `nightly.log`, then enable it.
+
+`max_concurrent` stays 1 (D8): the loop runs one run at a time whatever it is set to.
