@@ -63,7 +63,14 @@ from harness import round as rounds
 from harness.checkout import remove_checkout
 from harness.config import Config, Login
 from harness.jsonio import read_json, write_json
-from harness.launch import GH_CONFIG_DIRS, RUN_CONFIG_DIRS, Tmux, attach_command, run_socket  # one tmux class for runs and the loop
+from harness.launch import (  # one tmux class for runs and the loop
+    GH_CONFIG_DIRS,
+    RUN_CONFIG_DIRS,
+    Tmux,
+    attach_command,
+    claude_start_problem,
+    run_socket,
+)
 from harness.tasks import Task, TaskError, TaskSet, load_task_file, runnable_sets
 from harness.watch import settle_held_run
 
@@ -130,33 +137,43 @@ def run_nightly(
         with loop_lock(config.data_dir):
             retry_held_runs(config, out=out)
             try:
-                rnd, why = resolve_round(config, set_id=set_id, round_id=round_id, seed=seed, now=clock())
-                if rnd is None:
-                    out(why)
-                    return 0
-                task_set = _approved_set(config, rnd.set_id)
-                tasks, logins = _check_runs(config, rnd, task_set)
-            except (rounds.RoundError, TaskError) as exc:
-                out(f"nightly: refused: {exc}")
-                return 2
-            for run_id in rnd.recover(config.data_dir, now=clock()):
-                if kill_session is not None:
-                    kill_session(f"ate-{run_id}")
-                else:
-                    close_lost_run(config, run_id)
-                out(f"round {rnd.id}: run {run_id} was left running by a loop that stopped; it runs again")
-            for run in rnd.pending():
-                try:
-                    boundary.check(logins[run["login"]], tasks[run["task_id"]].data_class)
-                except boundary.BoundaryError as exc:
-                    rnd.skip(run, str(exc), now=clock())
-                    out(f"round {rnd.id}: run {run['run_id']} skipped: {exc}")
-            rnd.save()
-            return _night(config, rnd, tasks, logins, run_fn=run_fn, read_quota=read_quota, judge=judge,
-                          report=report, loop_stopped=loop_stopped, out=out, clock=clock)
+                return _start(config, set_id=set_id, round_id=round_id, run_fn=run_fn, read_quota=read_quota,
+                              judge=judge, report=report, loop_stopped=loop_stopped, kill_session=kill_session,
+                              out=out, clock=clock, seed=seed)
+            finally:  # however the night ends: a held run's survivors must not wait for tomorrow
+                retry_held_runs(config, out=out)
     except LockHeld as exc:
         out(f"nightly: refused: {exc}")
         return 1
+
+
+def _start(config, *, set_id, round_id, run_fn, read_quota, judge, report, loop_stopped, kill_session, out, clock,
+           seed) -> int:
+    try:
+        rnd, why = resolve_round(config, set_id=set_id, round_id=round_id, seed=seed, now=clock())
+        if rnd is None:
+            out(why)
+            return 0
+        task_set = _approved_set(config, rnd.set_id)
+        tasks, logins = _check_runs(config, rnd, task_set)
+    except (rounds.RoundError, TaskError) as exc:
+        out(f"nightly: refused: {exc}")
+        return 2
+    for run_id in rnd.recover(config.data_dir, now=clock()):
+        if kill_session is not None:
+            kill_session(f"ate-{run_id}")
+        else:
+            close_lost_run(config, run_id)
+        out(f"round {rnd.id}: run {run_id} was left running by a loop that stopped; it runs again")
+    for run in rnd.pending():
+        try:
+            boundary.check(logins[run["login"]], tasks[run["task_id"]].data_class)
+        except boundary.BoundaryError as exc:
+            rnd.skip(run, str(exc), now=clock())
+            out(f"round {rnd.id}: run {run['run_id']} skipped: {exc}")
+    rnd.save()
+    return _night(config, rnd, tasks, logins, run_fn=run_fn, read_quota=read_quota, judge=judge,
+                  report=report, loop_stopped=loop_stopped, out=out, clock=clock)
 
 
 def _night(config, rnd, tasks, logins, *, run_fn, read_quota, judge, report, loop_stopped, out, clock) -> int:
@@ -186,6 +203,7 @@ def _night(config, rnd, tasks, logins, *, run_fn, read_quota, judge, report, loo
             rnd.finish(run, status, now=clock(), reason=reason)
             rnd.save()
             out(f"round {rnd.id}: run {run['run_id']} ended {status}{': ' + reason if reason else ''}")
+            retry_held_runs(config, out=out)  # this run's, or an earlier one's, survivors: try again now
 
             failed_in_a_row = failed_in_a_row + [run] if status == rounds.FAILED_LAUNCH else []
             if len(failed_in_a_row) >= FAILED_LAUNCH_LIMIT:
@@ -240,18 +258,23 @@ def close_lost_run(config: Config, run_id: str) -> list[int]:
     return survivors
 
 
-def retry_held_runs(config: Config, *, out: Callable[[str], None] = lambda line: None) -> list[str]:
-    """Try again to kill the processes of every held run (harness/held.py). A run with none
-    left is finished: its checkout goes, its run dir gets the final status the watcher
-    recorded (and loses the harness's files a survivor may have planted), and its record is
-    removed. Returns the ids still held."""
+def retry_held_runs(config: Config, *, out: Callable[[str], None] = lambda line: None,
+                    alert: Callable[..., str] = notify.run_held) -> list[str]:
+    """Try again to kill the processes of every held run (harness/held.py). The loop calls it
+    at its start, after every run and at its end. A run with none left is finished: its
+    checkout goes, its run dir gets the final status the watcher recorded (and loses the
+    harness's files a survivor may have planted), and its record is removed. For a run still
+    held, the owner gets one alert (notify.run_held). Returns the ids still held."""
     still = []
     for run_id in held.held(config.data_dir):
         survivors = close_lost_run(config, run_id)
         if survivors:
             still.append(run_id)
-            out(f"run {run_id}: processes of the run are still alive (pids {', '.join(map(str, survivors))}); "
-                "its run dir is left as it was until a later start can kill them")
+            pids = ", ".join(map(str, survivors))
+            out(f"run {run_id}: processes of the run are still alive (pids {pids}); "
+                "its run dir is left as it was until a later try can kill them")
+            round_id = held.record(config.data_dir, run_id).get("round_id") or _round_of(config, run_id) or ""
+            alert(config, str(round_id), run_id, f"pids {pids} are still alive after repeated kills")
             continue
         remove_checkout(Path(config.data_dir) / "checkouts" / run_id)
         settle_held_run(Path(config.data_dir) / "runs" / run_id, held.record(config.data_dir, run_id))
@@ -519,6 +542,10 @@ def run(config: Config, args: argparse.Namespace) -> int:
     if problems:
         for problem in problems:
             say(f"nightly: refused: {problem}. A run could change it; fix its owner, mode or link (ADR 0003)")
+        return 2
+    problem = claude_start_problem(config)  # `claude --version` under a run-like profile; no model call
+    if problem:
+        say(f"nightly: refused: {problem}")
         return 2
     if args.detach:
         return detach(config, set_id=args.set_id, round_id=args.round_id, out=say)

@@ -12,6 +12,8 @@ import dataclasses
 import hashlib
 import json
 import os
+import signal
+import sys
 import re
 import shlex
 import subprocess
@@ -723,7 +725,7 @@ def test_each_run_gets_a_throwaway_copy_of_the_login_s_config_dir(world):
     assert plan.config_dir == copy and plan.login_config_dir == world.login_dir
     assert plan.env["CLAUDE_CONFIG_DIR"] == str(copy)
     assert oct(copy.stat().st_mode & 0o777) == "0o700"
-    assert (copy / "settings.json").read_text() == '{"model": "x"}' and not (copy / "settings.json").is_symlink()
+    assert json.loads((copy / "settings.json").read_text()) == {"model": "x"} and not (copy / "settings.json").is_symlink()
     assert (copy / "CLAUDE.md").read_text() == "owner notes\n"  # the owner's setup loads as before
     assert (copy / "skills" / "s").is_dir()
     assert list((copy / "projects").iterdir()) == []  # no past transcripts
@@ -734,6 +736,20 @@ def test_each_run_gets_a_throwaway_copy_of_the_login_s_config_dir(world):
     assert {"projects", "mcpServers", "oauthAccount"}.isdisjoint(claude_json)
     assert sorted(p.name for p in world.login_dir.iterdir()) == before  # the real dir is untouched
     assert plan.project_dir == copy / "projects" / project_slug(plan.checkout)
+
+
+@pytest.mark.parametrize("name", ["settings.json", "settings.local.json"])
+def test_the_copy_s_settings_drop_env_and_credential_helpers_but_keep_hooks(world, name):
+    hooks = {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "~/.claude/hooks/guard.py"}]}]}
+    (world.login_dir / name).write_text(json.dumps({
+        "model": "x", "hooks": hooks, "env": {"SOME_API_KEY": "owner-value"}, "apiKeyHelper": "~/bin/key",
+        "awsAuthRefresh": "x", "awsCredentialExport": "x", "otelHeadersHelper": "x"}))
+    plan = world.plan("a-solo")
+    prepare_run(plan, env=world.git_env)
+
+    copied = json.loads((plan.config_dir / name).read_text())
+    assert copied == {"model": "x", "hooks": hooks}
+    assert not (plan.config_dir / name).is_symlink()
 
 
 def test_the_copy_links_only_the_setup_allowlist(world):
@@ -813,6 +829,87 @@ def test_the_keychain_check_asks_claude_auth_status_under_the_run_s_profile(worl
     assert keychain_logged_in(plan) is logged_in
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs macOS sandbox-exec")
+def test_a_claude_bin_that_starts_under_a_run_s_profile_passes_the_check(world):
+    from harness.launch import claude_start_problem
+
+    claude = world.tmp / "install" / "claude"
+    claude.parent.mkdir()
+    claude.write_text('#!/bin/sh\n[ "$1" = "--version" ] && echo "9.9.9 (Claude Code)"\n')
+    claude.chmod(0o755)
+
+    assert claude_start_problem(dataclasses.replace(world.config, claude_bin=claude)) is None
+    assert list((world.data / "harness-cwd").iterdir()) == []  # the throwaway layout is gone
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs macOS sandbox-exec")
+def test_a_wrapper_claude_bin_whose_real_binary_lies_elsewhere_is_refused_with_the_fix(world):
+    from harness.launch import claude_start_problem
+
+    real_bin = world.tmp / "elsewhere" / "claude-real"
+    real_bin.parent.mkdir()
+    real_bin.write_text('#!/bin/sh\necho "9.9.9 (Claude Code)"\n')
+    real_bin.chmod(0o755)
+    wrapper = world.tmp / "router" / "claude"
+    wrapper.parent.mkdir()
+    wrapper.write_text(f'#!/bin/sh\nexec "{real_bin}" "$@"\n')
+    wrapper.chmod(0o755)
+
+    problem = claude_start_problem(dataclasses.replace(world.config, claude_bin=wrapper))
+
+    assert problem is not None and "claude --version" in problem
+    assert "wrapper" in problem and "real binary" in problem
+
+
+def test_the_keychain_check_keeps_the_run_s_environment_out_of_argv(world, monkeypatch):
+    from harness import launch
+
+    login = dataclasses.replace(world.login, token_file=None, keychain=True)
+    plan = build_plan(world.config, login, world.task, world.archs / "a-solo", "r1")
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen["argv"], seen["env"] = list(argv), kw.get("env")
+        return subprocess.CompletedProcess(argv, 0, stdout='{"loggedIn": true}', stderr="")
+
+    monkeypatch.setattr(launch.subprocess, "run", fake_run)
+    monkeypatch.setattr(launch.sandbox, "reap", lambda processes, **kw: [])
+
+    assert launch.keychain_logged_in(plan) is True
+    assert seen["env"] == plan.env
+    assert not [word for word in seen["argv"] if "=" in word]
+    assert seen["argv"][0] == launch.sandbox.SANDBOX_EXEC
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs macOS sandbox-exec")
+def test_the_keychain_check_leaves_no_process_behind(world):
+    """A process the check's claude leaves (here a stub's nohup sleep) is reaped by the
+    run's profile marker before the launch goes on, or fails."""
+    from harness.launch import keychain_logged_in
+
+    login = dataclasses.replace(world.login, token_file=None, keychain=True)
+    plan = build_plan(world.config, login, world.task, world.archs / "a-solo", "r1")
+    pid_file = plan.run_dir / "linger.pid"  # the run dir: a place the stub, under the profile, may write
+    stub = world.tmp / "auth-stub"
+    stub.write_text("#!/bin/sh\n"
+                    f"/usr/bin/nohup /bin/sleep 300 >/dev/null 2>&1 &\necho $! > '{pid_file}'\n"
+                    "echo '{\"loggedIn\": true}'\n")
+    stub.chmod(0o755)
+    plan = dataclasses.replace(plan, claude_bin=stub)
+    prepare_run(plan, env=world.git_env)
+
+    assert keychain_logged_in(plan) is True
+
+    pid = int(pid_file.read_text())  # the stub ran and left this process
+    deadline = time.time() + 5
+    while time.time() < deadline and subprocess.run(["/bin/ps", "-p", str(pid)], capture_output=True).returncode == 0:
+        time.sleep(0.05)
+    alive = subprocess.run(["/bin/ps", "-p", str(pid)], capture_output=True).returncode == 0
+    if alive:
+        os.kill(pid, signal.SIGKILL)  # this test's own leftover: never leave it running
+    assert not alive
+
+
 def test_the_run_gets_its_own_tmpdir_and_never_the_harness_s(world, monkeypatch):
     harness_tmp = world.tmp / "harness-tmp"
     harness_tmp.mkdir()
@@ -822,7 +919,9 @@ def test_the_run_gets_its_own_tmpdir_and_never_the_harness_s(world, monkeypatch)
 
     assert plan.env["TMPDIR"] == str(plan.run_dir / "tmp")
     assert (plan.run_dir / "tmp").is_dir()
-    assert str(harness_tmp.resolve()) not in plan.profile_path.read_text()
+    text = plan.profile_path.read_text()
+    write_allow = text.split("(allow file-write*", 1)[1].split("\n)", 1)[0]
+    assert str(harness_tmp.resolve()) not in write_allow  # never writable (it may be named in a read deny)
 
 
 def test_the_ssh_agent_never_reaches_the_run(world, monkeypatch):

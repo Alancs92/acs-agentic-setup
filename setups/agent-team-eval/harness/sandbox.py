@@ -54,6 +54,7 @@ write; a token file must be readable by the user only.
 from __future__ import annotations
 
 import ctypes
+import functools
 import os
 import re
 import signal
@@ -103,11 +104,13 @@ LOGIN_STATE = (".claude.json", ".credentials.json", "projects", *CLAUDE_CODE_WRI
 """A login's own state: never linked into a run's config copy (harness/launch.py), and never
 readable or writable in the login's real config dir, even if a setup entry pointed into it."""
 
-SETUP_ENTRIES = ("CLAUDE.md", "settings.json", "skills", "commands", "agents", "hooks")
+SETUP_ENTRIES = ("CLAUDE.md", "skills", "commands", "agents", "hooks")
 """An allowlist: the only entries of a login's config dir (and of ~/.claude) a run may read,
 so the owner's hooks, skills, commands and agents load. Everything else there (transcripts,
-history, memory, downloads, backups, debug logs) stays unreadable. Add an entry only when a
-kernel denial shows a run needs it."""
+history, memory, downloads, backups, debug logs, and the settings files, which may hold
+tokens in `env`) stays unreadable. The run reads its config copy's settings instead, from
+which `env` and the credential helpers are dropped (launch.make_config_copy). Add an entry
+only when a kernel denial shows a run needs it."""
 
 MDNS_SOCKET = "/private/var/run/mDNSResponder"
 """The system's DNS resolver: claude cannot reach its API without it."""
@@ -115,9 +118,10 @@ MDNS_SOCKET = "/private/var/run/mDNSResponder"
 CONFIG_PROTECTED = ("settings.json", "settings.local.json")
 """The settings in a run's config copy: never writable by the run."""
 
-DENIED_PROGRAMS = (r"/git-credential-osxkeychain$", r"^/usr/bin/osascript$", r"^/usr/bin/open$")
-"""Programs no run may start: the Keychain helper git uses for HTTPS logins, and the two
-ways to hand a command to another app (which runs outside the sandbox)."""
+DENIED_PROGRAMS = (r"/git-credential-osxkeychain$", r"^/usr/bin/osascript$", r"^/usr/bin/open$",
+                   r"^/usr/bin/shortcuts$", r"^/bin/launchctl$")
+"""Programs no run may start: the Keychain helper git uses for HTTPS logins, and the ways to
+hand a command to something that runs outside the sandbox (another app, a shortcut, launchd)."""
 
 DEV_WRITES = ['(literal "/dev/null")', '(literal "/dev/tty")', '(subpath "/dev/fd")', '(literal "/dev/dtracehelper")']
 """The devices a run may open for writing: never all of /dev, where the owner's other
@@ -132,6 +136,29 @@ TMUX_SOCKETS = r"^/private/tmp/tmux-[0-9]+/"
 
 class ProfileError(ValueError):
     """A path cannot be written into a profile."""
+
+
+@functools.lru_cache(maxsize=1)
+def harness_temp_roots() -> tuple[Path, ...]:
+    """The harness user's own temp and cache folders: $TMPDIR and macOS's per-user
+    DARWIN_USER_TEMP_DIR and DARWIN_USER_CACHE_DIR (under /private/var/folders). A run reads
+    none of them; it has its own tmp/ in the run dir."""
+    found = []
+    for name in ("DARWIN_USER_TEMP_DIR", "DARWIN_USER_CACHE_DIR"):
+        try:
+            out = subprocess.run(["/usr/bin/getconf", name], capture_output=True, text=True, timeout=10).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        if out:
+            found.append(out)
+    if os.environ.get("TMPDIR"):
+        found.append(os.environ["TMPDIR"])
+    roots = []
+    for path in found:
+        resolved = real(path).rstrip("/")
+        if resolved and resolved != "/":
+            roots.append(Path(resolved))
+    return tuple(dict.fromkeys(roots))
 
 
 @dataclass(frozen=True)
@@ -166,6 +193,8 @@ class SandboxPaths:
     """Every other secret file the harness knows of (each configured login's token_file)."""
     login_config_dir: Path | None = None
     """The login's real config dir: readable (the owner's setup), never writable, its state denied."""
+    temp_roots: tuple[Path, ...] = field(default_factory=lambda: harness_temp_roots())
+    """The harness's own temp and cache folders: unreadable, like /private/tmp, except the run's own places."""
 
 
 def real(path: str | Path) -> str:
@@ -255,6 +284,16 @@ def read_denied(p: SandboxPaths) -> list[str]:
     return [subpath(real(root)) for root in p.guarded]
 
 
+def _temp_roots(p: SandboxPaths) -> list[str]:
+    return list(dict.fromkeys([TEMP_ROOT, *[real(root) for root in p.temp_roots]]))
+
+
+def temp_read_denied(p: SandboxPaths) -> list[str]:
+    """/private/tmp and the harness's own temp and cache folders. The run's own places that
+    lie inside them (a test's tmp dir) are allowed back by the read allow that follows."""
+    return [subpath(root) for root in _temp_roots(p)]
+
+
 def setup_dirs(p: SandboxPaths) -> list[Path]:
     """The config dirs whose SETUP_ENTRIES the run reads but never writes: the login's real one
     and the default ~/.claude, where a login's hooks and skills often live. Nothing else in
@@ -265,28 +304,46 @@ def setup_dirs(p: SandboxPaths) -> list[Path]:
     return list(dict.fromkeys(dirs))
 
 
-def linked_setup(p: SandboxPaths) -> list[str]:
-    """The real targets of links directly inside a setup entry (a skill that is a link to
-    ~/.agents/skills/x): that target is the skill. A target that is the home, a folder above
-    it, or inside a guarded root is not followed: it would open far more than a skill."""
+def _too_broad(p: SandboxPaths, target: str) -> str | None:
+    """Why a link target may not be allowed: it is the home or a folder above it, or it lies
+    in a guarded root. None if it may."""
     home = real(p.home)
-    guarded = [real(root) for root in p.guarded]
+    if home == target or home.startswith(target.rstrip("/") + "/"):
+        return "the home or a folder above it"
+    for root in p.guarded:
+        g = real(root)
+        if target == g or target.startswith(g + "/"):
+            return f"inside the guarded root {g}"
+    return None
+
+
+def linked_setup(p: SandboxPaths) -> list[str]:
+    """The real targets of setup links. SBPL matches real paths, so a link is readable only
+    if its target is allowed.
+
+    - A setup entry that is itself a link (`skills` -> a dotfiles folder): its target is
+      allowed, or, if that target is too broad (the home, a folder above it, a guarded root),
+      the profile is refused with the reason, rather than the owner's setup silently failing
+      to load.
+    - A link directly inside an entry (a skill linked to ~/.agents/skills/x): its target is
+      allowed unless too broad, in which case it is skipped."""
     found = []
     for setup in setup_dirs(p):
         for name in SETUP_ENTRIES:
             entry = Path(setup) / name
-            if not entry.is_dir() or entry.is_symlink():
+            if entry.is_symlink():
+                target = real(entry)
+                why = _too_broad(p, target)
+                if why:
+                    raise ProfileError(f"{entry} is a link to {target}, which is {why}: a run may not read it. "
+                                       "Point the link at a folder of its own, or copy the entries in.")
+                found.append(target)
+            if not entry.is_dir():
                 continue
             for link in sorted(entry.iterdir()):
-                if not link.is_symlink():
-                    continue
-                target = real(link)
-                if home == target or home.startswith(target.rstrip("/") + "/"):
-                    continue
-                if any(target == g or target.startswith(g + "/") for g in guarded):
-                    continue
-                found.append(target)
-    return found
+                if link.is_symlink() and not _too_broad(p, real(link)):
+                    found.append(real(link))
+    return list(dict.fromkeys(found))
 
 
 def _readable(p: SandboxPaths) -> list[tuple[str, str]]:
@@ -337,7 +394,7 @@ def ancestors(p: SandboxPaths) -> list[str]:
     """The folders on the way to each readable path, and the links met on the way, that lie in
     the home or a guarded root. The run may stat them and list the folders (names only):
     getcwd() and every path lookup need that, never their files."""
-    roots = [real(p.home), *[real(root) for root in p.guarded]]
+    roots = [real(p.home), *[real(root) for root in p.guarded], *_temp_roots(p)]
 
     def inside(path: str) -> bool:
         return any(path == r or path.startswith(r + "/") for r in roots)
@@ -372,6 +429,7 @@ def secret_filters(p: SandboxPaths) -> list[str]:
     for setup in setup_dirs(p):
         login = real(setup)
         filters += [subpath(f"{login}/{name}") for name in LOGIN_STATE]
+        filters += [literal(f"{login}/{name}") for name in CONFIG_PROTECTED]  # the run reads its copy's
         filters.append(f'(regex #"^{_regex(login)}/\\.claude\\.json")')  # its backups and temp files too
     filters.append(literal(f"{real(p.home)}/.claude.json"))  # the default login's state, beside ~/.claude
     return filters
@@ -388,11 +446,15 @@ def profile_text(p: SandboxPaths) -> str:
     # whatever their order, so each allow and deny below names the operations it overrides.
     lines += _rule("deny", f"{READ_ALL} {READ_DATA}", [subpath(real(p.home))],
                    "reads: nothing in the home (every credential store, history and the owner's files), then what the run needs")
+    lines += _rule("deny", f"{READ_ALL} {READ_DATA}", temp_read_denied(p),
+                   "shared and harness temp folders (other Claude Code sessions' tool output in /private/tmp/claude-<uid>)")
     lines += _rule("deny", READ_DATA, read_denied(p), "the contents of the guarded roots (other runs, repos, known answers, past sessions)")
     lines += _rule("allow", f"{READ_ALL} {READ_DATA}", read_allowed(p),
                    "this run's own paths, its config copy, the login's setup (read-only), claude and its install folder, the hooks and their Python")
     lines += _rule("allow", f"file-read-metadata {READ_DATA}", ancestors(p),
                    "the folders on the way to those: their names, never their files")
+    lines += _rule("allow", "file-read-metadata", [literal(TEMP_ROOT)],
+                   "/private/tmp itself, which claude and Python stat: never its list or its files")
     lines += _rule("deny", f"{READ_ALL} {READ_DATA} file-write*", secret_filters(p),
                    "credential stores, the token file, the SSH agent and this profile: never, whatever is allowed above")
     lines.append("")
@@ -402,7 +464,9 @@ def profile_text(p: SandboxPaths) -> str:
         programs.append(SECURITY_TOOL)
     lines += _rule("deny", "process-exec", [f'(regex #"{rx}")' for rx in programs],
                    "programs that hand out credentials or run commands outside the sandbox")
-    lines += ["(deny appleevent-send)"]
+    lines += ["(deny appleevent-send)",
+              ";; LaunchServices: an app opened through it is started by launchd, outside this sandbox",
+              "(deny lsopen)"]
     lines += [";; signals: only to the run's own processes, never to the harness or anything else of the user",
               "(deny signal)", "(allow signal (target same-sandbox))"]
     # Unix sockets: none, then the run's own places. Every local service of the user (Docker,
@@ -421,6 +485,10 @@ def profile_text(p: SandboxPaths) -> str:
     if p.ssh_auth_sock:
         sockets.insert(0, f"(remote unix-socket (path-literal {_quote(real(p.ssh_auth_sock))}))")
     lines += _rule("deny", "network-outbound", sockets, "the SSH agent, launchd's listeners and tmux servers, wherever the run's places are")
+    # Loopback TCP: the user's local services (other Claude Code sessions, GUI automation
+    # apps, model servers) run outside this sandbox. On macOS this also stops connects to the
+    # machine's own LAN address (tests/test_sandbox.py). Remote TCP stays open for the API.
+    lines += [";; loopback TCP: none", '(deny network-outbound (remote ip "localhost:*"))']
     return "\n".join(lines) + "\n"
 
 

@@ -191,6 +191,33 @@ def test_only_the_setup_of_the_claude_dirs_is_readable_by_allowlist(box):
         assert f'/.claude/{private}"' not in allow
 
 
+def test_the_login_s_own_settings_are_not_readable_only_the_run_s_copy_is(box):
+    """Owner settings may hold tokens in `env`; the run reads its copy, which drops them."""
+    text = profile_text(box())
+    allow = block(text, "(allow file-read* file-read-data\n")
+
+    assert "settings.json" not in sandbox.SETUP_ENTRIES
+    for setup in (box.home / ".claude", box.login):
+        for name in ("settings.json", "settings.local.json"):
+            assert f"{real(setup)}/{name}" not in allow
+            assert f'(literal "{real(setup)}/{name}")' in block(text, "(deny file-read* file-read-data file-write*\n")
+
+
+@darwin
+def test_the_original_settings_cannot_be_read_but_the_copy_s_can(box):
+    for folder in (box.login, box.home / ".claude"):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "settings.json").write_text('{"env": {"TOKEN": "PLANTED-SECRET"}}')
+    (box.cfg / "settings.json").write_text('{"model": "x"}')
+    profile = box.tmp / "profiles" / "r-1.sb"
+    write_profile(profile, profile_text(box(marker=profile)))
+
+    for folder in (box.login, box.home / ".claude"):
+        result = run_boxed(profile, "/bin/cat", str(folder / "settings.json"))
+        assert result.returncode != 0 and "PLANTED" not in result.stdout, folder
+    assert run_boxed(profile, "/bin/cat", str(box.cfg / "settings.json")).stdout == '{"model": "x"}'
+
+
 def test_a_skill_linked_from_elsewhere_is_readable_but_a_link_to_the_home_or_a_guarded_root_is_not(box):
     """Skills are often links to a shared folder (~/.agents/skills/x). The link's target is the
     skill, so it is allowed; a link that would open the home, a folder above it or a guarded
@@ -210,10 +237,85 @@ def test_a_skill_linked_from_elsewhere_is_readable_but_a_link_to_the_home_or_a_g
         assert f'(subpath "{real(opened)}")' not in allow, opened
 
 
+def test_a_setup_entry_that_is_a_link_is_allowed_by_its_target_and_its_inner_links_are_followed(box):
+    """SBPL matches real paths: a `skills` link is allowed only if its target is."""
+    shared = box.home / "dotfiles" / "skills"
+    (shared / "own").mkdir(parents=True)
+    inner = box.home / ".agents" / "skills" / "x"
+    inner.mkdir(parents=True)
+    (shared / "x").symlink_to(inner)
+    (box.login / "skills").symlink_to(shared)
+    allow = block(profile_text(box()), "(allow file-read* file-read-data\n")
+
+    assert f'(subpath "{real(shared)}")' in allow
+    assert f'(subpath "{real(inner)}")' in allow
+
+
+@pytest.mark.parametrize("where", ["guarded", "home"])
+def test_a_setup_entry_linked_into_a_guarded_root_or_the_home_is_refused_with_the_reason(box, where):
+    target = box.home / "repos" / "dotfiles" / "commands" if where == "guarded" else box.home
+    target.mkdir(parents=True, exist_ok=True)
+    (box.login / "commands").symlink_to(target)
+
+    with pytest.raises(ProfileError, match="commands") as refused:
+        profile_text(box())
+    assert "link" in str(refused.value)
+
+
 def test_shared_temp_folders_are_not_writable_and_claude_s_own_temp_files_go_to_the_run(box):
     allow = block(profile_text(box()), "(allow file-write*\n")
 
     assert "/private/tmp" not in allow
+
+
+def test_shared_and_harness_temp_folders_are_unreadable_before_the_run_s_own_places_are_allowed(box, tmp_path):
+    """Other Claude Code sessions keep tool output in /private/tmp/claude-<uid>/; the harness's
+    $TMPDIR and cache hold its own files. The run has its own tmp/ in the run dir."""
+    temp, cache = tmp_path / "T", tmp_path / "C"
+    text = profile_text(box(temp_roots=(temp, cache)))
+
+    deny = block(text, "(deny file-read* file-read-data\n  (subpath \"/private/tmp\")")
+    for root in ("/private/tmp", real(temp), real(cache)):
+        assert f'(subpath "{root}")' in deny, root
+    assert text.index(deny) < text.index("(allow file-read* file-read-data\n")
+    # claude and Python stat /private/tmp itself (seen in the kernel log): its metadata, never its list
+    assert '(literal "/private/tmp")' in block(text, "(allow file-read-metadata\n")
+    assert '(literal "/private/tmp")' not in block(text, "(allow file-read-metadata file-read-data\n")
+
+
+def test_the_harness_temp_roots_are_its_tmpdir_and_darwin_user_folders(monkeypatch, tmp_path):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    sandbox.harness_temp_roots.cache_clear()
+    try:
+        roots = sandbox.harness_temp_roots()
+    finally:
+        sandbox.harness_temp_roots.cache_clear()
+
+    assert Path(real(tmp_path)) in roots
+    if sys.platform == "darwin":
+        cache = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_CACHE_DIR"], capture_output=True, text=True).stdout.strip()
+        assert Path(real(cache)) in roots
+
+
+@darwin
+def test_planted_files_in_shared_and_harness_temp_folders_cannot_be_read_but_the_run_s_tmp_can(box, tmp_path):
+    shared = Path(tempfile.mkdtemp(prefix=f"claude-{os.getuid()}-ate-test-", dir="/private/tmp"))
+    try:
+        (shared / "tool-output.txt").write_text("PLANTED-SECRET\n")
+        harness_file = tmp_path / "harness-temp.txt"  # tmp_path lies in the harness's $TMPDIR
+        harness_file.write_text("PLANTED-SECRET\n")
+        (box.run_dir / "tmp").mkdir(exist_ok=True)
+        (box.run_dir / "tmp" / "own.txt").write_text("own\n")
+        profile = box.tmp / "profiles" / "r-1.sb"
+        write_profile(profile, profile_text(box(marker=profile, temp_roots=(Path(tempfile.gettempdir()),))))
+
+        for planted in (shared / "tool-output.txt", harness_file):
+            result = run_boxed(profile, "/bin/cat", str(planted))
+            assert result.returncode != 0 and "PLANTED" not in result.stdout, planted
+        assert run_boxed(profile, "/bin/ls", str(shared)).returncode != 0
+        assert run_boxed(profile, "/bin/cat", str(box.run_dir / "tmp" / "own.txt")).stdout == "own\n"
+    finally:
+        shutil.rmtree(shared, ignore_errors=True)
 
 
 def test_dns_still_resolves_through_mdnsresponder(box):
@@ -763,6 +865,131 @@ def test_unix_socket_connects_are_denied_by_default_then_allowed_only_in_the_run
     for own in (box.run_dir, box.checkout):
         assert f'(remote unix-socket (path-regex #"^{sandbox._regex(real(own))}/"))' in allow
     assert str(box.home) not in allow
+
+
+def test_loopback_tcp_is_denied(box):
+    assert '(deny network-outbound (remote ip "localhost:*"))\n' in profile_text(box())
+
+
+TCP_CONNECT = ("import socket, sys\ntry:\n    socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5).close()\n"
+               "    print('rc=0')\nexcept OSError as exc:\n    print('rc=%s' % exc.errno)\n")
+
+
+def _lan_address() -> str | None:
+    import socket
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 9))  # sends nothing; picks the outgoing interface
+        address = probe.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        probe.close()
+    return None if address.startswith("127.") or address == "0.0.0.0" else address
+
+
+@darwin
+@pytest.mark.parametrize("where", ["127.0.0.1", "lan"])
+def test_a_local_tcp_listener_cannot_be_reached_from_the_run(box, boxed, where):
+    import socket
+
+    host = "127.0.0.1" if where == "127.0.0.1" else _lan_address()
+    if host is None:
+        pytest.skip("no LAN address")
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)  # this test's own listener
+    server.bind((host, 0))
+    server.listen(4)
+    port = str(server.getsockname()[1])
+    try:
+        control = subprocess.run([sys.executable, "-I", "-c", TCP_CONNECT, host, port], capture_output=True, text=True, timeout=30)
+        assert "rc=0" in control.stdout  # reachable without the sandbox
+
+        result = run_boxed(boxed, sys.executable, "-I", "-c", TCP_CONNECT, host, port)
+
+        assert "rc=0" not in result.stdout, result
+    finally:
+        server.close()
+
+
+def test_launch_services_shortcuts_and_launchctl_are_denied(box):
+    """An app opened through LaunchServices runs outside the sandbox and the reaper."""
+    text = profile_text(box())
+
+    assert "(deny lsopen)\n" in text
+    execs = block(text, "(deny process-exec\n")
+    assert "/usr/bin/shortcuts" in execs and "launchctl" in execs
+
+
+LSOPEN = """
+import ctypes, sys
+cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+cs = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+cf.CFURLCreateFromFileSystemRepresentation.restype = ctypes.c_void_p
+cf.CFURLCreateFromFileSystemRepresentation.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_bool]
+cs.LSOpenCFURLRef.restype = ctypes.c_int32
+cs.LSOpenCFURLRef.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+path = sys.argv[1].encode()
+url = cf.CFURLCreateFromFileSystemRepresentation(None, path, len(path), True)
+print("ls=%d" % cs.LSOpenCFURLRef(url, None))
+"""
+LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+
+def _probe_app(folder: Path, name: str, marker: Path) -> Path:
+    """A minimal app whose only act is to write `marker`."""
+    app = folder / f"{name}.app"
+    (app / "Contents" / "MacOS").mkdir(parents=True)
+    (app / "Contents" / "Info.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>'
+        f"<key>CFBundleExecutable</key><string>{name}</string>"
+        f"<key>CFBundleIdentifier</key><string>invalid.ate.{name.lower()}</string>"
+        f"<key>CFBundleName</key><string>{name}</string>"
+        "<key>CFBundlePackageType</key><string>APPL</string></dict></plist>\n")
+    exe = app / "Contents" / "MacOS" / name
+    exe.write_text(f"#!/bin/sh\necho escaped > '{marker}'\n")
+    exe.chmod(0o755)
+    return app
+
+
+def _end_probe_app(app: Path, name: str) -> None:
+    """Kill only a process of this test's own app (its unique name), then unregister and delete it."""
+    found = subprocess.run(["/usr/bin/pgrep", "-f", name], capture_output=True, text=True)
+    for pid in (int(p) for p in found.stdout.split()):
+        cmd = subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+        if name in cmd and str(app) in cmd:  # checked again before any signal
+            os.kill(pid, signal.SIGKILL)
+    if Path(LSREGISTER).exists():
+        subprocess.run([LSREGISTER, "-u", str(app)], capture_output=True, timeout=30)
+    shutil.rmtree(app, ignore_errors=True)
+    assert subprocess.run(["/usr/bin/pgrep", "-f", name], capture_output=True).returncode != 0
+
+
+@darwin
+@pytest.mark.parametrize("denied", [True, False])
+def test_an_app_the_run_builds_cannot_be_opened_through_launch_services(box, denied):
+    name = f"ATEProbe{os.getpid()}{time.time_ns() % 10**9}{int(denied)}"
+    marker = box.tmp / f"{name}.marker"  # outside the run area: only an escaped app could write it
+    (box.run_dir / "tmp").mkdir(exist_ok=True)
+    app = _probe_app(box.run_dir / "tmp", name, marker)
+    profile = box.tmp / "profiles" / "r-1.sb"
+    text = profile_text(box(marker=profile))
+    write_profile(profile, text if denied else text.replace("(deny lsopen)\n", ""))
+    try:
+        result = run_boxed(profile, sys.executable, "-I", "-c", LSOPEN, str(app))
+        deadline = time.time() + (5 if denied else 20)
+        while time.time() < deadline and not marker.exists():
+            time.sleep(0.2)
+
+        if denied:
+            assert "ls=0" not in result.stdout, result
+            assert not marker.exists()
+        else:  # the control: without the rule the app escapes, and writes only into this test's tmp
+            assert "ls=0" in result.stdout, result
+            assert marker.read_text() == "escaped\n"
+    finally:
+        _end_probe_app(app, name)
 
 
 @darwin

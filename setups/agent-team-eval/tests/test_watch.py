@@ -433,16 +433,17 @@ def test_no_hook_activity_after_launch_is_a_failed_launch(run):
     assert (run.target.run_dir / "pane.txt").exists()
 
 
-def test_team_state_is_found_by_the_lead_session_and_removed_from_both_roots(run):
-    """Claude Code names the team `session-<first 8 of the lead's session id>`."""
+def test_team_state_is_found_by_the_lead_session_and_removed_from_the_run_s_config_only(run):
+    """Claude Code names the team `session-<first 8 of the lead's session id>`. The session id
+    comes from the run-written events.jsonl, so the harness deletes only inside the run's own
+    config dir, never in the owner's ~/.claude (a run cannot write there anyway)."""
     events.append(run.target.run_dir, {"kind": "session", "session_id": "4b404a83-1111-2222"})
     leftovers = [
         run.target.config_dir / "teams" / "session-4b404a83",
         run.target.config_dir / "tasks" / "session-4b404a83",
-        run.home / ".claude" / "teams" / "session-4b404a83",
-        run.home / ".claude" / "tasks" / "session-s-lead",
     ]
-    keep = [run.target.config_dir / "teams" / "session-0000aaaa", run.home / ".claude" / "teams" / "someone-else"]
+    keep = [run.target.config_dir / "teams" / "session-0000aaaa", run.home / ".claude" / "teams" / "someone-else",
+            run.home / ".claude" / "teams" / "session-4b404a83", run.home / ".claude" / "tasks" / "session-s-lead"]
     for d in [*leftovers, *keep]:
         d.mkdir(parents=True)
     run.write_result()

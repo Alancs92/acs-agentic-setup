@@ -653,6 +653,16 @@ def test_the_loop_refuses_to_start_on_inputs_others_or_a_run_could_change(write_
     assert words in capsys.readouterr().out
 
 
+def test_the_loop_refuses_to_start_when_claude_does_not_start_under_a_run_s_profile(config, monkeypatch, capsys):
+    monkeypatch.setattr(nightly, "harness_input_problems", lambda cfg: [])
+    monkeypatch.setattr(nightly, "claude_start_problem", lambda cfg: "claude_bin does not start (a wrapper?)")
+    monkeypatch.setattr(nightly, "run_nightly", lambda *a, **kw: pytest.fail("the loop must not start"))
+    args = build_parser().parse_args(["nightly", "--config", str(config.path)])
+
+    assert nightly.run(config, args) == 2
+    assert "claude_bin does not start" in capsys.readouterr().out
+
+
 def test_a_lost_run_is_closed_on_its_own_tmux_server_and_its_files_outside_the_run_dir_go(config, monkeypatch):
     from harness import sandbox
 
@@ -719,6 +729,48 @@ def test_a_held_run_is_failed_for_the_round_whatever_its_run_dir_says(config):
     assert held.status_of(config.data_dir / "runs" / "r-none") == {}
 
 
+def test_held_runs_are_retried_after_every_run_and_at_the_loop_s_end(config, monkeypatch):
+    """A survivor keeps the network and its token until it is killed: never wait a day."""
+    calls = []
+    monkeypatch.setattr(nightly, "retry_held_runs", lambda cfg, **kw: calls.append(len(runs.calls)) or [])
+    fake = FakeQuota()
+    runs = StubRuns(config, fake)
+
+    assert night(config, runs, fake) == 0
+
+    assert len(runs.calls) == 8
+    assert calls == [0, *range(1, 9), 8]  # the start, after each of the 8 runs, the end
+
+
+def test_the_loop_s_end_retries_held_runs_even_when_the_night_stops_early(config, monkeypatch):
+    calls = []
+    monkeypatch.setattr(nightly, "retry_held_runs", lambda cfg, **kw: calls.append("retry") or [])
+    fake = FakeQuota(seven_day=0.85)  # stops before any run
+
+    night(config, StubRuns(config, fake), fake)
+
+    assert calls == ["retry", "retry"]
+
+
+def test_the_owner_is_alerted_once_for_each_run_still_held(config, monkeypatch):
+    from harness import held
+
+    run_dir, profile, final = _held_run(config)
+    held.hold(config.data_dir, "r-held", {**final, "round_id": "rnd-1"})
+    (config.data_dir / "rounds" / "rnd-1").mkdir(parents=True)
+    monkeypatch.setattr(nightly.Tmux, "kill_server", lambda self: None)
+    monkeypatch.setattr(nightly.sandbox, "reap", lambda processes, **kw: [4242])
+    sent = []
+    alert = partial(notify.run_held, transport=sent.append)
+
+    nightly.retry_held_runs(config, alert=alert)
+    nightly.retry_held_runs(config, alert=alert)
+
+    assert len(sent) == 1
+    assert "r-held" in sent[0]["title"] and sent[0]["dedupe_key"] == notify.dedupe_key("held", "r-held")
+    assert "4242" in sent[0]["body"]
+
+
 def test_the_loop_start_retries_held_runs(config, monkeypatch):
     seen = []
     monkeypatch.setattr(nightly, "retry_held_runs", lambda cfg, **kw: seen.append(cfg) or [])
@@ -734,4 +786,4 @@ def test_the_loop_start_retries_held_runs(config, monkeypatch):
         nightly.run_nightly(config, run_fn=stop, read_quota=stop, judge=stop, report=stop,
                             loop_stopped=stop, out=lambda line: None, clock=at(0))
 
-    assert seen == [config]
+    assert seen == [config, config]  # and again on the way out

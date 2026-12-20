@@ -484,8 +484,12 @@ Every run starts under `/usr/bin/sandbox-exec -f <data_dir>/sandbox/<run-id>.sb`
 profile the harness writes for that run ([ADR 0003](docs/adr/0003-sandbox-exec-run-isolation.md)).
 The profile is the boundary of a run. The kernel applies it to `claude` and to every
 process it forks or execs (hooks, Bash, teammates, helpers), whatever the command looks
-like. A service reached over Mach or XPC runs outside it, which is why the ways to reach
-other apps are denied. The profile starts `(version 1)` `(allow default)`, then:
+like. It does not apply to a process the system starts on the run's behalf: an app opened
+through LaunchServices, a Shortcuts workflow, a launchd job, or any Mach or XPC service.
+Those run outside the profile. A review proved the first: a run opened a `.app` it had
+built and the app wrote into the home. So the ways to start them that are known are
+denied (below). Mach services in general are not filtered, so this route is narrowed, not
+closed. The profile starts `(version 1)` `(allow default)`, then:
 
 - **Writes.** Deny every write, then allow:
   - the run dir, with the run's own `$TMPDIR` (`<run dir>/tmp`);
@@ -502,10 +506,13 @@ other apps are denied. The profile starts `(version 1)` `(allow default)`, then:
   those writes are denied and the run fails.
 - **Reads.** Deny the whole home, then allow back only:
   - the run's own paths and its config copy;
-  - the login's setup: `CLAUDE.md`, `settings.json`, `skills`, `commands`, `agents` and
-    `hooks` (`SETUP_ENTRIES` in `harness/sandbox.py`), in the login's config dir and in
+  - the login's setup: `CLAUDE.md`, `skills`, `commands`, `agents` and `hooks`
+    (`SETUP_ENTRIES` in `harness/sandbox.py`), in the login's config dir and in
     `~/.claude`, plus the target of a link directly inside them, such as a skill linked
-    from a shared folder;
+    from a shared folder. An entry that is itself a link (`skills` linked to a dotfiles
+    folder) has its target allowed; if that target is the home, above it, or inside a
+    guarded root, the launch is refused with the reason. The original `settings.json`
+    files are not readable: the run reads its copy's (below);
   - `claude` and its install folder;
   - the hooks and their Python;
   - `~/.CFUserTextEncoding`;
@@ -518,22 +525,37 @@ other apps are denied. The profile starts `(version 1)` `(allow default)`, then:
   session state. The run may list the folder names on the way to the paths it may read,
   which `getcwd()` needs. It cannot read their files. So gcloud, npm, kube, docker and op
   logins, shell histories and `~/.claude.json` are all unreadable.
+
+  Outside the home, the shared and harness temp folders are unreadable too, except the
+  run's own places: all of `/private/tmp` (the owner's Claude Code sessions keep their
+  tool output in `/private/tmp/claude-<uid>/`), the harness's `$TMPDIR`, and macOS's
+  per-user temp and cache folders under `/private/var/folders`. Only the metadata of
+  `/private/tmp` itself is readable (claude and Python stat it).
 - **Signals.** Only to the run's own processes (`(allow signal (target same-sandbox))`),
   never the harness, the loop or anything else of the user's.
 - **Unix sockets.** None, except sockets under the run dir or the checkout and the
   system's DNS resolver (`/private/var/run/mDNSResponder`). So the Docker daemon, the SSH
   agent, every tmux server (a run cannot type into the loop's session or another run's),
   launchd's listeners and other apps' local services are unreachable.
-- **Other ways out.** No start of `git-credential-osxkeychain`, `osascript` or `open`; no
-  Apple events. Unless the login sets `keychain = true`, the Keychain daemon and
+- **Other ways out.** No opening apps through LaunchServices (`(deny lsopen)`); no start of
+  `git-credential-osxkeychain`, `osascript`, `open`, `shortcuts` or `launchctl`; no Apple
+  events. Unless the login sets `keychain = true`, the Keychain daemon and
   `/usr/bin/security` are denied too, so `git credential-osxkeychain get` returns nothing.
-- **TCP stays open**, because claude needs its API. A profile cannot filter by hostname, so
-  the defence is that nothing secret is readable.
+- **No loopback TCP** (`(remote ip "localhost:*")`), so the user's local services (other
+  Claude Code sessions, automation apps, model servers) are unreachable. On macOS this also
+  blocks the machine's own LAN address. So `claude_bin` cannot be a wrapper that talks to
+  a local proxy.
+- **Remote TCP stays open**, because claude needs its API. A profile cannot filter by
+  hostname. Allowing only port 443 would not change what a run can send out, so it is not
+  done. The defence is that what a run can read is only the task's code and its own run.
 
 **The run's config copy.** Each run gets its own throwaway copy of the login's config
-dir, `<data_dir>/run-config/<run-id>/`. It holds the settings files (copied), a fresh
+dir, `<data_dir>/run-config/<run-id>/`. It holds the settings files, a fresh
 `.claude.json` with only onboarding keys, an empty `projects/`, and links to the setup
-entries. `CLAUDE_CONFIG_DIR` points at the copy. The run never writes the login's real
+entries. The settings are copied without `env`, `apiKeyHelper`, `awsAuthRefresh`,
+`awsCredentialExport` and `otelHeadersHelper`, since owners keep tokens there. **Runs do
+not get the login's settings `env`**: a variable a run needs must not come from there.
+Hooks and the other settings are kept. `CLAUDE_CONFIG_DIR` points at the copy. The run never writes the login's real
 dir, and it sees none of its past transcripts or history. The finish removes the copy.
 
 **The Keychain.** Claude Code keeps an interactive login in the Keychain. A profile that
@@ -562,7 +584,10 @@ with exit 2 and one `nightly: refused:` line each, when `claude_bin` or the conf
 (or the file a link of theirs ends at) is owned by someone else, or writable by group or
 others. It also refuses when one of them is inside the run area (the data dir, a login's
 config dir or `/private/tmp`), or reaches it through any link on the way, and when a
-`token_file` is readable by anyone but the owner.
+`token_file` is readable by anyone but the owner. Last, it runs `claude --version` (no
+model call) under a throwaway profile built like a run's, and refuses if that fails. A
+wrapper script whose real binary lies outside what a run may read fails here: point
+`claude_bin` at the real binary (the file `~/.local/bin/claude` links to).
 
 **No process outlives its run.** The finish step kills the run's own tmux server, then
 finds the run's processes in two steps. First it lists candidates without signalling: the
@@ -578,20 +603,23 @@ this up to three times. If anything still survives, the run is **held**:
 - Nothing in the run dir is written or deleted.
 - The checkout, config copy and profile stay.
 - Judge, report and the loop take that record over the run dir's `status.json`.
-- Each start of the loop tries the kill again. Once none is left, it writes the final
-  status into the run dir and removes the record.
+- The loop tries the kill again at its start, after every run and at its end. Each try
+  that still finds survivors notifies the owner (once per run). Once none is left, it
+  writes the final status into the run dir and removes the record.
 
 Otherwise the finish opens the run dir once, without following a link, and does every
 write and delete relative to it.
 
 **What the sandbox does not cover.**
 
-- TCP is open. A run can reach any host and send what it can read (the task's code, its
-  own run). The guards block the usual GitHub and web tools, and the environment holds no
-  git or GitHub login.
-- Reads outside the home and the guarded roots are allowed: system files, `/private/tmp`
-  and the owner's per-user temp folder under `/private/var/folders`.
-- Runs are not hermetic: the owner's setup entries (settings, `CLAUDE.md`, skills,
+- Remote TCP is open. A run can reach any remote host and send what it can read (the
+  task's code, its own run). The guards block the usual GitHub and web tools, and the
+  environment holds no git or GitHub login.
+- Mach and XPC services are not filtered beyond the ones named above. A service acting
+  for the run does so outside the profile, so another such route may exist.
+- Reads outside the home, the guarded roots and the temp folders above are allowed:
+  system files and other world-readable files.
+- Runs are not hermetic: the owner's setup entries (settings without `env`, `CLAUDE.md`, skills,
   commands, agents, hooks) load in every run, and an owner hook that reads files outside
   them fails.
 - The run can write its own `events.jsonl` and transcripts, so it can forge its own
@@ -675,8 +703,9 @@ stopped.
 One start, in order:
 
 0. **Check the harness inputs.** It refuses (exit 2) when `claude_bin`, the config file or
-   a `token_file` could be changed or read by someone else, or links into the run area
-   (see [The run sandbox](#the-run-sandbox)). This runs before `--detach` too.
+   a `token_file` could be changed or read by someone else, or links into the run area,
+   and when `claude --version` does not start under a run's profile (a wrapper
+   `claude_bin`; see [The run sandbox](#the-run-sandbox)). This runs before `--detach` too.
 1. **Lock.** It takes `<data_dir>/nightly.lock`, so only one loop runs at a time. A second
    `nightly` exits 1. The lock is freed when the process ends, even if it crashes.
 2. **Pick the round.** It takes the newest approved **task set**, or the one `--set` names.
@@ -686,7 +715,8 @@ One start, in order:
    plans a new round with that id.
 3. **Tidy up.** First, every held run (processes that outlived its finish) is tried
    again: if none of its processes is left, its run dir gets its final status and its
-   checkout, config copy and profile go; otherwise it stays held. Then a run that a dead
+   checkout, config copy and profile go; otherwise it stays held and the owner is
+   notified. The same retry runs after every run and when the loop ends. Then a run that a dead
    loop left `running` is closed (its tmux server is
    killed, every process under its sandbox profile is killed and confirmed gone, and its
    gh config dir is deleted; the profile goes only once nothing of the run is left) and

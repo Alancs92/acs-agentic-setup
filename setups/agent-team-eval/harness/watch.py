@@ -334,7 +334,7 @@ def _finish(run, session: Session, status: str, *, started_at, ended_at, locator
         profile = getattr(run, "profile_path", None)
         if profile is not None:
             sandbox.remove_profile(profile)
-        _remove_team_state(run, home or Path.home())
+        _remove_team_state(run)
         login_config_dir = getattr(run, "login_config_dir", None)  # a LaunchPlan's config_dir is the run's copy
         if login_config_dir is not None and Path(run.config_dir) != Path(login_config_dir):
             shutil.rmtree(run.config_dir, ignore_errors=True)
@@ -505,8 +505,8 @@ def _remove_project_folder(run) -> None:
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def _remove_team_state(run, home: Path) -> None:
-    """Delete the run's agent-team state under the login's config dir and ~/.claude.
+def _remove_team_state(run) -> None:
+    """Delete the run's agent-team state under its own config dir (its throwaway copy).
 
     Claude Code names a team after the lead's session, `session-<first 8 characters>`, and
     keeps it in teams/ and tasks/. The lead's session id comes from the `session` events.
@@ -519,13 +519,15 @@ def _remove_team_state(run, home: Path) -> None:
         for e in events.read(run.run_dir)
         if e.get("kind") == "session" and isinstance(e.get("session_id"), str) and e["session_id"]
     }
-    for root in (Path(run.config_dir), home / ".claude"):
-        for kind in ("teams", "tasks"):
-            for name in names:
-                folder = root / kind / name
-                if "/" in name or name in (".", "..") or not folder.exists():
-                    continue
-                shutil.rmtree(folder, ignore_errors=True)
+    # Only the run's own config dir: the names come from the run-written events.jsonl, so the
+    # unsandboxed harness never deletes by them anywhere else (not in the owner's ~/.claude).
+    root = Path(run.config_dir)
+    for kind in ("teams", "tasks"):
+        for name in names:
+            folder = root / kind / name
+            if "/" in name or name in (".", "..") or not folder.exists():
+                continue
+            shutil.rmtree(folder, ignore_errors=True)
     for kind in ("teams", "tasks"):  # Claude Code leaves these empty; rmdir never removes content
         try:
             (Path(run.config_dir) / kind).rmdir()

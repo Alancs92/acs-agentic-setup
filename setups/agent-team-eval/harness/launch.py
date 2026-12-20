@@ -42,6 +42,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -396,8 +397,13 @@ def prepare_run(plan: LaunchPlan, *, env: Mapping[str, str] | None = None, now: 
     )
 
 
+SETTINGS_DROPPED = ("env", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper")
+"""Settings a run's config copy never gets: `env` (owners often keep tokens there) and the
+helpers that hand out credentials. Hooks, permissions, the model and the rest stay."""
+
+
 def make_config_copy(login_dir: Path, copy: Path) -> None:
-    """The run's throwaway config dir: settings files copied, a fresh .claude.json with
+    """The run's throwaway config dir: settings files copied less SETTINGS_DROPPED, a fresh .claude.json with
     CLAUDE_JSON_KEYS only, an empty projects/, and each other sandbox.SETUP_ENTRIES entry
     (CLAUDE.md, skills, commands, agents, hooks) a link to the real one, which the sandbox lets
     the run read but not write. Nothing else of the login (transcripts, history, memory,
@@ -417,7 +423,8 @@ def make_config_copy(login_dir: Path, copy: Path) -> None:
         return
     for name in sandbox.CONFIG_PROTECTED:
         if (login_dir / name).is_file():
-            shutil.copyfile(login_dir / name, copy / name)
+            settings = read_json(login_dir / name)  # a broken file reads as {}: no setting gets through
+            write_json(copy / name, {k: v for k, v in settings.items() if k not in SETTINGS_DROPPED})
     for name in sandbox.SETUP_ENTRIES:
         entry = login_dir / name
         if name not in sandbox.CONFIG_PROTECTED and name not in sandbox.LOGIN_STATE and entry.exists():
@@ -448,17 +455,76 @@ def launch_script(plan: LaunchPlan) -> str:
     return f'#!/bin/sh\nexec {" ".join(words)} "$(cat {brief})"\n'
 
 
+CLAUDE_CHECK_DIR = "harness-cwd"
+"""<data_dir>/harness-cwd/: where the start check makes its throwaway run layout."""
+
+
+def claude_start_problem(config: Config, *, timeout: float = 60) -> str | None:
+    """Why claude_bin cannot start in a run, or None. `claude --version` (no model call) runs
+    under a throwaway profile built like a run's: the same read allowlist (claude_bin, the
+    folder its link chain ends in), home and temp denies. A wrapper script whose real binary
+    lives elsewhere in the home fails here, not in the night's first run."""
+    claude_bin = Path(config.claude_bin).expanduser()
+    root_parent = Path(config.data_dir) / CLAUDE_CHECK_DIR
+    root_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="claude-check-", dir=root_parent))
+    run_dir, checkout, cfg = root / "run", root / "checkout", root / "config"
+    for folder in (run_dir / RUN_TMP, checkout, cfg / "projects"):
+        folder.mkdir(parents=True)
+    profile = root / "check.sb"
+    login_dir = next(iter(config.logins.values())).config_dir if config.logins else Path.home() / ".claude"
+    paths = sandbox.SandboxPaths(
+        home=Path.home(), run_dir=run_dir, checkout=checkout, config_dir=cfg, project_dir=cfg / "projects" / "check",
+        data_dir=config.data_dir, config_file=getattr(config, "path", None) or Path.home() / ".config" / "agent-team-eval" / "config.toml",
+        claude_bin=claude_bin,
+        guarded=tuple(settings.guarded_roots(home=Path.home(), data_dir=config.data_dir, login_config_dir=login_dir,
+                                             repos=[r.path for r in config.repos.values()],
+                                             review_records=config.build.review_records)),
+        readable=sandbox.hooks_python_paths(), marker=profile, login_config_dir=login_dir,
+    )
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "CLAUDE_CONFIG_DIR": str(cfg),
+           "TMPDIR": str(run_dir / RUN_TMP), CLAUDE_TMP_ENV: str(run_dir / RUN_TMP), "DISABLE_AUTOUPDATER": "1"}
+    try:
+        sandbox.write_profile(profile, sandbox.profile_text(paths))
+        result = subprocess.run([*sandbox.command(profile), str(claude_bin), "--version"], capture_output=True,
+                                text=True, timeout=timeout, cwd=checkout, env=env, stdin=subprocess.DEVNULL,
+                                start_new_session=True)
+        code: object = result.returncode
+    except sandbox.ProfileError as exc:
+        return f"claude_bin {claude_bin}: a run's profile cannot be built: {exc}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        code = type(exc).__name__
+    finally:
+        sandbox.reap(sandbox.RunProcesses(marker=profile))
+        sandbox.remove_profile(profile)
+        shutil.rmtree(root, ignore_errors=True)
+    if code == 0:
+        return None
+    script = claude_bin.is_file() and Path(os.path.realpath(claude_bin)).read_bytes()[:2] == b"#!"
+    return (f"claude_bin {claude_bin} does not start under a run's sandbox (`claude --version` gave {code}). "
+            + ("It is a script: if it is a wrapper, " if script else "If it is a wrapper, ")
+            + "its real binary lies outside what a run may read. Point claude_bin at the real binary "
+              "(the file `~/.local/bin/claude` links to), never a wrapper script (ADR 0003).")
+
+
 def keychain_logged_in(plan: LaunchPlan, *, timeout: float = 60) -> bool:
     """True if claude, started as the run will be (its environment, its profile, its config
-    copy), finds its Keychain login: `claude auth status --json` says loggedIn. No model call."""
-    argv = ["/usr/bin/env", "-i", *[f"{k}={v}" for k, v in plan.env.items()], *sandbox.command(plan.profile_path),
-            str(plan.claude_bin or plan.argv[0]), "auth", "status", "--json"]
+    copy), finds its Keychain login: `claude auth status --json` says loggedIn. No model call.
+
+    The environment is passed as the process environment, never in an argv (any user process
+    can read argvs). Afterwards every process under the run's profile is reaped, so nothing
+    the check started outlives it, whether it ended, failed or timed out."""
+    argv = [*sandbox.command(plan.profile_path), str(plan.claude_bin or plan.argv[0]), "auth", "status", "--json"]
     try:
         result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=plan.checkout,
-                                stdin=subprocess.DEVNULL)
+                                stdin=subprocess.DEVNULL, env=dict(plan.env), start_new_session=True)
         return json.loads(result.stdout or "{}").get("loggedIn") is True
     except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
         return False
+    finally:
+        survivors = sandbox.reap(sandbox.RunProcesses(marker=plan.profile_path))
+        if survivors:
+            raise RuntimeError(f"the Keychain check left processes that would not die (pids {survivors})")
 
 
 def start_run(plan: LaunchPlan, tmux: "Tmux", *, clock=time.time, auth_check=keychain_logged_in) -> float:

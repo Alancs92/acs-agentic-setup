@@ -1,9 +1,11 @@
-"""Tell the owner once: one alert-hub alert when a round ends, one when the loop stops (R9).
+"""Tell the owner once: one alert-hub alert when a round ends, one when the loop stops (R9),
+and one for each run whose processes could not be killed (a held run, harness/held.py).
 
-Both alerts are priority 2 (one push, never chased):
+All alerts are priority 2 (one push, never chased):
 
   round_end     dedupe key agent-team-eval-round-<round-id>; the body is the round's summary
   loop_stopped  dedupe key agent-team-eval-loop-<round-id>; the body says why it stopped
+  run_held      dedupe key agent-team-eval-held-<run-id>; the body names the live pids
 
 `dedupe_key(kind, round_id)` gives the key as it is sent and recorded (a long one is cut
 to the hub's 100 characters plus a hash). Use it to look an alert up; never rebuild it.
@@ -55,9 +57,9 @@ DONE = ("sent", "skipped")
 """Recorded statuses that need no further send: sent, or skipped because [alerts] is not configured."""
 
 
-def dedupe_key(kind: Literal["round", "loop"], round_id: str) -> str:
-    """The dedupe key of a round's round-end (`round`) or loop-stopped (`loop`) alert, as
-    sent and as recorded in alerts.json."""
+def dedupe_key(kind: Literal["round", "loop", "held"], round_id: str) -> str:
+    """The dedupe key of a round's round-end (`round`) or loop-stopped (`loop`) alert, or of a
+    held run's alert (`held`, keyed by the run id), as sent and as recorded in alerts.json."""
     return _fit_key(f"{SOURCE}-{kind}-{round_id}")
 
 
@@ -77,6 +79,15 @@ def loop_stopped(config: Config, round_id: str, reason: str, *, transport: Trans
     title = f"Agent team eval loop stopped, round {round_id}"
     body = f"The nightly loop stopped: {reason}. Check the round before the next night."
     return _send_once(config, round_id, dedupe_key("loop", round_id), title, body, transport)
+
+
+def run_held(config: Config, round_id: str, run_id: str, reason: str, *, transport: Transport | None = None) -> Outcome:
+    """Send the held-run alert once per run: processes of the run outlived its finish and
+    could not be killed (harness/held.py). Recorded in the run's round. Never raises."""
+    title = f"Agent team eval run {run_id} has live processes"
+    body = (f"Run {run_id} of round {round_id} is held: {reason}. The loop tries the kill again after every "
+            "run; check the processes if this alert repeats or the loop is not running.")
+    return _send_once(config, round_id, dedupe_key("held", run_id), title, body, transport)
 
 
 def hub_transport(settings: Alerts, *, urlopen=urllib.request.urlopen, timeout: float = 20) -> Transport:
