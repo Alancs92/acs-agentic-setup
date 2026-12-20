@@ -122,6 +122,8 @@ def run_identity(config: Config, plan, round_id: str | None) -> dict:
 def cleanup_launch(plan) -> None:
     """What prepare_run made outside the run dir, for a run that never started."""
     shutil.rmtree(plan.gh_config_dir, ignore_errors=True)
+    if plan.login_config_dir is not None and plan.config_dir != plan.login_config_dir:
+        shutil.rmtree(plan.config_dir, ignore_errors=True)  # the run's config copy
     sandbox.remove_profile(plan.profile_path)
 
 

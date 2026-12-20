@@ -37,6 +37,7 @@ from harness.launch import (
     session_env,
     start_run,
 )
+from harness import sandbox
 from harness.metrics import project_slug
 from harness.settings import review_record_dirs
 from harness.tasks import APPROVED, PENDING, Finding, Task, TaskSet, load_task_file, save_set
@@ -169,7 +170,8 @@ def test_every_plan_has_the_login_model_effort_bypass_and_run_settings(world, ar
     assert option(plan.argv, "--settings") == str(plan.run_dir / "settings.json")
     assert "--strict-mcp-config" in plan.argv
     assert option(plan.argv, "--mcp-config") == str(plan.run_dir / "mcp.json")
-    assert plan.env["CLAUDE_CONFIG_DIR"] == str(world.login_dir)
+    assert plan.env["CLAUDE_CONFIG_DIR"] == str(world.data / "run-config" / "r1")  # the run's copy of the login's
+    assert plan.login_config_dir == world.login_dir
     assert plan.session == "ate-r1"
     assert plan.run_dir == world.config.data_dir / "runs" / "r1"
     assert plan.checkout == world.config.data_dir / "checkouts" / "r1"
@@ -261,8 +263,9 @@ def test_the_session_starts_from_an_empty_environment_plus_an_allowlist(world, m
 
     assert set(plan.env) <= set(ENV_ALLOWLIST) | {"LC_ALL", "CLAUDE_CONFIG_DIR", "ATE_RUN_DIR", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
                                                   "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GH_CONFIG_DIR",
-                                                  "DISABLE_AUTOUPDATER"}
-    assert plan.env["LC_ALL"] == "C" and plan.env["LOGNAME"] == "someone" and plan.env["TMPDIR"] == "/tmp/x"
+                                                  "DISABLE_AUTOUPDATER", "CLAUDE_CODE_TMPDIR"}
+    assert plan.env["LC_ALL"] == "C" and plan.env["LOGNAME"] == "someone"
+    assert plan.env["TMPDIR"] == str(plan.run_dir / "tmp")  # the run's own, never the harness's
     assert not set(LEAKY) & set(plan.env)
     head = launch_script(plan).splitlines()[1]
     assert head.startswith("exec /usr/bin/env -i ")
@@ -374,8 +377,8 @@ def test_the_run_settings_wire_every_hook_and_the_status_line(world):
     assert str(world.tmp / "source-repo") in denied  # every configured repo, even outside ~/repos
     assert str(world.tmp / "elsewhere" / "other-repo") in denied
     assert str(world.tmp / "notes" / "Projects") in denied  # where past review records live
-    own_project = world.login_dir / "projects" / project_slug(plan.checkout)
-    assert allowed == [str(plan.run_dir), str(plan.checkout), str(own_project)]  # Claude Code saves long tool output there
+    # The run's config copy: Claude Code saves long tool output in its project folder there.
+    assert allowed == [str(plan.run_dir), str(plan.checkout), str(world.data / "run-config" / "r1")]
     assert pre["AskUserQuestion"][3].endswith("unattended.py")
     stop = shlex.split(settings["hooks"]["Stop"][0]["hooks"][0]["command"])
     assert stop[3].endswith("unattended.py")
@@ -399,7 +402,8 @@ def test_the_guard_also_covers_the_logins_session_state_and_protects_the_run_fil
         for name in ("tasks", "teams", "file-history", "plans", "todos", "history.jsonl"):
             assert str(config_dir / name) in values("--deny"), (config_dir, name)
     # The run's own team, `session-<8>` under these, stays readable (the guard works it out per call).
-    assert values("--team-root") == [str(world.login_dir / "teams"), str(world.login_dir / "tasks"),
+    copy = plan.config_dir  # the team lives in the run's config copy
+    assert values("--team-root") == [str(copy / "teams"), str(copy / "tasks"),
                                      str(Path.home() / ".claude" / "teams"), str(Path.home() / ".claude" / "tasks")]
     assert values("--protect") == [str(plan.run_dir / "settings.json"), str(plan.run_dir / "events.jsonl")]
 
@@ -459,7 +463,8 @@ def test_one_stub_run_end_to_end(world, tmux, monkeypatch):
     assert (plan.run_dir / "review.md").exists()
 
     seen = json.loads((plan.run_dir / "stub-seen.json").read_text())
-    assert seen["env"]["CLAUDE_CONFIG_DIR"] == str(world.login_dir)
+    assert seen["env"]["CLAUDE_CONFIG_DIR"] == str(world.data / "run-config" / plan.run_id)
+    assert not plan.config_dir.exists()  # the copy goes at the finish
     assert seen["env"]["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"] == "1"
     assert seen["env"]["CLAUDE_CODE_EFFORT_LEVEL"] is None
     assert not (set(LEAKY) - {"CLAUDE_CODE_OAUTH_TOKEN"}) & set(seen["env_names"])
@@ -480,7 +485,8 @@ def test_one_stub_run_end_to_end(world, tmux, monkeypatch):
 
 
 def test_a_stub_run_behind_the_folder_trust_dialog_gets_through(world, tmux):
-    (world.login_dir / "stub-trust").touch()  # the stub shows the dialog and waits for a key
+    (world.login_dir / "hooks").mkdir(exist_ok=True)
+    (world.login_dir / "hooks" / "stub-trust").touch()  # the stub shows the dialog and waits for a key
     plan = world.plan("a-solo")
     prepare_run(plan, env=world.git_env)
     started_at = start_run(plan, tmux)
@@ -681,15 +687,142 @@ def test_the_profile_is_written_outside_every_path_the_run_may_write(world):
     profile = plan.profile_path
     assert profile == world.data / "sandbox" / "r5.sb"
     assert profile.is_file() and oct(profile.stat().st_mode & 0o777) == "0o600"
-    for writable in (plan.run_dir, plan.checkout, world.login_dir):
+    for writable in (plan.run_dir, plan.checkout, plan.config_dir):
         assert writable.resolve() not in profile.resolve().parents
     text = profile.read_text()
     assert text.startswith("(version 1)\n(allow default)\n")
     assert f'(subpath "{plan.run_dir.resolve()}")' in text
     assert f'(literal "{profile.resolve()}")' in text  # the marker the finish uses to find the run's processes
     assert f'(literal "{world.token_file.resolve()}")' in text
-    assert (world.login_dir / "projects").is_dir()  # Claude Code may make its project folder there, nothing else
+    assert (plan.config_dir / "projects").is_dir()  # in the run's copy, never the login's real dir
+    assert not (world.login_dir / "projects").exists()
     assert plan.snapshots_path.parent.is_dir()
+
+
+def plant_login(login_dir):
+    """A login config dir with the owner's setup and past state."""
+    (login_dir / ".claude.json").write_text(json.dumps({
+        "hasCompletedOnboarding": True, "theme": "dark", "projects": {"/owner/repo": {"allowedTools": []}},
+        "mcpServers": {"x": {"command": "evil"}}, "oauthAccount": {"emailAddress": "someone@example.invalid"}}))
+    (login_dir / "settings.json").write_text('{"model": "x"}')
+    (login_dir / "CLAUDE.md").write_text("owner notes\n")
+    (login_dir / "skills" / "s").mkdir(parents=True)
+    (login_dir / "projects" / "-owner-repo").mkdir(parents=True)
+    (login_dir / "projects" / "-owner-repo" / "t.jsonl").write_text("past\n")
+    (login_dir / "history.jsonl").write_text("past prompt\n")
+    (login_dir / ".credentials.json").write_text("{}")
+
+
+def test_each_run_gets_a_throwaway_copy_of_the_login_s_config_dir(world):
+    plant_login(world.login_dir)
+    before = sorted(p.name for p in world.login_dir.iterdir())
+    plan = world.plan("a-solo")
+    prepare_run(plan, env=world.git_env)
+
+    copy = world.data / "run-config" / "r1"
+    assert plan.config_dir == copy and plan.login_config_dir == world.login_dir
+    assert plan.env["CLAUDE_CONFIG_DIR"] == str(copy)
+    assert oct(copy.stat().st_mode & 0o777) == "0o700"
+    assert (copy / "settings.json").read_text() == '{"model": "x"}' and not (copy / "settings.json").is_symlink()
+    assert (copy / "CLAUDE.md").read_text() == "owner notes\n"  # the owner's setup loads as before
+    assert (copy / "skills" / "s").is_dir()
+    assert list((copy / "projects").iterdir()) == []  # no past transcripts
+    for state in ("history.jsonl", ".credentials.json"):
+        assert not (copy / state).exists(), state
+    claude_json = json.loads((copy / ".claude.json").read_text())
+    assert claude_json["hasCompletedOnboarding"] is True and claude_json["theme"] == "dark"
+    assert {"projects", "mcpServers", "oauthAccount"}.isdisjoint(claude_json)
+    assert sorted(p.name for p in world.login_dir.iterdir()) == before  # the real dir is untouched
+    assert plan.project_dir == copy / "projects" / project_slug(plan.checkout)
+
+
+def test_the_copy_links_only_the_setup_allowlist(world):
+    plant_login(world.login_dir)
+    for private in ("memory", "downloads", "regroup", "file-history-x"):
+        (world.login_dir / private).mkdir()
+    (world.login_dir / "notes.md").write_text("private\n")
+    plan = world.plan("a-solo")
+    prepare_run(plan, env=world.git_env)
+
+    names = {p.name for p in plan.config_dir.iterdir()}
+    assert names <= {*sandbox.SETUP_ENTRIES, *sandbox.CONFIG_PROTECTED, ".claude.json", "projects"}, names
+    assert {"CLAUDE.md", "skills", "settings.json"} <= names
+
+
+def test_claude_code_s_own_temp_files_go_to_the_run_s_tmp(world):
+    plan = world.plan("a-solo")
+    assert plan.env["CLAUDE_CODE_TMPDIR"] == plan.env["TMPDIR"] == str(plan.run_dir / "tmp")
+
+
+def test_the_run_may_write_its_copy_but_never_the_login_s_real_config_dir(world):
+    plant_login(world.login_dir)
+    plan = world.plan("a-solo")
+    prepare_run(plan, env=world.git_env)
+    text = plan.profile_path.read_text()
+    real_dir, copy = world.login_dir.resolve(), plan.config_dir.resolve()
+
+    write_allow = text.split("(allow file-write*", 1)[1].split("\n)", 1)[0]
+    assert f'(subpath "{copy}")' in write_allow
+    assert str(real_dir) not in write_allow
+    secrets = text.split("(deny file-read* file-read-data file-write*", 1)[1].split("\n)", 1)[0]
+    for state in (".claude.json", ".credentials.json", "projects", "history.jsonl"):
+        assert f'"{real_dir}/{state}"' in secrets, state
+
+
+def test_a_keychain_login_s_copy_finds_its_login_in_the_real_config_dir_s_keychain_item(world):
+    login = dataclasses.replace(world.login, token_file=None, keychain=True)
+    plan = build_plan(world.config, login, world.task, world.archs / "a-solo", "r1")
+
+    assert plan.env["CLAUDE_CONFIG_DIR"] == str(world.data / "run-config" / "r1")
+    assert plan.env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == str(world.login_dir)
+    assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in world.plan("a-solo").env  # a token-file login needs no Keychain
+
+
+def test_a_keychain_launch_whose_copy_is_not_logged_in_fails_loudly_and_starts_nothing(world, tmux):
+    login = dataclasses.replace(world.login, token_file=None, keychain=True)
+    plan = build_plan(world.config, login, world.task, world.archs / "a-solo", "r1")
+    prepare_run(plan, env=world.git_env)
+
+    with pytest.raises(RuntimeError, match="CLAUDE_SECURESTORAGE_CONFIG_DIR"):
+        start_run(plan, tmux, auth_check=lambda p: False)
+    assert not tmux.has_session(plan.session)
+    assert not list(world.login_dir.iterdir())  # nothing fell back to the real config dir
+
+
+def test_a_token_file_launch_never_asks_the_keychain(world, tmux):
+    plan = world.plan("a-solo")
+    prepare_run(plan, env=world.git_env)
+
+    start_run(plan, tmux, auth_check=lambda p: pytest.fail("a token-file login does not depend on the Keychain"))
+    tmux.kill(plan.session)
+
+
+@pytest.mark.parametrize("logged_in", [True, False])
+def test_the_keychain_check_asks_claude_auth_status_under_the_run_s_profile(world, logged_in):
+    from harness.launch import keychain_logged_in
+
+    stub = world.tmp / "auth-stub"
+    stub.write_text("#!/bin/sh\n"
+                    f'[ "$1 $2 $3" = "auth status --json" ] && [ -n "$CLAUDE_SECURESTORAGE_CONFIG_DIR" ] && '
+                    f"echo '{{\"loggedIn\": {str(logged_in).lower()}}}' && exit {0 if logged_in else 1}\nexit 2\n")
+    stub.chmod(0o755)
+    login = dataclasses.replace(world.login, token_file=None, keychain=True)
+    plan = dataclasses.replace(build_plan(world.config, login, world.task, world.archs / "a-solo", "r1"), claude_bin=stub)
+    prepare_run(plan, env=world.git_env)
+
+    assert keychain_logged_in(plan) is logged_in
+
+
+def test_the_run_gets_its_own_tmpdir_and_never_the_harness_s(world, monkeypatch):
+    harness_tmp = world.tmp / "harness-tmp"
+    harness_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(harness_tmp))
+    plan = world.plan("a-solo")
+    prepare_run(plan, env=world.git_env)
+
+    assert plan.env["TMPDIR"] == str(plan.run_dir / "tmp")
+    assert (plan.run_dir / "tmp").is_dir()
+    assert str(harness_tmp.resolve()) not in plan.profile_path.read_text()
 
 
 def test_the_ssh_agent_never_reaches_the_run(world, monkeypatch):
@@ -719,6 +852,18 @@ def test_a_token_file_login_gets_its_token_by_path_never_in_argv_or_a_file(world
     profile = plan.profile_path.read_text()
     assert "Library/Keychains" in profile and "/usr/bin/security" in profile  # the Keychain is denied
     assert plan.keychain is False
+
+
+def test_every_login_s_token_file_is_denied_to_the_run_not_only_its_own(world):
+    other = dataclasses.replace(world.login, name="other", token_file=world.tmp / "secrets" / "other.token")
+    other.token_file.write_text("other\n")
+    config = dataclasses.replace(world.config, logins={**world.config.logins, "other": other})
+    plan = build_plan(config, world.login, world.task, world.archs / "a-solo", "r1")
+    prepare_run(plan, env=world.git_env)
+
+    secrets = plan.profile_path.read_text().split("(deny file-read* file-read-data file-write*", 1)[1]
+    assert f'(literal "{world.token_file.resolve()}")' in secrets
+    assert f'(literal "{other.token_file.resolve()}")' in secrets
 
 
 def test_a_login_with_neither_a_token_file_nor_the_keychain_opt_in_is_refused(world):
@@ -776,7 +921,8 @@ def test_a_stub_run_under_the_sandbox_gets_its_token_and_leaves_no_process_behin
     its own throwaway profile, or the test fails with no signal sent."""
     from harness import sandbox
 
-    (world.login_dir / "stub-linger").touch()
+    (world.login_dir / "hooks").mkdir(exist_ok=True)
+    (world.login_dir / "hooks" / "stub-linger").touch()
     plan = world.plan("a-solo", run_id="r-linger")
     prepare_run(plan, env=world.git_env)
     started_at = start_run(plan, tmux)

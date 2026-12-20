@@ -38,19 +38,24 @@ Then it finishes, in this order:
   3. Kills the session and waits, at most 10 s, for the claude process to end: it still
      writes on its way out. Then kills every process of the run (its own tmux server, the
      pane's descendants and process group, and every process under the run's sandbox
-     profile; see sandbox.RunProcesses) and confirms they are gone. If any survive, the run
-     is `failed`, and its transcripts are not copied (a survivor could still write them).
-     If the run dir is no longer a real folder (the run swapped it for a link), the link is
-     removed, never followed, and the run is `failed`. Only now is a valid result.json
-     rewritten (with `architecture`).
+     profile; see sandbox.RunProcesses) and confirms they are gone, up to REAP_ATTEMPTS
+     times. If any survive, the run is `failed` and held (harness/held.py): its final status
+     goes to <data_dir>/survivors/<run-id>.json, nothing in the run dir is written or
+     deleted (a survivor could still swap it for a link), and the checkout, config copy and
+     profile stay until a loop start can kill them. The finish ends there.
+     Otherwise it opens the run dir once, without following a link, and does every write and
+     delete below relative to that fd. If the run dir is no longer a real folder (the run
+     swapped it for a link), the link is removed, never followed, and the run is `failed`.
+     Only now is a valid result.json rewritten (with `architecture`).
   4. Deletes every HARNESS_FILES entry the run left in its run dir (judgement.json,
      metrics.json, pane.txt, transcripts/, ...): the run can write its run dir, and nothing
      it wrote may pass for the harness's own. Then saves the screen (pane.txt).
   5. Copies the transcripts into <run dir>/transcripts/ and deletes the run's own project
      folder under the login's projects/. A write after the delete would make the folder
      again and drop the last message from the token count.
-  6. Writes metrics.json, deletes the checkout, the run's gh config dir and its agent-team
-     state (and the login's teams/ and tasks/ folders if they are empty), and writes
+  6. Writes metrics.json, deletes the checkout, the run's gh config dir, config copy,
+     sandbox profile, $TMPDIR (<run dir>/tmp) and agent-team state (and the login's teams/
+     and tasks/ folders if they are empty), and writes
      status.json whole: run_id, task_id, architecture, login, round_id and seed come from
      the harness (the plan and `identity`), never from the status.json on disk.
 """
@@ -65,11 +70,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Protocol
 
-from harness import sandbox
+from harness import held, sandbox
 from harness.checkout import remove_checkout
 from harness.hooks import events
-from harness.jsonio import write_json, write_text
-from harness.launch import TEAM_ARCHITECTURES
+from harness.jsonio import exists_at, make_dir_at, open_dir, remove_at, write_bytes_at, write_json_at
+from harness.launch import RUN_TMP, TEAM_ARCHITECTURES
 from harness.metrics import DEFAULT_LOCATORS, Locator, compute_metrics, locate_transcripts, project_slug
 from harness.result import check_result
 
@@ -104,6 +109,8 @@ _DIALOG_RETRY_SECONDS = 15
 EXIT_WAIT_SECONDS = 60  # longest wait for claude to exit after result.json
 EXIT_IDLE_SECONDS = 30  # with no Stop event, the lead's turn counts as over after this long with no transcript growth
 KILL_WAIT_SECONDS = 10  # longest wait for claude to end after the session is killed
+REAP_ATTEMPTS = 3  # kills of every process of the run (each confirms for up to 5 s) before the run is held
+TRANSCRIPTS = "transcripts"
 
 HARNESS_FILES = ("judgement.json", "metrics.json", "pane.txt", "transcripts",
                  "metrics.json.tmp", "pane.txt.tmp", "status.json.tmp", "result.json.tmp")
@@ -278,52 +285,90 @@ def _finish(run, session: Session, status: str, *, started_at, ended_at, locator
     while not session.exited() and clock() < deadline:
         sleep(step)
     survivors = session.reap()  # every process of the run, wherever it went
+    for _ in range(REAP_ATTEMPTS - 1):
+        if not survivors:
+            break
+        sleep(step)
+        survivors = session.reap()
     if survivors:
-        status, result = "failed", None
-        fields = {**fields, "reason": f"processes of the run survived the finish (pids {', '.join(map(str, survivors))}); "
-                                      "its transcripts were not copied"}
-    if not _is_real_dir(run_dir):
+        # A survivor can still write the run dir: write and delete nothing there, and keep the
+        # checkout, config copy and profile (it marks them) for the next loop start (held.py).
+        final = dict(sorted({
+            **run_identity(run, identity), **fields, "status": "failed", "started_at": started_at,
+            "ended_at": ended_at, "review_md": False,
+            "reason": f"processes of the run survived {REAP_ATTEMPTS} kills (pids {', '.join(map(str, survivors))}); "
+                      "the run dir was left as it was, and each loop start tries the kill again",
+        }.items()))
+        held.hold(run_dir.parent.parent, run.run_id, final)
+        return final
+
+    # No process of the run is left. Every write and delete below is relative to one fd on
+    # the run dir, opened without following a link (jsonio.open_dir).
+    try:
+        run_fd = open_dir(run_dir)
+    except OSError:
         _replace_link(run_dir)
         status, result = "failed", None
         fields = {**fields, "reason": "the run dir was replaced by a link or another file; nothing in it was followed"}
-
-    # From here on only the harness writes, and never through a link (jsonio.write_text).
-    _remove_harness_files(run_dir)
-    if result is not None:
-        write_json(run_dir / "result.json", result)
-    if screen is not None:
-        write_text(run_dir / "pane.txt", screen)
-    files: list[Path] = []
-    if not survivors:
-        files = _copy_transcripts(run, locate_transcripts(run, locators), run_dir / "transcripts")
+        run_fd = open_dir(run_dir)
+    try:
+        _remove_harness_files(run_fd)
+        if result is not None:
+            write_json_at(run_fd, "result.json", result)
+        if screen is not None:
+            write_bytes_at(run_fd, "pane.txt", screen.encode())
+        files = _copy_transcripts(run, locate_transcripts(run, locators), run_fd)
         _remove_project_folder(run)
-    metrics = {
-        "run_id": run.run_id,
-        "architecture": run.architecture,
-        **compute_metrics(run_dir, files, started_at=started_at, ended_at=ended_at,
-                          team=run.architecture in TEAM_ARCHITECTURES),
-    }
-    write_json(run_dir / "metrics.json", dict(sorted(metrics.items())))
+        metrics = {
+            "run_id": run.run_id,
+            "architecture": run.architecture,
+            **compute_metrics(run_dir, files, started_at=started_at, ended_at=ended_at,
+                              team=run.architecture in TEAM_ARCHITECTURES),
+        }
+        write_json_at(run_fd, "metrics.json", dict(sorted(metrics.items())))
 
-    remove_checkout(run.checkout)
-    gh_config_dir = getattr(run, "gh_config_dir", None)  # a LaunchPlan has one; a bare RunTarget does not
-    if gh_config_dir is not None:
-        shutil.rmtree(gh_config_dir, ignore_errors=True)
-    profile = getattr(run, "profile_path", None)
-    if profile is not None and not survivors:  # kept while a process of the run lives: it marks them
-        sandbox.remove_profile(profile)
-    _remove_team_state(run, home or Path.home())
-    final = {
-        **run_identity(run, identity),
-        **fields,
-        "status": status,
-        "started_at": started_at,
-        "ended_at": ended_at,
-        "review_md": (run_dir / "review.md").exists(),
-    }
-    final = dict(sorted(final.items()))
-    write_json(run_dir / "status.json", final)  # whole: nothing is merged from the file on disk
+        remove_checkout(run.checkout)
+        gh_config_dir = getattr(run, "gh_config_dir", None)  # a LaunchPlan has one; a bare RunTarget does not
+        if gh_config_dir is not None:
+            shutil.rmtree(gh_config_dir, ignore_errors=True)
+        profile = getattr(run, "profile_path", None)
+        if profile is not None:
+            sandbox.remove_profile(profile)
+        _remove_team_state(run, home or Path.home())
+        login_config_dir = getattr(run, "login_config_dir", None)  # a LaunchPlan's config_dir is the run's copy
+        if login_config_dir is not None and Path(run.config_dir) != Path(login_config_dir):
+            shutil.rmtree(run.config_dir, ignore_errors=True)
+        final = {
+            **run_identity(run, identity),
+            **fields,
+            "status": status,
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "review_md": exists_at(run_fd, "review.md"),
+        }
+        final = dict(sorted(final.items()))
+        remove_at(run_fd, RUN_TMP)  # the run's $TMPDIR
+        write_json_at(run_fd, "status.json", final)  # whole: nothing is merged from the file on disk
+    finally:
+        os.close(run_fd)
     return final
+
+
+def settle_held_run(run_dir: Path, final: dict) -> None:
+    """Finish the run dir of a held run once none of its processes is left: delete the
+    harness's files and the $TMPDIR a survivor may have left, and write `final` as its
+    status.json. Relative to one fd on the run dir, never through a link."""
+    try:
+        run_fd = open_dir(run_dir)
+    except OSError:
+        _replace_link(Path(run_dir))
+        run_fd = open_dir(run_dir)
+    try:
+        _remove_harness_files(run_fd)
+        remove_at(run_fd, RUN_TMP)
+        write_json_at(run_fd, "status.json", final)
+    finally:
+        os.close(run_fd)
 
 
 def run_identity(run, identity: Mapping[str, object] | None = None) -> dict:
@@ -340,13 +385,6 @@ def run_identity(run, identity: Mapping[str, object] | None = None) -> dict:
     return found
 
 
-def _is_real_dir(path: Path) -> bool:
-    try:
-        return stat.S_ISDIR(os.lstat(path).st_mode)
-    except OSError:
-        return False
-
-
 def _replace_link(path: Path) -> None:
     """Remove whatever is at `path` without following it, and make a new empty folder."""
     try:
@@ -357,19 +395,11 @@ def _replace_link(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
-def _remove_harness_files(run_dir: Path) -> None:
-    """Delete every HARNESS_FILES entry the run left. Checked with lstat: a link is removed,
-    never followed."""
+def _remove_harness_files(run_fd: int) -> None:
+    """Delete every HARNESS_FILES entry the run left in its run dir (an fd). A link is
+    removed, never followed."""
     for name in HARNESS_FILES:
-        path = run_dir / name
-        try:
-            mode = os.lstat(path).st_mode
-        except FileNotFoundError:
-            continue
-        if stat.S_ISDIR(mode):
-            shutil.rmtree(path)
-        else:
-            path.unlink()
+        remove_at(run_fd, name)
 
 
 def _let_claude_exit(run, session: Session, locators, *, result_at: float, quiet_seconds: float, step: float,
@@ -437,8 +467,9 @@ def _mtime(path: Path, default: float) -> float:
         return default
 
 
-def _copy_transcripts(run, files: list[Path], dest: Path) -> list[Path]:
-    """Copy each file under dest, keeping its place under the run's project dir."""
+def _copy_transcripts(run, files: list[Path], run_fd: int) -> list[Path]:
+    """Copy each file under <run dir>/transcripts/, keeping its place under the run's project
+    dir. Written relative to the run dir's fd; returns the copies' paths (for reading)."""
     slug_root = (Path(run.config_dir) / "projects" / project_slug(run.checkout)).resolve()
     copies = []
     for source in files:
@@ -449,12 +480,19 @@ def _copy_transcripts(run, files: list[Path], dest: Path) -> list[Path]:
             continue
         resolved = source.resolve()
         if slug_root in resolved.parents:
-            target = dest / resolved.relative_to(slug_root)
+            parts = resolved.relative_to(slug_root).parts
         else:
-            target = dest / "elsewhere" / resolved.parent.name / resolved.name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target)
-        copies.append(target)
+            parts = ("elsewhere", resolved.parent.name, resolved.name)
+        folder_fd = make_dir_at(run_fd, TRANSCRIPTS)
+        try:
+            for name in parts[:-1]:
+                inner = make_dir_at(folder_fd, name)
+                os.close(folder_fd)
+                folder_fd = inner
+            write_bytes_at(folder_fd, parts[-1], source.read_bytes())
+        finally:
+            os.close(folder_fd)
+        copies.append(Path(run.run_dir, TRANSCRIPTS, *parts))
     return copies
 
 

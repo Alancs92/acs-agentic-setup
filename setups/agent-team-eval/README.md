@@ -61,9 +61,11 @@ and transcripts must never land here. Four guards keep them out:
    a login without its class is refused, and the message names the missing class.
    `check-config` lists each login's withheld classes and the check still missing.
 4. **Run sandbox and guards (R4).** Every run starts under a macOS `sandbox-exec` profile
-   the harness writes for that run. It may write only its run dir, its checkout and the
-   files Claude Code itself writes, and may not read SSH, GPG, gh, cloud or Keychain
-   secrets, the owner's repos or other runs' data. This is the boundary. On top, a hook in
+   the harness writes for that run. It may write only its run dir, its checkout and its
+   own throwaway copy of the login's config dir. It may read nothing in the home but what
+   it needs (no credential store, shell history or past session), nor the owner's repos or
+   other runs' data. It may signal only its own processes and reach no local service but
+   DNS. This is the boundary. On top, a hook in
    every run blocks `git push` and GitHub writes, GitHub reads (the real tasks were
    reviewed there), and every MCP tool and web fetch. The run's environment holds no git or
    GitHub credentials. See [The run sandbox](#the-run-sandbox) and [Guards](#guards).
@@ -132,9 +134,9 @@ A table such as `[report]` may be left out; its keys then take their defaults.
 | `[quota] five_hour_cap` | `0.80` | No run starts while the login's 5-hour window is at this share or above. More than 0, at most 1. |
 | `[quota] night_timezone` | `Australia/Sydney` | A night runs noon to noon in this IANA zone; every start in one night shares its cap. |
 | `[quota] weekly_max` | `0.80` | An absolute ceiling: no run starts while the login's 7-day utilization is at this share or above, whatever the night has spent. More than 0, at most 1. |
-| `[logins.<name>] config_dir` | required | The login's `CLAUDE_CONFIG_DIR`. |
+| `[logins.<name>] config_dir` | required | The login's `CLAUDE_CONFIG_DIR`. Each run gets a throwaway copy of it; the judge, the quota probe and the planter use it directly. |
 | `[logins.<name>] classes` | none | The data classes the login may see: `public`, `personal`, `work-code`, `work-customer-data` (R5). |
-| `[logins.<name>] token_file` | none | A file (mode 0600) holding the login's token from `claude setup-token`. The run gets it by path, never in argv or a file, and its sandbox denies the Keychain. Set this or `keychain`; a run on a login with neither is refused. |
+| `[logins.<name>] token_file` | none | A file (mode 0600) holding the login's token from `claude setup-token`. The run gets it by path, never in argv or a file, and its sandbox denies the Keychain. The judge, the quota probe and the planter get it too. Set this or `keychain`; a run on a login with neither is refused. |
 | `[logins.<name>] keychain` | `false` | Let the run's sandbox read the Keychain, where Claude Code keeps its login. Unsafe: the run can then read other tools' saved logins too (such as gh's token). Refused for `work-code` and `work-customer-data` tasks, and refused together with `token_file`. |
 | `[logins.<name>.checks] ai_use_policy` | `false` | The employer's AI-use policy allows this login on work code. Work classes need both checks `true` (D7). |
 | `[logins.<name>.checks] training_off` | `false` | Model training on this login's data is off. |
@@ -363,22 +365,24 @@ What happens, in order:
    `<data_dir>/sandbox/<run-id>.sb` (owner-only, outside every path the run may write; see
    [The run sandbox](#the-run-sandbox)). A detached tmux session `ate-<run-id>` on the
    run's own server runs `launch.sh`: `/usr/bin/sandbox-exec -f <profile>` and then the
-   real `claude` binary from `claude_bin`, with `CLAUDE_CONFIG_DIR` set to the login's dir,
-   `DISABLE_AUTOUPDATER=1` (the run may not write `claude_bin`), and these flags:
+   real `claude` binary from `claude_bin`, with `CLAUDE_CONFIG_DIR` set to the run's
+   config copy, `<data_dir>/run-config/<run-id>/` (see [The run sandbox](#the-run-sandbox)),
+   `TMPDIR` and `CLAUDE_CODE_TMPDIR` set to `<run dir>/tmp`, `DISABLE_AUTOUPDATER=1` (the
+   run may not write `claude_bin`), and these flags:
    `--mcp-config mcp.json --strict-mcp-config` (no MCP servers), `--settings settings.json`,
    `--model`, `--effort` (from the config), `--dangerously-skip-permissions`, and the brief
    as the prompt. Team architectures (`c-team-generalists`, `d-team-specialists`) also get
    `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` and `--teammate-mode in-process`. The session
-   starts from `env -i`: it gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`,
-   `TMPDIR` and `SHELL` from the harness, `TERM` from the tmux pane, and the variables
-   above. No token or API key (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_*`), no parent
+   starts from `env -i`: it gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`
+   and `SHELL` from the harness, `TERM` from the tmux pane, and the variables above. No token or API key (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_*`), no parent
    session's markers (`CLAUDECODE`) and no effort or model override gets through.
    `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and `SSH_AUTH_SOCK` never get
    through, even if the allowlist grows. On a `token_file` login, a small `sh` step outside
    the sandbox reads the token file by path into `CLAUDE_CODE_OAUTH_TOKEN` and then starts
    `sandbox-exec`; the token is never in argv, `launch.sh` or a log, and the profile
-   denies the token file to the run. An empty or missing token file stops the launch with
-   exit 78. The run also holds no git or gh login: `GIT_CONFIG_GLOBAL=/dev/null`
+   denies every login's token file to the run. An empty or missing token file stops the
+   launch with exit 78. On a `keychain = true` login, the harness first checks under the
+   run's profile that the config copy is logged in, and refuses the launch if not. The run also holds no git or gh login: `GIT_CONFIG_GLOBAL=/dev/null`
    and `GIT_CONFIG_NOSYSTEM=1` hide git's config files (and any credential helper in
    them), `GIT_TERMINAL_PROMPT=0` stops git asking for a password, and `GH_CONFIG_DIR`
    points at an empty dir made for the run, `<data_dir>/gh-config/<run-id>/` (outside the
@@ -478,35 +482,76 @@ for another `idle_minutes`. The folder trust dialog does not count.
 
 Every run starts under `/usr/bin/sandbox-exec -f <data_dir>/sandbox/<run-id>.sb`, a
 profile the harness writes for that run ([ADR 0003](docs/adr/0003-sandbox-exec-run-isolation.md)).
-The profile is the boundary of a run: the kernel enforces it on `claude` and on every
-process it starts (hooks, Bash, teammates, helpers), whatever the command looks like. It
-starts `(version 1)` `(allow default)`, then:
+The profile is the boundary of a run. The kernel applies it to `claude` and to every
+process it forks or execs (hooks, Bash, teammates, helpers), whatever the command looks
+like. A service reached over Mach or XPC runs outside it, which is why the ways to reach
+other apps are denied. The profile starts `(version 1)` `(allow default)`, then:
 
-- **Writes.** Deny every write, then allow: the run dir; the checkout; the run's own
-  folder under the login's `projects/`; the files Claude Code itself writes in the login's
-  config dir (`.claude.json`, `sessions/`, `todos/`, `teams/`, `tasks/` and the rest; the
-  list is `CLAUDE_CODE_WRITES` in `harness/sandbox.py`); the run's quota-snapshot file;
-  `/private/tmp`; the harness's own `$TMPDIR` folder under `/private/var/folders`; and
-  `/dev`. Then deny again: the login's `settings.json` and `settings.local.json`, the
-  harness config file, `claude_bin` (as named and the file it links to), and the data dir
-  outside this run's own places.
-- **Reads.** Deny `~/.ssh`, `~/.gnupg`, `~/.config/gh`, `~/.git-credentials`, `~/.netrc`,
-  `~/.aws`, `~/.docker/config.json`, `~/Library/Keychains` (unless the login sets
-  `keychain = true`), the `token_file`, the `SSH_AUTH_SOCK` socket, the profile itself,
-  and the contents of every guarded root (the owner's repos, `[repos.<key>].path`, the
-  review-record folders, the data dir, past session state). The run may still list the
-  folder names on the way to its own working dir, which `getcwd()` needs.
-- **Other ways out.** No connection to the SSH agent, to any tmux server (so a run
-  cannot type into the loop's session or another run's) or to the launchd listener
-  sockets; no start of `git-credential-osxkeychain`, `osascript` or `open`; no Apple
-  events. Unless the login sets `keychain = true`, the Keychain daemon and
+- **Writes.** Deny every write, then allow:
+  - the run dir, with the run's own `$TMPDIR` (`<run dir>/tmp`);
+  - the checkout;
+  - the run's config copy (below), including its project folder;
+  - the run's quota-snapshot file;
+  - `/dev/null`, `/dev/tty`, `/dev/fd` and `/dev/dtracehelper`.
+
+  Then deny again: the copy's `settings.json` and `settings.local.json`, the harness config
+  file, `claude_bin` (as named and the file it links to), the tmux socket folders, and the
+  data dir outside this run's own places. Neither `/private/tmp` nor the harness's
+  `$TMPDIR` is writable. Claude Code's own temp files go to the run through
+  `CLAUDE_CODE_TMPDIR`. That variable is undocumented, verified on 2.1.353; without it,
+  those writes are denied and the run fails.
+- **Reads.** Deny the whole home, then allow back only:
+  - the run's own paths and its config copy;
+  - the login's setup: `CLAUDE.md`, `settings.json`, `skills`, `commands`, `agents` and
+    `hooks` (`SETUP_ENTRIES` in `harness/sandbox.py`), in the login's config dir and in
+    `~/.claude`, plus the target of a link directly inside them, such as a skill linked
+    from a shared folder;
+  - `claude` and its install folder;
+  - the hooks and their Python;
+  - `~/.CFUserTextEncoding`;
+  - `~/Library/Keychains`, only with `keychain = true`.
+
+  Then deny again: the credential stores, every login's `token_file`, the `SSH_AUTH_SOCK`
+  socket, the profile itself, and each login's state (`.claude.json`, `projects/`,
+  history, sessions and the rest). The contents of every guarded root are denied too: the
+  owner's repos, `[repos.<key>].path`, the review-record folders, the data dir and past
+  session state. The run may list the folder names on the way to the paths it may read,
+  which `getcwd()` needs. It cannot read their files. So gcloud, npm, kube, docker and op
+  logins, shell histories and `~/.claude.json` are all unreadable.
+- **Signals.** Only to the run's own processes (`(allow signal (target same-sandbox))`),
+  never the harness, the loop or anything else of the user's.
+- **Unix sockets.** None, except sockets under the run dir or the checkout and the
+  system's DNS resolver (`/private/var/run/mDNSResponder`). So the Docker daemon, the SSH
+  agent, every tmux server (a run cannot type into the loop's session or another run's),
+  launchd's listeners and other apps' local services are unreachable.
+- **Other ways out.** No start of `git-credential-osxkeychain`, `osascript` or `open`; no
+  Apple events. Unless the login sets `keychain = true`, the Keychain daemon and
   `/usr/bin/security` are denied too, so `git credential-osxkeychain get` returns nothing.
+- **TCP stays open**, because claude needs its API. A profile cannot filter by hostname, so
+  the defence is that nothing secret is readable.
 
-**The Keychain.** Claude Code keeps its login in the Keychain. A profile that lets a run
-read the Keychain lets it read other tools' saved logins too: in a test, gh's token
-(`gh:github.com`) was readable from inside such a profile. So `token_file` is the default
-way to log in, and `keychain = true` is an explicit opt-in that is unsafe and refused for
-`work-code` and `work-customer-data` tasks.
+**The run's config copy.** Each run gets its own throwaway copy of the login's config
+dir, `<data_dir>/run-config/<run-id>/`. It holds the settings files (copied), a fresh
+`.claude.json` with only onboarding keys, an empty `projects/`, and links to the setup
+entries. `CLAUDE_CONFIG_DIR` points at the copy. The run never writes the login's real
+dir, and it sees none of its past transcripts or history. The finish removes the copy.
+
+**The Keychain.** Claude Code keeps an interactive login in the Keychain. A profile that
+lets a run read the Keychain lets it read other tools' saved logins too: in a test, gh's
+token (`gh:github.com`) was readable from inside such a profile. So `token_file` is the
+default way to log in, and `keychain = true` is an explicit opt-in. It is unsafe and
+refused for `work-code` and `work-customer-data` tasks. A Keychain run's copy finds its
+login through `CLAUDE_SECURESTORAGE_CONFIG_DIR`, set to the real dir. That variable is
+undocumented, verified on Claude Code 2.1.353. Before each Keychain launch, the harness runs
+`claude auth status` under the run's profile. If the copy is not logged in, the launch
+fails with a message naming the variable. It never falls back to writing the real dir.
+`token_file` mode does not depend on it.
+
+**The token is in claude's environment.** On a `token_file` login, claude gets the token
+as `CLAUDE_CODE_OAUTH_TOKEN`. Claude Code has no documented way to take it otherwise.
+Claude Code strips that variable from the Bash tool and the hooks. A run reading claude's
+own environment is still not ruled out, so treat a login's setup token as exposed to its
+runs (ADR 0003).
 
 **Paths are made real.** The kernel matches the real path, so the profile resolves every
 link first (`/tmp` is `/private/tmp`). A path holding `"`, `\`, a newline or NUL is refused
@@ -514,9 +559,10 @@ rather than escaped.
 
 **The harness inputs.** Before the nightly loop starts (and before it detaches), it refuses,
 with exit 2 and one `nightly: refused:` line each, when `claude_bin` or the config file
-(or the file a link of theirs ends at) is owned by someone else, writable by group or
-others, or a link into the run area (the data dir, a login's config dir or a temp dir),
-and when a `token_file` is readable by anyone but the owner.
+(or the file a link of theirs ends at) is owned by someone else, or writable by group or
+others. It also refuses when one of them is inside the run area (the data dir, a login's
+config dir or `/private/tmp`), or reaches it through any link on the way, and when a
+`token_file` is readable by anyone but the owner.
 
 **No process outlives its run.** The finish step kills the run's own tmux server, then
 finds the run's processes in two steps. First it lists candidates without signalling: the
@@ -524,21 +570,33 @@ processes under the tmux pane or in its process group, and the processes under t
 profile (a pair of marker files: the profile denies reading `<run-id>.sb` and allows
 `<run-id>.id`, which no other sandbox does). Then it checks each candidate again (same
 user, never PID 1, never the harness or its parents) before it sends `SIGKILL`; anything
-unmatched gets no signal. It looks again until none is left, at most 5 seconds. Survivors
-make the run `failed`, and the profile is kept so the next start of the loop can close
-them.
+unmatched gets no signal. It looks again until none is left, at most 5 seconds, and tries
+this up to three times. If anything still survives, the run is **held**:
+
+- It is `failed`, and its final status goes to `<data_dir>/survivors/<run-id>.json`,
+  where no run can write.
+- Nothing in the run dir is written or deleted.
+- The checkout, config copy and profile stay.
+- Judge, report and the loop take that record over the run dir's `status.json`.
+- Each start of the loop tries the kill again. Once none is left, it writes the final
+  status into the run dir and removes the record.
+
+Otherwise the finish opens the run dir once, without following a link, and does every
+write and delete relative to it.
 
 **What the sandbox does not cover.**
 
-- The network is open. A run can reach any host; the guards block the usual GitHub and
-  web tools, and the environment holds no git or GitHub login.
-- Unix sockets other than the SSH agent, tmux and launchd listeners are not denied, so
-  other apps' local services stay reachable.
-- The run can write `<config_dir>/.claude.json`, which Claude Code needs, and can read
-  the login's `teams/` and `tasks/` (the read guard still covers other runs' entries).
+- TCP is open. A run can reach any host and send what it can read (the task's code, its
+  own run). The guards block the usual GitHub and web tools, and the environment holds no
+  git or GitHub login.
+- Reads outside the home and the guarded roots are allowed: system files, `/private/tmp`
+  and the owner's per-user temp folder under `/private/var/folders`.
+- Runs are not hermetic: the owner's setup entries (settings, `CLAUDE.md`, skills,
+  commands, agents, hooks) load in every run, and an owner hook that reads files outside
+  them fails.
 - The run can write its own `events.jsonl` and transcripts, so it can forge its own
   record. It cannot write another run's, the round dir or the harness's files.
-- Folder names above the working dir can be listed.
+- Folder names on the way to the paths it may read can be listed.
 - `sandbox-exec` is deprecated by Apple. It works on current macOS; if it goes, runs
   refuse to start rather than run without it.
 - Keychain mode, when opted in, exposes every Keychain item the user can read.
@@ -626,7 +684,10 @@ One start, in order:
    round, or plans a new one. When every round of the set has finished, it runs nothing;
    pass `--round <new id>` to run the set again. `--round <id>` resumes that round, or
    plans a new round with that id.
-3. **Tidy up.** A run that a dead loop left `running` is closed (its tmux server is
+3. **Tidy up.** First, every held run (processes that outlived its finish) is tried
+   again: if none of its processes is left, its run dir gets its final status and its
+   checkout, config copy and profile go; otherwise it stays held. Then a run that a dead
+   loop left `running` is closed (its tmux server is
    killed, every process under its sandbox profile is killed and confirmed gone, and its
    gh config dir is deleted; the profile goes only once nothing of the run is left) and
    runs again under a new run id. A pending run whose login may no longer see

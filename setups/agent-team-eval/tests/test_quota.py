@@ -106,7 +106,8 @@ def stub_claude(tmp_path, lines, *, exit_code=0):
     script.write_text(
         "#!/usr/bin/env python3\nimport json, os, sys\n"
         f"json.dump({{'argv': sys.argv[1:], 'config_dir': os.environ.get('CLAUDE_CONFIG_DIR'),"
-        f" 'claudecode': os.environ.get('CLAUDECODE')}}, open({str(seen)!r}, 'w'))\n"
+        f" 'claudecode': os.environ.get('CLAUDECODE'), 'cwd': os.path.realpath(os.getcwd()),"
+        f" 'token': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')}}, open({str(seen)!r}, 'w'))\n"
         f"print({body!r})\nsys.exit({exit_code})\n"
     )
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
@@ -136,6 +137,43 @@ def test_the_probe_reads_both_windows_from_the_rate_limit_event(write_config, tm
     assert "--verbose" in call["argv"]
     assert call["config_dir"] == str(tmp_path / "cfg-personal")
     assert call["claudecode"] is None
+
+
+def test_the_probe_works_in_a_harness_only_folder_no_run_can_write(write_config, tmp_path):
+    claude, seen = stub_claude(tmp_path, STREAM)
+    config = probe_config(write_config, tmp_path, claude)
+
+    quota.claude_probe(config)(config.logins["personal"])
+
+    cwd = Path(json.loads(seen.read_text())["cwd"])
+    assert cwd.parent == (config.data_dir / "harness-cwd").resolve()
+    assert not cwd.exists()
+
+
+def test_a_token_file_login_s_probe_logs_in_with_its_token_not_the_harness_s(write_config, tmp_path, monkeypatch):
+    """A setup-token login has no Keychain item: the probe must hand claude its token."""
+    claude, seen = stub_claude(tmp_path, STREAM)
+    token = tmp_path / "personal.token"
+    token.write_text("login-token-for-test\n")
+    token.chmod(0o600)
+    config = load_config(write_config(
+        f'claude_bin = "{claude}"\ndata_dir = "{{data_dir}}"\n\n[logins.personal]\n'
+        f'config_dir = "{tmp_path / "cfg-personal"}"\nclasses = ["public"]\ntoken_file = "{token}"\n'))
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "the-harness-s-own")
+
+    quota.claude_probe(config)(config.logins["personal"])
+
+    assert json.loads(seen.read_text())["token"] == "login-token-for-test"
+
+
+def test_a_keychain_login_s_probe_gets_no_token(write_config, tmp_path, monkeypatch):
+    claude, seen = stub_claude(tmp_path, STREAM)
+    config = probe_config(write_config, tmp_path, claude)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "the-harness-s-own")
+
+    quota.claude_probe(config)(config.logins["personal"])
+
+    assert json.loads(seen.read_text())["token"] is None
 
 
 @pytest.mark.parametrize("lines, exit_code, message", [

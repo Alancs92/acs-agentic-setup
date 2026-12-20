@@ -29,14 +29,13 @@ new segment that starts at 0, and the night's use is the sum of (last - start).
 from __future__ import annotations
 
 import math
-import os
 import subprocess
-import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
 
+from harness.claude_cli import harness_cwd, headless_env
 from harness.config import Config, Login, Quota
 from harness.jsonio import parse_jsonl
 from harness.launch import UNSET_ENV
@@ -88,9 +87,8 @@ def claude_probe(config: Config, *, timeout: float = 120) -> Probe:
             "--tools", "", "--strict-mcp-config", "--mcp-config", EMPTY_MCP,
             "--no-session-persistence",
         ]
-        env = {k: v for k, v in os.environ.items() if k not in UNSET_ENV}
-        env["CLAUDE_CONFIG_DIR"] = str(login.config_dir)
-        with tempfile.TemporaryDirectory(prefix="ate-quota-") as cwd:
+        env = headless_env(login, UNSET_ENV)
+        with harness_cwd(config.data_dir, "quota-") as cwd:
             try:
                 result = subprocess.run(command, capture_output=True, text=True, cwd=cwd, env=env,
                                         timeout=timeout, stdin=subprocess.DEVNULL)

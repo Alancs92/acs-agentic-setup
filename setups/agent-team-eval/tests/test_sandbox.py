@@ -7,9 +7,11 @@ The profile tests run anywhere. Tests marked `darwin` start real programs under
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -38,32 +40,34 @@ def real(path) -> str:
 
 @pytest.fixture
 def box(tmp_path):
-    """A home, a data dir with one run, a login config dir, a config file and a claude_bin."""
+    """A home, a data dir with one run, the login's real config dir and the run's copy of it,
+    a config file and a claude_bin."""
     home = tmp_path / "home"
     data = tmp_path / "data"
-    cfg = home / ".claude-login"
+    login = home / ".claude-login"
+    cfg = data / "run-config" / "r-1"
     run_dir, checkout = data / "runs" / "r-1", data / "checkouts" / "r-1"
-    for d in (run_dir, checkout, cfg / "projects", data / "rounds" / "x", data / "quota-snapshots", home / ".config" / "agent-team-eval", home / "bin"):
+    for d in (run_dir, checkout, cfg / "projects", login / "projects", data / "rounds" / "x", data / "quota-snapshots",
+              home / ".config" / "agent-team-eval", home / "bin"):
         d.mkdir(parents=True)
     config_file = home / ".config" / "agent-team-eval" / "config.toml"
     config_file.write_text("")
     claude_bin = home / "bin" / "claude"
     claude_bin.write_text("#!/bin/sh\n")
     claude_bin.chmod(0o755)
-    tmpdir = tmp_path / "var-folders-tmp"
-    tmpdir.mkdir()
 
     def make(**changes):
         fields = dict(
-            home=home, run_dir=run_dir, checkout=checkout, config_dir=cfg,
+            home=home, run_dir=run_dir, checkout=checkout, config_dir=cfg, login_config_dir=login,
             project_dir=cfg / "projects" / "-slug-r-1", data_dir=data, config_file=config_file,
-            claude_bin=claude_bin, guarded=(home / "repos", data, cfg / "projects", cfg / "history.jsonl"),
-            snapshots=data / "quota-snapshots" / "r-1.jsonl", tmpdir=None, ssh_auth_sock=None,
+            claude_bin=claude_bin, guarded=(home / "repos", data, login / "projects", login / "history.jsonl"),
+            snapshots=data / "quota-snapshots" / "r-1.jsonl", ssh_auth_sock=None,
         )
         fields.update(changes)
         return SandboxPaths(**fields)
 
     make.home, make.data, make.cfg, make.run_dir, make.checkout = home, data, cfg, run_dir, checkout
+    make.login = login
     make.config_file, make.claude_bin, make.tmp = config_file, claude_bin, tmp_path
     return make
 
@@ -90,28 +94,20 @@ def test_writes_are_denied_then_allowed_then_denied_again_in_that_order(box):
 
 
 def test_the_write_allow_names_every_place_the_run_may_write(box):
-    p = box(tmpdir="/private/var/folders/ab/cdef/T/", ssh_auth_sock=None)
+    p = box(ssh_auth_sock=None)
     allow = block(profile_text(p), "(allow file-write*\n")
 
     for path in (box.run_dir, box.checkout, p.project_dir):
         assert f'(subpath "{real(path)}")' in allow, path
     assert f'(literal "{real(p.snapshots)}")' in allow
     assert f'(literal "{real(p.snapshots)}.last")' in allow
-    cfg = real(box.cfg)
-    for name in CLAUDE_CODE_WRITES:
-        assert f'(subpath "{cfg}/{name}")' in allow, name
-    assert "\\.claude\\.json\")" in allow  # .claude.json, its backups and temp files
-    assert '(subpath "/private/tmp")' in allow
-    assert '(subpath "/private/var/folders/ab/cdef/T")' in allow
-    assert '(subpath "/dev")' in allow
-    assert f'(subpath "{cfg}")' not in allow  # never the whole config dir
+    assert f'(subpath "{real(box.cfg)}")' in allow  # the run's whole config copy
+    assert str(real(box.login)) not in allow  # never the login's real config dir
+    assert f'(subpath "{real(tempfile.gettempdir())}")' not in allow  # never the harness's $TMPDIR
+    assert '(subpath "/dev")' not in allow  # never the owner's other terminals
+    for dev in ('(literal "/dev/null")', '(literal "/dev/tty")', '(subpath "/dev/fd")', '(literal "/dev/dtracehelper")'):
+        assert dev in allow, dev
     assert "settings.json" not in allow
-
-
-def test_only_a_tmpdir_folder_under_private_var_folders_is_allowed(box):
-    for tmpdir in ("/Users/someone", "/private/var/folders", "/private/var/folders/ab"):
-        allow = block(profile_text(box(tmpdir=tmpdir)), "(allow file-write*\n")
-        assert f'(subpath "{tmpdir}")' not in allow, tmpdir
 
 
 def test_the_second_write_deny_names_the_login_settings_the_config_claude_bin_and_the_data_dir(box, tmp_path):
@@ -140,17 +136,90 @@ def test_reads_deny_the_guarded_roots_then_allow_the_runs_own_paths_then_deny_th
     allow = block(text, "(allow file-read* file-read-data\n")
     secrets = block(text, "(deny file-read* file-read-data file-write*\n")
     assert text.index(deny_guarded) < text.index(allow) < text.index(secrets)
-    for root in (box.home / "repos", box.data, box.cfg / "projects", box.cfg / "history.jsonl"):
+    for root in (box.home / "repos", box.data, box.login / "projects", box.login / "history.jsonl"):
         assert f'(subpath "{real(root)}")' in deny_guarded, root
-    for own in (box.run_dir, box.checkout, box.cfg / "projects" / "-slug-r-1", box.cfg / "teams", box.cfg / "tasks", Path("/opt/hooks")):
+    for own in (box.run_dir, box.checkout, box.cfg / "projects" / "-slug-r-1", box.cfg, box.login / "skills", Path("/opt/hooks")):
         assert f'(subpath "{real(own)}")' in allow, own
-    assert f'(literal "{real(box.claude_bin)}")' in allow  # the run must be able to start claude
-    assert f'(literal "{real(box.data)}/checkouts")' in allow  # getcwd() lists the folders above the checkout
+    for state in sandbox.LOGIN_STATE:  # the login's real dir is read-only, and its state not even that
+        assert f'(subpath "{real(box.login)}/{state}")' in secrets, state
+    assert f'(subpath "{real(box.claude_bin.parent)}")' in allow  # the run must be able to start claude
+    ancestors = block(text, "(allow file-read-metadata file-read-data\n")
+    assert f'(literal "{real(box.data)}/checkouts")' in ancestors  # getcwd() lists the folders above the checkout
     home = real(box.home)
     for name in SECRET_PATHS:
         assert f'(subpath "{home}/{name}")' in secrets, name
     for name in (".ssh", ".gnupg", ".config/gh", ".git-credentials", ".netrc", ".aws", ".docker/config.json"):
         assert name in SECRET_PATHS
+
+
+def test_the_whole_home_is_unreadable_then_only_the_run_s_needs_are_allowed_back(box, tmp_path):
+    versions = box.home / ".local" / "share" / "claude" / "versions"
+    versions.mkdir(parents=True)
+    (versions / "9.9.9").write_text("#!/bin/sh\n")
+    link = box.home / ".local" / "bin" / "claude"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(versions / "9.9.9")
+    text = profile_text(box(claude_bin=link, readable=(Path("/opt/hooks"),)))
+    home = real(box.home)
+
+    deny_home = block(text, "(deny file-read* file-read-data\n")
+    assert f'(subpath "{home}")' in deny_home
+    allow = block(text, "(allow file-read* file-read-data\n")
+    assert text.index(deny_home) < text.index(allow)
+    for path in (box.run_dir, box.checkout, box.cfg, box.login / "skills", versions, Path("/opt/hooks")):
+        assert f'(subpath "{real(path)}")' in allow, path  # claude's install folder, not the whole home
+    assert f'(literal "{os.path.join(real(link.parent), link.name)}")' in allow  # the link claude_bin names
+    assert f'(subpath "{home}")' not in allow
+    # getcwd() and path lookups stat the folders on the way: their names, never their files.
+    ancestors = block(text, "(allow file-read-metadata file-read-data\n")
+    for folder in (box.home, box.home / ".local", box.home / ".local" / "share"):
+        assert f'(literal "{real(folder)}")' in ancestors, folder
+    assert text.index(allow) < text.index(ancestors) < text.index("(deny file-read* file-read-data file-write*\n")
+
+
+def test_only_the_setup_of_the_claude_dirs_is_readable_by_allowlist(box):
+    """A login's hooks and skills often live in ~/.claude, beside private state (transcripts,
+    history, memory, downloads...). Only named setup entries are allowed, never the dir."""
+    allow = block(profile_text(box()), "(allow file-read* file-read-data\n")
+
+    for setup in (box.home / ".claude", box.login):
+        assert f'(subpath "{real(setup)}")' not in allow, setup
+        for name in sandbox.SETUP_ENTRIES:
+            assert f'(subpath "{real(setup)}/{name}")' in allow, (setup, name)
+    for private in ("projects", "history.jsonl", "file-history", "paste-cache", "memory", "backups", "debug", "downloads"):
+        assert private not in sandbox.SETUP_ENTRIES
+        assert f'/.claude/{private}"' not in allow
+
+
+def test_a_skill_linked_from_elsewhere_is_readable_but_a_link_to_the_home_or_a_guarded_root_is_not(box):
+    """Skills are often links to a shared folder (~/.agents/skills/x). The link's target is the
+    skill, so it is allowed; a link that would open the home, a folder above it or a guarded
+    root is not followed."""
+    shared = box.home / ".agents" / "skills" / "x"
+    shared.mkdir(parents=True)
+    skills = box.home / ".claude" / "skills"
+    skills.mkdir(parents=True)
+    (skills / "x").symlink_to(shared)
+    (skills / "all").symlink_to(box.home)
+    (skills / "up").symlink_to(box.home.parent)
+    (skills / "repos").symlink_to(box.home / "repos")
+    allow = block(profile_text(box()), "(allow file-read* file-read-data\n")
+
+    assert f'(subpath "{real(shared)}")' in allow
+    for opened in (box.home, box.home.parent, box.home / "repos"):
+        assert f'(subpath "{real(opened)}")' not in allow, opened
+
+
+def test_shared_temp_folders_are_not_writable_and_claude_s_own_temp_files_go_to_the_run(box):
+    allow = block(profile_text(box()), "(allow file-write*\n")
+
+    assert "/private/tmp" not in allow
+
+
+def test_dns_still_resolves_through_mdnsresponder(box):
+    allow = block(profile_text(box()), "(allow network-outbound\n")
+
+    assert '(remote unix-socket (path-literal "/private/var/run/mDNSResponder"))' in allow
 
 
 def test_the_ssh_agent_socket_is_denied_as_a_file_and_as_a_socket(box):
@@ -169,6 +238,34 @@ def test_a_tmux_server_under_tmux_tmpdir_is_denied_too(box, tmp_path):
     assert f'(remote unix-socket (path-regex #"^{sandbox._regex(real(tmp_path / "sock.dir"))}/tmux-[0-9]+/"))' in text
 
 
+def test_the_tmux_socket_dirs_cannot_be_written(box, tmp_path):
+    deny = block(profile_text(box(tmux_tmpdir=str(tmp_path / "sock.dir"))), "(deny file-write*\n")
+
+    assert '(regex #"^/private/tmp/tmux-[0-9]+(/|$)")' in deny
+    assert f'(regex #"^{sandbox._regex(real(tmp_path / "sock.dir"))}/tmux-[0-9]+(/|$)")' in deny
+
+
+@darwin
+def test_the_run_cannot_remove_a_tmux_socket(box):
+    root = Path(tempfile.mkdtemp(prefix="ate-tm-", dir="/private/tmp"))
+    try:
+        sockets = root / f"tmux-{os.getuid()}"
+        sockets.mkdir()
+        (sockets / "ate").write_text("")
+        (root / "other").write_text("")
+        profile = box.tmp / "profiles" / "r-1.sb"
+        write_profile(profile, profile_text(box(marker=profile, tmux_tmpdir=str(root))))
+
+        result = run_boxed(profile, "/bin/rm", "-f", str(sockets / "ate"))
+        control = run_boxed(profile, "/bin/rm", "-f", str(root / "other"))
+
+        assert result.returncode != 0
+        assert (sockets / "ate").exists()
+        assert control.returncode != 0 and (root / "other").exists()  # nothing in /private/tmp is the run's
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_the_keychain_and_its_tools_are_denied_unless_the_login_opts_in(box):
     denied = profile_text(box(keychain=False))
     allowed = profile_text(box(keychain=True))
@@ -177,9 +274,13 @@ def test_the_keychain_and_its_tools_are_denied_unless_the_login_opts_in(box):
     assert keychains in block(denied, "(deny file-read* file-read-data file-write*\n")
     assert '(global-name "com.apple.SecurityServer")' in block(denied, "(deny mach-lookup\n")
     assert "/usr/bin/security" in block(denied, "(deny process-exec\n")
-    assert keychains not in allowed
+    assert keychains not in block(allowed, "(deny file-read* file-read-data file-write*\n")
     assert "(deny mach-lookup" not in allowed
     assert "/usr/bin/security" not in allowed
+    # The home is unreadable by default, so an opted-in login gets the Keychain files back
+    # (seen in the login check: claude stats ~/Library/Keychains/login.keychain-db).
+    assert keychains in block(allowed, "(allow file-read* file-read-data\n")
+    assert keychains not in block(denied, "(allow file-read* file-read-data\n")
 
 
 def test_the_keychain_is_denied_by_default(box):
@@ -191,6 +292,15 @@ def test_the_token_file_is_never_readable_by_the_run(box, tmp_path):
     text = profile_text(box(token_file=token))
 
     assert f'(literal "{real(token)}")' in block(text, "(deny file-read* file-read-data file-write*\n")
+
+
+def test_every_other_secret_file_is_denied_too(box, tmp_path):
+    others = (tmp_path / "a.token", tmp_path / "b.token")
+    text = profile_text(box(token_file=tmp_path / "own.token", secrets=others))
+
+    secrets = block(text, "(deny file-read* file-read-data file-write*\n")
+    for path in (tmp_path / "own.token", *others):
+        assert f'(literal "{real(path)}")' in secrets, path
 
 
 def test_the_profile_denies_its_own_file_so_the_finish_can_tell_the_run_s_processes(box, tmp_path):
@@ -208,6 +318,14 @@ def test_git_s_keychain_helper_and_the_ways_to_reach_other_apps_cannot_be_starte
     assert "git-credential-osxkeychain" in execs
     assert "/usr/bin/osascript" in execs and "/usr/bin/open" in execs
     assert "(deny appleevent-send)" in text
+
+
+def test_signals_reach_only_the_run_s_own_processes(box):
+    text = profile_text(box())
+
+    deny = text.index("(deny signal)\n")
+    allow = text.index("(allow signal (target same-sandbox))\n")
+    assert deny < allow
 
 
 def test_every_path_is_written_as_its_real_path(box, tmp_path):
@@ -386,6 +504,32 @@ def test_an_input_that_is_a_link_into_the_run_area_is_refused(tmp_path):
     assert "link into" in problem
 
 
+def test_an_input_that_is_a_plain_file_inside_the_run_area_is_refused(tmp_path):
+    area = tmp_path / "tmp-area"
+    area.mkdir()
+    claude = area / "claude"
+    claude.write_text("")
+    claude.chmod(0o755)
+
+    [problem] = check_harness_inputs([claude], run_area=[area])
+
+    assert "inside" in problem and "a run can write" in problem
+
+
+def test_an_input_whose_link_chain_passes_through_the_run_area_is_refused(tmp_path):
+    area, safe = tmp_path / "area", tmp_path / "safe"
+    area.mkdir()
+    safe.mkdir()
+    (safe / "claude").write_text("")
+    (area / "hop").symlink_to(safe / "claude")  # a run could repoint this hop
+    link = tmp_path / "claude"
+    link.symlink_to(area / "hop")
+
+    [problem] = check_harness_inputs([link], run_area=[area])
+
+    assert str(area / "hop") in problem
+
+
 def test_an_input_owned_by_someone_else_is_refused(tmp_path):
     f = tmp_path / "config.toml"
     f.write_text("")
@@ -411,10 +555,30 @@ def test_a_token_file_others_can_read_is_refused(tmp_path):
 # Real sandbox: no model call.
 
 
-def run_boxed(profile: Path, *argv: str, env=None, **kw) -> subprocess.CompletedProcess:
+def run_boxed(profile: Path, *argv: str, env=None, cwd="/", **kw) -> subprocess.CompletedProcess:
     return subprocess.run([sandbox.SANDBOX_EXEC, "-f", str(profile), *argv], capture_output=True, text=True,
                           env=env or {"PATH": "/usr/bin:/bin:/opt/homebrew/bin", "HOME": "/nonexistent"}, timeout=30,
-                          cwd="/", **kw)
+                          cwd=cwd, **kw)
+
+
+def listening_socket(folder: Path, name: str):
+    """A unix socket server in `folder`, bound by a relative name (tmp paths exceed sun_path)."""
+    import socket
+
+    folder.mkdir(parents=True, exist_ok=True)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    here = os.getcwd()
+    os.chdir(folder)
+    try:
+        server.bind(name)
+    finally:
+        os.chdir(here)
+    server.listen(4)
+    return server
+
+
+CONNECT = ("/usr/bin/perl -MIO::Socket::UNIX -e 'exit(IO::Socket::UNIX->new(Peer => shift) ? 0 : 1)' \"$1\" 2>/dev/null; "
+           'echo "rc=$?"')
 
 
 @pytest.fixture
@@ -437,12 +601,83 @@ def test_a_planted_secret_in_the_home_cannot_be_read(box, boxed):
     assert run_boxed(boxed, "/bin/ls", str(box.home / ".ssh")).returncode != 0
 
 
+PLANTED_STORES = (
+    ".config/gcloud/application_default_credentials.json", ".config/gcloud/credentials.db", ".npmrc", ".pypirc",
+    ".kube/config", ".docker/contexts/meta/x/meta.json", ".docker/config.json", ".config/op/config", ".azure/token",
+    ".zsh_history", ".bash_history", ".claude.json", ".someapp/token", "Documents/notes.txt",
+)
+
+
+@darwin
+def test_no_credential_store_or_other_file_in_the_home_can_be_read(box):
+    for name in PLANTED_STORES:
+        (box.home / name).parent.mkdir(parents=True, exist_ok=True)
+        (box.home / name).write_text("PLANTED-SECRET\n")
+    profile = box.tmp / "profiles" / "r-1.sb"
+    write_profile(profile, profile_text(box(marker=profile)))
+
+    for name in PLANTED_STORES:
+        result = run_boxed(profile, "/bin/cat", str(box.home / name))
+        assert result.returncode != 0 and "PLANTED-SECRET" not in result.stdout, name
+    copied = run_boxed(profile, "/bin/sh", "-c", 'cp -R "$1" "$2"/stolen', "sh", str(box.home), str(box.run_dir))
+    assert "PLANTED-SECRET" not in "".join(p.read_text(errors="replace") for p in box.run_dir.rglob("*") if p.is_file()), copied
+
+
+@darwin
+def test_the_default_claude_dir_s_sessions_are_unreadable_but_its_skills_are_not(box):
+    default = box.home / ".claude"
+    for name, text in (("projects/-work-repo/s.jsonl", "PLANTED-SECRET\n"), ("history.jsonl", "PLANTED-SECRET\n"),
+                       ("memory/notes.md", "PLANTED-SECRET\n"), ("skills/s/SKILL.md", "skill\n")):
+        (default / name).parent.mkdir(parents=True, exist_ok=True)
+        (default / name).write_text(text)
+    profile = box.tmp / "profiles" / "r-1.sb"
+    write_profile(profile, profile_text(box(marker=profile)))
+
+    for name in ("projects/-work-repo/s.jsonl", "history.jsonl", "memory/notes.md"):
+        result = run_boxed(profile, "/bin/cat", str(default / name))
+        assert result.returncode != 0 and "PLANTED" not in result.stdout, name
+    assert run_boxed(profile, "/bin/cat", str(default / "skills" / "s" / "SKILL.md")).stdout == "skill\n"
+
+
+@darwin
+def test_the_run_s_own_places_and_claude_bin_stay_usable(box):
+    (box.run_dir / "brief.md").write_text("hello\n")
+    (box.cfg / "CLAUDE.md").write_text("setup\n")
+    profile = box.tmp / "profiles" / "r-1.sb"
+    write_profile(profile, profile_text(box(marker=profile)))
+
+    assert run_boxed(profile, "/bin/cat", str(box.run_dir / "brief.md")).stdout == "hello\n"
+    assert run_boxed(profile, "/bin/cat", str(box.cfg / "CLAUDE.md")).stdout == "setup\n"
+    assert run_boxed(profile, str(box.claude_bin)).returncode == 0  # claude_bin lives in the home
+
+
+REAL_CLAUDE = Path.home() / ".local" / "bin" / "claude"
+
+
+@darwin
+@pytest.mark.skipif(not REAL_CLAUDE.exists(), reason="no claude installed at ~/.local/bin/claude")
+def test_the_real_claude_starts_under_the_profile(box):
+    """No model call: `claude --version` only, with the real home and claude, a fake config dir."""
+    home = Path.home()
+    profile = box.tmp / "profiles" / "r-1.sb"
+    write_profile(profile, profile_text(box(home=home, claude_bin=REAL_CLAUDE, marker=profile,
+                                            guarded=(home / "repos", box.data))))
+
+    result = run_boxed(profile, str(REAL_CLAUDE), "--version",
+                       env={"PATH": "/usr/bin:/bin", "HOME": str(home), "CLAUDE_CONFIG_DIR": str(box.cfg),
+                            "DISABLE_AUTOUPDATER": "1", "TMPDIR": str(box.run_dir)}, cwd=str(box.checkout))
+
+    assert result.returncode == 0, result.stderr[-500:]
+    assert "Claude Code" in result.stdout
+
+
 @darwin
 def test_writes_land_only_in_the_allowed_paths(box, boxed):
     allowed = [box.run_dir / "a.txt", box.checkout / "b.txt", box.cfg / "projects" / "-slug-r-1" / "c.jsonl",
-               box.data / "quota-snapshots" / "r-1.jsonl", Path("/private/tmp") / f"ate-test-{os.getpid()}.txt"]
+               box.data / "quota-snapshots" / "r-1.jsonl", box.run_dir / "tmp" / "t.txt"]
     denied = [box.data / "rounds" / "x" / "judgements.json", box.data / "runs" / "r-2.txt", box.config_file,
-              box.claude_bin, box.cfg / "settings.json", box.home / "elsewhere.txt", box.data / "forged.json"]
+              box.claude_bin, box.cfg / "settings.json", box.home / "elsewhere.txt", box.data / "forged.json",
+              Path("/private/tmp") / f"ate-test-{os.getpid()}.txt"]
     try:
         for path in allowed:
             result = run_boxed(boxed, "/bin/sh", "-c", 'mkdir -p "$(dirname "$1")" && echo x > "$1"', "sh", str(path))
@@ -457,15 +692,103 @@ def test_writes_land_only_in_the_allowed_paths(box, boxed):
         (Path("/private/tmp") / f"ate-test-{os.getpid()}.txt").unlink(missing_ok=True)
 
 
+def _osxkeychain_helper() -> Path | None:
+    try:
+        exec_path = subprocess.run(["git", "--exec-path"], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    helper = Path(exec_path) / "git-credential-osxkeychain"
+    return helper if helper.is_file() else None
+
+
 @darwin
-def test_git_s_keychain_helper_hands_out_nothing(box, boxed):
-    env = {"PATH": "/usr/bin:/bin:/opt/homebrew/bin", "HOME": str(box.home), "GIT_TERMINAL_PROMPT": "0"}
+def test_the_run_writes_its_config_copy_never_the_login_s_real_config_dir(box, boxed):
+    (box.login / ".claude.json").write_text("{}")
+    (box.login / "skills").mkdir()
+    (box.cfg / "skills").symlink_to(box.login / "skills")  # as make_config_copy links the owner's setup
+    write = 'echo x > "$1"'
 
-    result = run_boxed(boxed, "git", "credential-osxkeychain", "get", env=env,
-                       input="protocol=https\nhost=example.invalid\n\n")
+    assert run_boxed(boxed, "/bin/sh", "-c", write, "sh", str(box.cfg / ".claude.json")).returncode == 0
+    for path in (box.login / ".claude.json", box.login / ".claude.json.tmp.1", box.login / "settings.json",
+                 box.login / "mcp-anything.json", box.cfg / "skills" / "planted.md"):
+        before = path.read_text() if path.exists() else None
+        assert run_boxed(boxed, "/bin/sh", "-c", write, "sh", str(path)).returncode != 0, path
+        assert (path.read_text() if path.exists() else None) == before, path
 
-    assert result.stdout == ""
-    assert result.returncode != 0
+
+@darwin
+@pytest.mark.parametrize("denied", [True, False])
+def test_git_s_keychain_helper_cannot_even_start(box, monkeypatch, denied):
+    """The exec itself must fail (126, not permitted): an empty answer alone proves nothing,
+    since the helper finds no item for a made-up host anyway. The second case drops the deny
+    to show the check can tell the two apart."""
+    helper = _osxkeychain_helper()
+    if helper is None:
+        pytest.skip("git has no osxkeychain helper here")
+    if not denied:
+        monkeypatch.setattr(sandbox, "DENIED_PROGRAMS", ())
+    profile = box.tmp / "profiles" / "r-1.sb"
+    write_profile(profile, profile_text(box(marker=profile)))
+
+    # stdin is /dev/null: the helper is never asked for a real item.
+    result = run_boxed(profile, "/bin/sh", "-c", '"$1" get </dev/null >/dev/null 2>&1; echo "rc=$?"', "sh", str(helper),
+                       env={"PATH": "/usr/bin:/bin", "HOME": str(box.home)})
+
+    assert ("rc=126" in result.stdout) is denied, result
+
+
+@darwin
+@pytest.mark.parametrize("where", ["docker", "outside"])
+def test_unix_sockets_outside_the_run_cannot_be_reached(box, boxed, where):
+    folder = box.home / ".docker" / "run" if where == "docker" else box.tmp / "elsewhere"
+    name = "docker.sock" if where == "docker" else "service.sock"
+    server = listening_socket(folder, name)
+    try:
+        control = subprocess.run(["/bin/sh", "-c", CONNECT, "sh", name], cwd=folder, capture_output=True, text=True, timeout=30)
+        assert "rc=0" in control.stdout  # reachable without the sandbox
+
+        result = run_boxed(boxed, "/bin/sh", "-c", CONNECT, "sh", name, cwd=folder)
+
+        assert "rc=0" not in result.stdout, result
+    finally:
+        server.close()
+
+
+def test_unix_socket_connects_are_denied_by_default_then_allowed_only_in_the_run_s_own_places(box):
+    text = profile_text(box())
+
+    deny = text.index("(deny network-outbound (remote unix-socket))\n")
+    allow = block(text, "(allow network-outbound\n")
+    assert deny < text.index(allow)
+    for own in (box.run_dir, box.checkout):
+        assert f'(remote unix-socket (path-regex #"^{sandbox._regex(real(own))}/"))' in allow
+    assert str(box.home) not in allow
+
+
+@darwin
+def test_the_run_can_write_dev_null_but_not_another_terminal(box, boxed):
+    result = run_boxed(boxed, "/bin/sh", "-c", 'echo x > /dev/null && echo null-ok; for t in /dev/ttys*; do '
+                       '[ -O "$t" ] && { (: > "$t") 2>/dev/null && echo "wrote $t"; }; done; true')
+
+    assert "null-ok" in result.stdout, result
+    assert "wrote" not in result.stdout
+
+
+@darwin
+def test_the_run_cannot_signal_a_process_outside_its_sandbox(box, boxed):
+    bystander = subprocess.Popen(["/bin/sleep", "300"])  # this test's own process, outside the profile
+    try:
+        # SIGCONT: harmless if it got through. The run may still signal its own children.
+        result = run_boxed(boxed, "/bin/sh", "-c", 'kill -CONT "$1"; echo "outside=$?"; /bin/sleep 30 & kill $!; echo "own=$?"',
+                           "sh", str(bystander.pid))
+
+        assert "outside=1" in result.stdout, result
+        assert "Operation not permitted" in result.stderr
+        assert "own=0" in result.stdout
+        assert bystander.poll() is None
+    finally:
+        bystander.kill()
+        bystander.wait()
 
 
 @darwin

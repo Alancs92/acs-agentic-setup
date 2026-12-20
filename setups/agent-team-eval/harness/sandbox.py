@@ -83,6 +83,10 @@ SECRET_PATHS = (
 )
 """Credential stores under the home dir no run may read."""
 
+HOME_READABLE = (".CFUserTextEncoding",)
+"""Files in the home the run may read: macOS's text-encoding preference, which CoreFoundation
+reads in every process. Everything else in the home is denied unless the run needs it."""
+
 KEYCHAINS = "Library/Keychains"
 SECURITY_SERVICES = ("com.apple.SecurityServer", "com.apple.securityd")
 SECURITY_TOOL = r"^/usr/bin/security$"
@@ -92,17 +96,32 @@ CLAUDE_CODE_WRITES = (
     "tasks", "teams", "debug", "statsig", "telemetry", "cache", "paste-cache", "backups", "ide",
     "history.jsonl", ".last-cleanup",
 )
-"""What Claude Code itself writes in the login's config dir during a session (besides
-.claude.json and its backups and temp files, and the run's own projects/<slug>/)."""
+"""What Claude Code itself writes in a config dir during a session (besides .claude.json,
+its backups and temp files, and projects/)."""
+
+LOGIN_STATE = (".claude.json", ".credentials.json", "projects", *CLAUDE_CODE_WRITES)
+"""A login's own state: never linked into a run's config copy (harness/launch.py), and never
+readable or writable in the login's real config dir, even if a setup entry pointed into it."""
+
+SETUP_ENTRIES = ("CLAUDE.md", "settings.json", "skills", "commands", "agents", "hooks")
+"""An allowlist: the only entries of a login's config dir (and of ~/.claude) a run may read,
+so the owner's hooks, skills, commands and agents load. Everything else there (transcripts,
+history, memory, downloads, backups, debug logs) stays unreadable. Add an entry only when a
+kernel denial shows a run needs it."""
+
+MDNS_SOCKET = "/private/var/run/mDNSResponder"
+"""The system's DNS resolver: claude cannot reach its API without it."""
 
 CONFIG_PROTECTED = ("settings.json", "settings.local.json")
-"""The login's own settings: never writable by a run, even if CLAUDE_CODE_WRITES grows."""
-
-TEAM_STATE = ("teams", "tasks")
+"""The settings in a run's config copy: never writable by the run."""
 
 DENIED_PROGRAMS = (r"/git-credential-osxkeychain$", r"^/usr/bin/osascript$", r"^/usr/bin/open$")
 """Programs no run may start: the Keychain helper git uses for HTTPS logins, and the two
 ways to hand a command to another app (which runs outside the sandbox)."""
+
+DEV_WRITES = ['(literal "/dev/null")', '(literal "/dev/tty")', '(subpath "/dev/fd")', '(literal "/dev/dtracehelper")']
+"""The devices a run may open for writing: never all of /dev, where the owner's other
+terminals (/dev/ttys*) are writable by the owner. The pane's own terminal is already open."""
 
 READ_ALL = "file-read*"
 READ_DATA = "file-read-data"
@@ -124,13 +143,13 @@ class SandboxPaths:
     run_dir: Path
     checkout: Path
     config_dir: Path
+    """The run's own throwaway copy of the login's config dir (CLAUDE_CONFIG_DIR)."""
     project_dir: Path
     data_dir: Path
     config_file: Path
     claude_bin: Path
     guarded: tuple[Path, ...] = ()
     snapshots: Path | None = None
-    tmpdir: str | None = None
     ssh_auth_sock: str | None = None
     readable: tuple[Path, ...] = field(default=())
     """Read-only paths the run's own processes need inside guarded roots (the hooks, the Python
@@ -143,6 +162,10 @@ class SandboxPaths:
     """$TMUX_TMPDIR, if the harness sets one: tmux servers there are denied too."""
     marker: Path | None = None
     """The profile's own path: denied to the run, so `sandbox_check` can tell the run's processes."""
+    secrets: tuple[Path, ...] = ()
+    """Every other secret file the harness knows of (each configured login's token_file)."""
+    login_config_dir: Path | None = None
+    """The login's real config dir: readable (the owner's setup), never writable, its state denied."""
 
 
 def real(path: str | Path) -> str:
@@ -175,15 +198,12 @@ def _rule(action: str, operation: str, filters: Iterable[str], comment: str) -> 
     return [f";; {comment}", f"({action} {operation}", *(f"  {f}" for f in filters), ")"]
 
 
-def temp_dirs(tmpdir: str | None) -> list[str]:
-    """/private/tmp, and $TMPDIR when it is a folder under /private/var/folders (never the
-    whole of /private/var/folders, which holds other users' and apps' folders)."""
-    dirs = [TEMP_ROOT]
-    if tmpdir:
-        resolved = real(tmpdir)
-        if resolved.startswith(TEMP_PARENT + "/") and resolved.count("/") > TEMP_PARENT.count("/") + 1:
-            dirs.append(resolved)
-    return dirs
+def temp_dirs() -> list[str]:
+    """The shared temp folders a run may write: none. The run's $TMPDIR and Claude Code's own
+    temp folder (CLAUDE_CODE_TMPDIR) are <run dir>/tmp. Neither /private/tmp (tmux sockets,
+    other users of the machine's files) nor the harness's $TMPDIR (the judge's and the probe's
+    working dirs) is writable, so nothing can be planted there."""
+    return []
 
 
 def _own_files(p: SandboxPaths) -> list[str]:
@@ -195,13 +215,11 @@ def _own_files(p: SandboxPaths) -> list[str]:
 
 def write_allowed(p: SandboxPaths) -> list[str]:
     """The filters of the write allow rule, in the profile's order."""
-    cfg = real(p.config_dir)
     filters = _own_files(p)
     filters.insert(2, subpath(real(p.project_dir)))
-    filters.append(f'(regex #"^{_regex(cfg)}/\\.claude\\.json")')  # .claude.json, its backups and temp files
-    filters += [subpath(f"{cfg}/{name}") for name in CLAUDE_CODE_WRITES]
-    filters += [subpath(d) for d in temp_dirs(p.tmpdir)]
-    filters.append(subpath("/dev"))
+    filters.append(subpath(real(p.config_dir)))  # the run's config copy, never the login's real dir
+    filters += [subpath(d) for d in temp_dirs()]
+    filters += DEV_WRITES
     return filters
 
 
@@ -211,14 +229,25 @@ def claude_bin_paths(claude_bin: Path) -> list[str]:
     return list(dict.fromkeys([os.path.join(real(named.parent), named.name), real(named)]))
 
 
+def tmux_dirs(p: SandboxPaths) -> list[str]:
+    """The tmux socket folders of the user: /private/tmp/tmux-<uid>/ and $TMUX_TMPDIR/tmux-<uid>/."""
+    dirs = ['(regex #"^/private/tmp/tmux-[0-9]+(/|$)")']
+    if p.tmux_tmpdir:
+        _quote(real(p.tmux_tmpdir))  # refuses a path a profile cannot hold
+        dirs.append(f'(regex #"^{_regex(real(p.tmux_tmpdir))}/tmux-[0-9]+(/|$)")')
+    return dirs
+
+
 def write_denied_again(p: SandboxPaths) -> list[str]:
     """The filters of the second write deny: the harness's own inputs and the rest of the data dir."""
     cfg = real(p.config_dir)
     filters = [literal(f"{cfg}/{name}") for name in CONFIG_PROTECTED]
     filters.append(literal(real(p.config_file)))
     filters += [literal(path) for path in claude_bin_paths(p.claude_bin)]
+    filters += tmux_dirs(p)  # unlinking a server's socket would end the run's session or break the loop's
+    own = [*_own_files(p), subpath(real(p.config_dir))]
     filters.append("(require-all " + subpath(real(p.data_dir)) + " "
-                   + " ".join(f"(require-not {f})" for f in _own_files(p)) + ")")
+                   + " ".join(f"(require-not {f})" for f in own) + ")")
     return filters
 
 
@@ -226,43 +255,125 @@ def read_denied(p: SandboxPaths) -> list[str]:
     return [subpath(real(root)) for root in p.guarded]
 
 
-def cwd_ancestors(p: SandboxPaths) -> list[str]:
-    """The folders above the run dir and the checkout that lie in a guarded root. The run
-    may list them (names only): getcwd() reads each folder above the working dir."""
+def setup_dirs(p: SandboxPaths) -> list[Path]:
+    """The config dirs whose SETUP_ENTRIES the run reads but never writes: the login's real one
+    and the default ~/.claude, where a login's hooks and skills often live. Nothing else in
+    them is readable, and their state (LOGIN_STATE) is denied again on top."""
+    dirs = [Path(p.home) / ".claude"]
+    if p.login_config_dir is not None:
+        dirs.insert(0, Path(p.login_config_dir))
+    return list(dict.fromkeys(dirs))
+
+
+def linked_setup(p: SandboxPaths) -> list[str]:
+    """The real targets of links directly inside a setup entry (a skill that is a link to
+    ~/.agents/skills/x): that target is the skill. A target that is the home, a folder above
+    it, or inside a guarded root is not followed: it would open far more than a skill."""
+    home = real(p.home)
     guarded = [real(root) for root in p.guarded]
     found = []
-    for path in (real(p.checkout), real(p.run_dir)):
-        parent = os.path.dirname(path)
-        while parent != "/":
-            if any(parent == g or parent.startswith(g + "/") for g in guarded):
-                found.append(literal(parent))
-            parent = os.path.dirname(parent)
+    for setup in setup_dirs(p):
+        for name in SETUP_ENTRIES:
+            entry = Path(setup) / name
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            for link in sorted(entry.iterdir()):
+                if not link.is_symlink():
+                    continue
+                target = real(link)
+                if home == target or home.startswith(target.rstrip("/") + "/"):
+                    continue
+                if any(target == g or target.startswith(g + "/") for g in guarded):
+                    continue
+                found.append(target)
     return found
 
 
-def read_allowed(p: SandboxPaths) -> list[str]:
-    cfg = real(p.config_dir)
-    filters = _own_files(p)
-    filters.insert(2, subpath(real(p.project_dir)))
-    filters += [subpath(f"{cfg}/{name}") for name in TEAM_STATE]
-    filters += [literal(real(p.claude_bin))]
-    filters += [subpath(real(path)) for path in p.readable]
+def _readable(p: SandboxPaths) -> list[tuple[str, str]]:
+    """(kind, real path) of everything the run may read in the home or a guarded root."""
+    found = [("subpath", real(p.run_dir)), ("subpath", real(p.checkout)), ("subpath", real(p.project_dir)),
+             ("subpath", real(p.config_dir))]
+    if p.snapshots is not None:
+        found += [("literal", real(p.snapshots)), ("literal", real(p.snapshots) + ".last")]
+    found += [("subpath", f"{real(d)}/{name}") for d in setup_dirs(p) for name in SETUP_ENTRIES]
+    found += [("subpath", target) for target in linked_setup(p)]
+    named, target = claude_bin_paths(p.claude_bin)[0], real(p.claude_bin)
+    found += [("literal", named), ("subpath", os.path.dirname(target))]  # claude and its install folder
+    found += [("subpath", real(path)) for path in p.readable]
+    found += [("literal", f"{real(p.home)}/{name}") for name in HOME_READABLE]
+    if p.keychain:  # the opt-in: the login lives in the Keychain (unsafe; ADR 0003)
+        found.append(("subpath", f"{real(p.home)}/{KEYCHAINS}"))
     if p.marker is not None:
-        filters.append(literal(real(id_file(p.marker))))
-    return filters + cwd_ancestors(p)
+        found.append(("literal", real(id_file(p.marker))))
+    return list(dict.fromkeys(found))
+
+
+def read_allowed(p: SandboxPaths) -> list[str]:
+    return [f"({kind} {_quote(path)})" for kind, path in _readable(p)]
+
+
+def link_hops(path: str | Path, limit: int = 64) -> list[str]:
+    """Every link met while resolving `path`, component by component (the links themselves,
+    not their targets). Looking a path up needs the metadata of each: a venv's python links
+    to a uv python folder that is itself a link."""
+    hops: list[str] = []
+    current = "/"
+    queue = list(Path(os.path.abspath(os.path.expanduser(str(path)))).parts[1:])
+    while queue and len(hops) < limit:
+        name = queue.pop(0)
+        candidate = os.path.join(current, name)
+        if os.path.islink(candidate):
+            hops.append(candidate)
+            target = os.readlink(candidate)
+            if os.path.isabs(target):
+                current = "/"
+            queue = list(Path(target).parts[1 if os.path.isabs(target) else 0:]) + queue
+        else:
+            current = os.path.normpath(candidate)
+    return hops
+
+
+def ancestors(p: SandboxPaths) -> list[str]:
+    """The folders on the way to each readable path, and the links met on the way, that lie in
+    the home or a guarded root. The run may stat them and list the folders (names only):
+    getcwd() and every path lookup need that, never their files."""
+    roots = [real(p.home), *[real(root) for root in p.guarded]]
+
+    def inside(path: str) -> bool:
+        return any(path == r or path.startswith(r + "/") for r in roots)
+
+    paths = [path for _, path in _readable(p)]
+    for raw in (*p.readable, p.claude_bin):
+        paths += link_hops(raw)
+    found = [literal(real(p.home))]
+    for path in paths:
+        if os.path.islink(path) and inside(path):
+            found.append(literal(path))
+        parent = os.path.dirname(path)
+        while parent != "/":
+            if inside(parent):
+                found.append(literal(parent))
+            parent = os.path.dirname(parent)
+    return list(dict.fromkeys(found))
 
 
 def secret_filters(p: SandboxPaths) -> list[str]:
     home = real(p.home)
     filters = [subpath(f"{home}/{name}") for name in SECRET_PATHS]
-    if p.token_file is not None:
-        filters.append(literal(real(p.token_file)))
+    for secret in (p.token_file, *p.secrets):
+        if secret is not None:
+            filters.append(literal(real(secret)))
     if p.ssh_auth_sock:
         filters.append(literal(real(p.ssh_auth_sock)))
     if not p.keychain:
         filters.append(subpath(f"{home}/{KEYCHAINS}"))
     if p.marker is not None:
         filters.append(literal(real(p.marker)))
+    for setup in setup_dirs(p):
+        login = real(setup)
+        filters += [subpath(f"{login}/{name}") for name in LOGIN_STATE]
+        filters.append(f'(regex #"^{_regex(login)}/\\.claude\\.json")')  # its backups and temp files too
+    filters.append(literal(f"{real(p.home)}/.claude.json"))  # the default login's state, beside ~/.claude
     return filters
 
 
@@ -275,9 +386,13 @@ def profile_text(p: SandboxPaths) -> str:
     lines.append("")
     # A rule naming one operation (file-read-data) wins over a wildcard one (file-read*),
     # whatever their order, so each allow and deny below names the operations it overrides.
-    lines += _rule("deny", READ_DATA, read_denied(p), "reads: the contents of the guarded roots (other runs, repos, known answers, past sessions)")
+    lines += _rule("deny", f"{READ_ALL} {READ_DATA}", [subpath(real(p.home))],
+                   "reads: nothing in the home (every credential store, history and the owner's files), then what the run needs")
+    lines += _rule("deny", READ_DATA, read_denied(p), "the contents of the guarded roots (other runs, repos, known answers, past sessions)")
     lines += _rule("allow", f"{READ_ALL} {READ_DATA}", read_allowed(p),
-                   "this run's own paths, claude, the hooks and their Python, agent-team state, the folders above the working dir")
+                   "this run's own paths, its config copy, the login's setup (read-only), claude and its install folder, the hooks and their Python")
+    lines += _rule("allow", f"file-read-metadata {READ_DATA}", ancestors(p),
+                   "the folders on the way to those: their names, never their files")
     lines += _rule("deny", f"{READ_ALL} {READ_DATA} file-write*", secret_filters(p),
                    "credential stores, the token file, the SSH agent and this profile: never, whatever is allowed above")
     lines.append("")
@@ -288,6 +403,16 @@ def profile_text(p: SandboxPaths) -> str:
     lines += _rule("deny", "process-exec", [f'(regex #"{rx}")' for rx in programs],
                    "programs that hand out credentials or run commands outside the sandbox")
     lines += ["(deny appleevent-send)"]
+    lines += [";; signals: only to the run's own processes, never to the harness or anything else of the user",
+              "(deny signal)", "(allow signal (target same-sandbox))"]
+    # Unix sockets: none, then the run's own places. Every local service of the user (Docker,
+    # the SSH agent, tmux, launchd's listeners, other apps) runs outside the sandbox and
+    # would do what it is asked. TCP stays open: claude needs its API.
+    lines += [";; unix sockets: none outside the run's own places", "(deny network-outbound (remote unix-socket))"]
+    lines += _rule("allow", "network-outbound",
+                   [f'(remote unix-socket (path-regex #"^{_regex(path)}/"))' for path in own_socket_dirs(p)]
+                   + [f'(remote unix-socket (path-literal "{MDNS_SOCKET}"))'],
+                   "sockets the run makes itself, and the system's DNS resolver")
     sockets = [f'(remote unix-socket (path-regex #"{LAUNCHD_LISTENERS}"))',
                f'(remote unix-socket (path-regex #"{TMUX_SOCKETS}"))']
     if p.tmux_tmpdir:
@@ -295,8 +420,16 @@ def profile_text(p: SandboxPaths) -> str:
         sockets.append(f'(remote unix-socket (path-regex #"^{_regex(real(p.tmux_tmpdir))}/tmux-[0-9]+/"))')
     if p.ssh_auth_sock:
         sockets.insert(0, f"(remote unix-socket (path-literal {_quote(real(p.ssh_auth_sock))}))")
-    lines += _rule("deny", "network-outbound", sockets, "the SSH agent, launchd's listeners and tmux servers")
+    lines += _rule("deny", "network-outbound", sockets, "the SSH agent, launchd's listeners and tmux servers, wherever the run's places are")
     return "\n".join(lines) + "\n"
+
+
+def own_socket_dirs(p: SandboxPaths) -> list[str]:
+    """Where the run may connect to unix sockets: only places it alone writes."""
+    dirs = [real(p.run_dir), real(p.checkout)]
+    for path in dirs:
+        _quote(path)
+    return dirs
 
 
 def profile_path(data_dir: Path, run_id: str) -> Path:
@@ -495,6 +628,24 @@ def reap(processes: RunProcesses, *, timeout: float = 5.0, step: float = 0.1,
 # The nightly loop's check of its own inputs.
 
 
+def link_chain(path: Path, limit: int = 40) -> list[str]:
+    """Every name a path passes through on the way to its file: the path itself and each link
+    it follows, each with its folder made real. A run that can write any of them could repoint it."""
+    hops: list[str] = []
+    current = os.path.join(real(os.path.dirname(os.path.abspath(str(path)))), os.path.basename(str(path)))
+    while len(hops) < limit:
+        hops.append(current)
+        try:
+            if not stat.S_ISLNK(os.lstat(current).st_mode):
+                break
+            target = os.readlink(current)
+        except OSError:
+            break
+        target = os.path.join(os.path.dirname(current), target)
+        current = os.path.join(real(os.path.dirname(target)), os.path.basename(target))
+    return hops
+
+
 def check_harness_inputs(paths: Iterable[Path], run_area: Iterable[Path], *, secrets: Iterable[Path] = (),
                          uid: int | None = None) -> list[str]:
     """Problems that would let a run change what the harness runs or reads: a path (or the
@@ -503,18 +654,30 @@ def check_harness_inputs(paths: Iterable[Path], run_area: Iterable[Path], *, sec
     Empty when all is well."""
     uid = os.getuid() if uid is None else uid
     area = [real(p) for p in run_area]
+
+    def inside(path: str) -> bool:
+        return any(path == a or path.startswith(a + "/") for a in area)
+
     problems = []
     checks = [(Path(p), stat.S_IWGRP | stat.S_IWOTH, "writable") for p in paths]
     checks += [(Path(p), 0o077, "readable or writable") for p in secrets]
     for path, forbidden, what in checks:
         path = path.expanduser()
         try:
-            link = path.lstat()
+            path.lstat()
         except OSError as exc:
             problems.append(f"{path}: cannot be checked ({exc.strerror or exc})")
             continue
         target = real(path)
-        if stat.S_ISLNK(link.st_mode) and any(target == a or target.startswith(a + "/") for a in area):
+        chain = link_chain(path)
+        hops = [hop for hop in chain[1:-1] if inside(hop)]  # the links between; the last is the file
+        if inside(chain[0]):
+            problems.append(f"{path} is inside a place a run can write")
+            continue
+        if hops:
+            problems.append(f"{path} passes through {hops[0]}, which a run can write")
+            continue
+        if inside(target):
             problems.append(f"{path} is a link into {target}, which a run can write")
             continue
         try:
@@ -529,13 +692,16 @@ def check_harness_inputs(paths: Iterable[Path], run_area: Iterable[Path], *, sec
     return problems
 
 
-def run_area(data_dir: Path, config_dirs: Iterable[Path], tmpdir: str | None = None) -> list[Path]:
-    """Places a run can write that a harness input must never point into."""
-    return [Path(data_dir), *[Path(d) for d in config_dirs], *map(Path, temp_dirs(tmpdir))]
+def run_area(data_dir: Path, config_dirs: Iterable[Path]) -> list[Path]:
+    """Places a run can write (or could once, for a login's config dir) that a harness input
+    must never be in or pass through. The harness's own $TMPDIR is not one: no run writes it."""
+    return [Path(data_dir), *[Path(d) for d in config_dirs], Path(TEMP_ROOT)]
 
 
 def hooks_python_paths() -> tuple[Path, ...]:
     """What the hooks need to read: harness/hooks/ and the Python that runs them."""
     from harness.settings import HOOKS_DIR
 
-    return tuple(dict.fromkeys(Path(real(p)) for p in (HOOKS_DIR, sys.prefix, sys.base_prefix, Path(sys.executable).parent)))
+    found = [Path(real(p)) for p in (HOOKS_DIR, sys.prefix, sys.base_prefix, Path(sys.executable).parent)]
+    found.append(Path(sys.executable))  # as named: the profile lets the run stat each link on its way
+    return tuple(dict.fromkeys(found))

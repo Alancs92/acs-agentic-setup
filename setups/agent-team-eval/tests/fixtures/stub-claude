@@ -14,11 +14,15 @@ It does what a run's session would do, in miniature:
   - then waits, like an interactive session, until the harness kills it or types
     `/exit`; on `/exit` it writes one more message (msg-4, 9 output tokens) and quits.
 
-If $CLAUDE_CONFIG_DIR/stub-trust exists, it first shows the folder trust dialog, with
-"No, exit" chosen, and reads keys until Enter, like Claude Code. On "No" it exits 1. Its
-choice goes to $ATE_RUN_DIR/stub-trust.json.
+Its switches live in $CLAUDE_CONFIG_DIR/hooks/, one of the login's setup entries a run's
+config copy links to (harness/sandbox.py SETUP_ENTRIES).
 
-What a run finds can be set per test: if $CLAUDE_CONFIG_DIR/stub-plan.json exists, it maps
+If hooks/stub-trust exists, it first shows the folder trust dialog, with
+"No, exit" chosen, and reads keys until Enter, like Claude Code. On "No" it exits 1. Its
+choice goes to $ATE_RUN_DIR/stub-trust.json. If hooks/stub-linger exists, it leaves a
+process behind.
+
+What a run finds can be set per test: if hooks/stub-plan.json exists, it maps
 the number of teammate files the run sees in .claude/agents/ (as a string) to
 {"findings": [...], "ask": true|false}. `ask` false skips the AskUserQuestion call. With no
 plan file, a run finds nothing and asks once.
@@ -63,8 +67,9 @@ if "-p" in argv:
 run_dir = Path(os.environ["ATE_RUN_DIR"])
 cwd = os.getcwd()
 config_dir = Path(os.environ["CLAUDE_CONFIG_DIR"])
+switches = config_dir / "hooks"
 
-if (config_dir / "stub-trust").exists():
+if (switches / "stub-trust").exists():
     import termios
     import tty
 
@@ -103,7 +108,7 @@ watched = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "CLAUDE_
         }
     )
 )
-if (config_dir / "stub-linger").exists():  # leave a process behind: own session, empty environment
+if (switches / "stub-linger").exists():  # leave a process behind: own session, empty environment
     linger = subprocess.Popen(["/usr/bin/env", "-i", "/usr/bin/nohup", "/bin/sleep", "300"], start_new_session=True,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     (run_dir / "linger.pid").write_text(str(linger.pid))
@@ -112,7 +117,7 @@ project = config_dir / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(Path(cwd).r
 lead_transcript = project / "s-lead.jsonl"
 settings = json.loads(Path(argv[argv.index("--settings") + 1]).read_text())
 teammates = len(list(Path(cwd, ".claude", "agents").glob("*.md")))
-plan_file = config_dir / "stub-plan.json"
+plan_file = switches / "stub-plan.json"
 plan = json.loads(plan_file.read_text()).get(str(teammates), {}) if plan_file.is_file() else {}
 
 

@@ -11,10 +11,12 @@ import json
 import os
 import shutil
 import time
+from pathlib import Path
 
 import pytest
 
 from conftest import SETUP_DIR
+from harness import held, watch
 from harness.hooks import events
 from harness.metrics import project_slug
 from harness.watch import RunTarget, watch_run
@@ -740,8 +742,66 @@ def test_a_run_whose_processes_survive_is_failed_and_its_transcripts_are_not_cop
 
     assert status["status"] == "failed"
     assert "4242" in status["reason"]
-    assert run.status()["status"] == "failed"
+    assert held.status_of(run.target.run_dir)["status"] == "failed"
     assert not (run.target.run_dir / "transcripts").exists()
+
+
+def _tree(root: Path) -> dict:
+    return {str(p.relative_to(root)): (p.read_bytes() if p.is_file() and not p.is_symlink() else None)
+            for p in sorted(root.rglob("*"))}
+
+
+def test_with_survivors_the_finish_writes_and_deletes_nothing_in_the_run_dir(run):
+    """A survivor can still write the run dir (swap it for a link, plant files). The final
+    status goes where no run can write, and the run dir is left exactly as it was."""
+    plant_harness_files(run.target.run_dir)
+    (run.target.run_dir / "status.json").write_text('{"status": "running"}')
+    run.write_result()
+    before = _tree(run.target.run_dir)
+    run.session.survivors = [4242]
+
+    status = run.watch()
+
+    assert _tree(run.target.run_dir) == before
+    assert run.session.reaped == watch.REAP_ATTEMPTS > 1  # the kill is tried again, a bounded number of times
+    record = json.loads((run.target.run_dir.parent.parent / "survivors" / "r1.json").read_text())
+    assert record == status and status["status"] == "failed" and "4242" in status["reason"]
+    assert held.status_of(run.target.run_dir) == status  # every reader takes the record, not the run dir's file
+    assert run.target.checkout.exists()  # a survivor may still be in it: removed once none is left
+
+
+def test_a_process_that_dies_on_a_later_kill_lets_the_finish_go_on(run):
+    run.write_result()
+    run.session.survivors = [4242]
+    run.session.on_reap = lambda: setattr(run.session, "survivors", [] if run.session.reaped > 1 else [4242])
+
+    status = run.watch()
+
+    assert run.session.reaped == 2
+    assert status["status"] == "done" and run.status()["status"] == "done"
+    assert not (run.target.run_dir.parent.parent / "survivors" / "r1.json").exists()
+
+
+def test_every_finish_write_goes_through_the_run_dir_it_opened_never_a_link_put_there_later(run, tmp_path, monkeypatch):
+    victim = tmp_path / "data" / "runs" / "r-victim"
+    victim.mkdir()
+    (victim / "status.json").write_text('{"status": "done"}')
+    run.write_result()
+    run_dir = run.target.run_dir
+    real_metrics = watch.compute_metrics
+
+    def swap_then_measure(*args, **kw):  # the run dir is swapped after the finish opened it
+        run_dir.rename(tmp_path / "moved-r1")
+        run_dir.symlink_to(victim)
+        return real_metrics(*args, **kw)
+
+    monkeypatch.setattr(watch, "compute_metrics", swap_then_measure)
+
+    run.watch()
+
+    assert sorted(p.name for p in victim.iterdir()) == ["status.json"]
+    assert (victim / "status.json").read_text() == '{"status": "done"}'
+    assert json.loads((tmp_path / "moved-r1" / "status.json").read_text())["status"] == "done"
 
 
 @pytest.mark.parametrize("survivors", [[], [4242]])

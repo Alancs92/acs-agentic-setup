@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import stat
+from pathlib import Path
 
 import pytest
 
@@ -497,6 +498,7 @@ def test_judging_an_unknown_round_is_refused(config):
 STUB_CLAUDE = """#!/bin/sh
 printf '%s\\n' "$@" > "$ATE_STUB_DIR/args"
 printf '%s' "$CLAUDE_CONFIG_DIR" > "$ATE_STUB_DIR/config_dir"
+pwd -P > "$ATE_STUB_DIR/cwd"
 cat > "$ATE_STUB_DIR/stdin"
 cat "$ATE_STUB_DIR/reply"
 """
@@ -529,6 +531,18 @@ def test_the_default_judge_runs_claude_headless_with_no_tools_and_no_mcp_servers
     assert args[args.index("--tools") + 1] == ""
     assert json.loads(args[args.index("--mcp-config") + 1]) == {"mcpServers": {}}
     assert (stub_claude / "stdin").read_text() == '{"x": 1}'
+
+
+def test_the_judge_works_in_a_harness_only_folder_no_run_can_write(config, stub_claude):
+    """Claude Code reads CLAUDE.md from its working dir and the folders above it. A run could
+    once write the harness's $TMPDIR; the judge now works under <data_dir>/harness-cwd/."""
+    claude_judge(config)(JudgeRequest(prompt="p", payload="{}", data_class="public"))
+
+    cwd = Path((stub_claude / "cwd").read_text().strip())
+    root = (config.data_dir / "harness-cwd").resolve()
+    assert cwd.parent == root
+    assert not cwd.exists()  # removed after the call
+    assert oct(root.stat().st_mode & 0o777) == "0o700"
 
 
 def test_the_default_judge_refuses_a_class_no_login_may_see(config, stub_claude):

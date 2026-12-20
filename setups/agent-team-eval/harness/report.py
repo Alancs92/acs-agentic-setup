@@ -52,7 +52,7 @@ from pathlib import Path
 from statistics import mean
 from typing import Callable, Iterable
 
-from harness import notify
+from harness import held, notify
 from harness.config import Config, ConfigError, ensure_outside_repo
 from harness.jsonio import read_json, write_json, write_text
 from harness.judge import JudgeError, judgement_path, round_run_dirs, round_state, run_identity
@@ -91,7 +91,7 @@ def write_report(config: Config, round_id: str, *, out: Callable[[str], None] = 
         raise ReportError(f"round {round_id!r} has no started run yet, so there is nothing to report")
 
     judgements = {d.name: judgement_path(config.data_dir, round_id, d.name) for d in run_dirs}
-    unjudged = [f"{d.name} ({read_json(d / 'status.json').get('status') or 'no status'})"
+    unjudged = [f"{d.name} ({held.status_of(d).get('status') or 'no status'})"
                 for d in run_dirs if not judgements[d.name].is_file()]
     if unjudged:
         old = [d.name for d in run_dirs if not judgements[d.name].is_file() and (d / "judgement.json").exists()]
@@ -143,7 +143,9 @@ def _run_row(run_dir: Path, judgement_file: Path, identity: dict) -> dict:
     """One run's row. Task and architecture are the round plan's (`identity`), the judgement
     is the judge's own in the round dir; status.json and metrics.json are the files the
     finish step rebuilt after the run."""
-    status, metrics = (read_json(run_dir / name) for name in ("status.json", "metrics.json"))
+    status = held.status_of(run_dir)
+    # A held run's metrics.json is whatever a survivor left (the finish never wrote one).
+    metrics = {} if held.record(run_dir.parent.parent, run_dir.name) else read_json(run_dir / "metrics.json")
     judgement = read_json(judgement_file)
     quota = metrics.get("quota") if isinstance(metrics.get("quota"), dict) else {}
     tokens = metrics.get("tokens")

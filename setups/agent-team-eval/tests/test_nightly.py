@@ -669,3 +669,69 @@ def test_a_lost_run_is_closed_on_its_own_tmux_server_and_its_files_outside_the_r
     assert servers == [f"{config.tmux_socket or 'ate'}-r-lost"]
     assert not (data / "gh-config" / "r-lost").exists()
     assert not profile.exists() and not sandbox.id_file(profile).exists()
+
+
+def _held_run(config):
+    """A run whose processes outlived the finish: its record, and a run dir it forged."""
+    from harness import held, sandbox
+
+    data = config.data_dir
+    run_dir = data / "runs" / "r-held"
+    run_dir.mkdir(parents=True)
+    (run_dir / "status.json").write_text('{"status": "done"}')  # forged by a survivor
+    (run_dir / "metrics.json").write_text('{"forged": true}')
+    (data / "checkouts" / "r-held").mkdir(parents=True)
+    profile = sandbox.profile_path(data, "r-held")
+    sandbox.write_profile(profile, "(version 1)\n")
+    final = {"run_id": "r-held", "status": "failed", "reason": "processes of the run survived the finish (pids 4242)"}
+    held.hold(data, "r-held", final)
+    return run_dir, profile, final
+
+
+@pytest.mark.parametrize("still_alive", [[], [4242]])
+def test_each_start_tries_again_to_kill_a_held_run_and_finishes_it_once_none_is_left(config, monkeypatch, still_alive):
+    from harness import held
+
+    run_dir, profile, final = _held_run(config)
+    monkeypatch.setattr(nightly.Tmux, "kill_server", lambda self: None)
+    monkeypatch.setattr(nightly.sandbox, "reap", lambda processes, **kw: list(still_alive) if processes.marker == profile else ["wrong"])
+
+    nightly.retry_held_runs(config)
+
+    if still_alive:
+        assert held.held(config.data_dir) == ["r-held"]
+        assert json.loads((run_dir / "status.json").read_text()) == {"status": "done"}  # still not touched
+        assert profile.exists()
+    else:
+        assert held.held(config.data_dir) == []
+        assert json.loads((run_dir / "status.json").read_text()) == final
+        assert not (run_dir / "metrics.json").exists()  # nothing the survivor wrote passes for the harness's
+        assert not (config.data_dir / "checkouts" / "r-held").exists() and not profile.exists()
+    assert held.status_of(run_dir)["status"] == "failed"
+
+
+def test_a_held_run_is_failed_for_the_round_whatever_its_run_dir_says(config):
+    from harness import held
+
+    run_dir, _, _ = _held_run(config)
+
+    assert held.status_of(run_dir)["status"] == "failed"
+    assert held.status_of(config.data_dir / "runs" / "r-none") == {}
+
+
+def test_the_loop_start_retries_held_runs(config, monkeypatch):
+    seen = []
+    monkeypatch.setattr(nightly, "retry_held_runs", lambda cfg, **kw: seen.append(cfg) or [])
+
+    class Stop(BaseException):
+        pass
+
+    def stop(*a, **kw):
+        assert seen == [config]  # before anything else of the night
+        raise Stop
+
+    with pytest.raises(Stop):
+        nightly.run_nightly(config, run_fn=stop, read_quota=stop, judge=stop, report=stop,
+                            loop_stopped=stop, out=lambda line: None, clock=at(0))
+
+    assert seen == [config]

@@ -90,6 +90,29 @@ launch.sh from the file, by path; see `launch_script`.)"""
 WORK_CLASSES = ("work-code", "work-customer-data")
 """Data classes no run may see on a Keychain login (the Keychain hands out other logins' tokens)."""
 
+RUN_CONFIG_DIRS = "run-config"
+"""<data_dir>/run-config/<run-id>: the run's throwaway copy of the login's config dir, its
+CLAUDE_CONFIG_DIR. Made by prepare_run, removed at the finish. No run writes the real one,
+which the unsandboxed judge and quota probe read (ADR 0003)."""
+
+CLAUDE_JSON_KEYS = ("hasCompletedOnboarding", "lastOnboardingVersion", "lastReleaseNotesSeen", "theme",
+                    "bypassPermissionsModeAccepted", "installMethod", "migrationVersion")
+"""What the copy's .claude.json keeps from the login's: only what spares the startup dialogs.
+Never projects (the owner's paths and per-project settings), mcpServers or account details."""
+
+SECURESTORAGE_ENV = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+"""Keychain logins only: names the real config dir, whose Keychain item holds the login, while
+CLAUDE_CONFIG_DIR is the copy. Undocumented; found in and verified on claude 2.1.353. If a
+claude update drops it, `keychain_logged_in` refuses the launch (ADR 0003)."""
+
+RUN_TMP = "tmp"
+"""<run dir>/tmp: the run's $TMPDIR. Removed at the finish."""
+
+CLAUDE_TMP_ENV = "CLAUDE_CODE_TMPDIR"
+"""Where Claude Code puts its own temp files (otherwise /private/tmp/claude-<uid>/, whatever
+$TMPDIR says). Undocumented; found in and verified on claude 2.1.353. If a claude update
+drops it, those writes are denied by the sandbox and the run fails: closed, not open."""
+
 GH_CONFIG_DIRS = "gh-config"
 """<data_dir>/gh-config/<run-id>: the empty gh config dir each run gets, so gh finds no login."""
 
@@ -138,6 +161,10 @@ class LaunchPlan:
     token_file: Path | None = None
     keychain: bool = False
     tmux_socket: str | None = None
+    secrets: tuple[Path, ...] = field(default=())
+    """Every configured login's token_file: the run may read none of them."""
+    login_config_dir: Path | None = None
+    """The login's real config dir. `config_dir` is the run's copy of it."""
 
     @property
     def profile_path(self) -> Path:
@@ -192,6 +219,7 @@ def build_plan(config: Config, login: Login, task: Task, architecture_dir: str |
     team = architecture in TEAM_ARCHITECTURES
     run_dir = config.data_dir / "runs" / run_id
     checkout = config.data_dir / "checkouts" / run_id
+    config_copy = config.data_dir / RUN_CONFIG_DIRS / run_id
     session = f"ate-{run_id}"
     guide_source = repo.review_guide or config.review_guide  # a repo's own guide wins
     if guide_source is not None and not guide_source.is_file():
@@ -228,9 +256,13 @@ def build_plan(config: Config, login: Login, task: Task, architecture_dir: str |
     argv += ["--dangerously-skip-permissions", prompt]
 
     env = session_env(os.environ)
-    env.update({"CLAUDE_CONFIG_DIR": str(login.config_dir), "ATE_RUN_DIR": str(run_dir)})
+    env.update({"CLAUDE_CONFIG_DIR": str(config_copy), "ATE_RUN_DIR": str(run_dir)})
+    if login.keychain:
+        env[SECURESTORAGE_ENV] = str(login.config_dir)
     env.update(credential_env(config.data_dir / GH_CONFIG_DIRS / run_id))
     env["DISABLE_AUTOUPDATER"] = "1"  # claude_bin is not the run's to replace; the sandbox denies it anyway
+    env["TMPDIR"] = str(run_dir / RUN_TMP)  # the run's own; the harness's $TMPDIR is not the run's to write
+    env[CLAUDE_TMP_ENV] = env["TMPDIR"]
     if team:
         env["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"] = "1"
     deny = settings.guarded_roots(
@@ -240,8 +272,8 @@ def build_plan(config: Config, login: Login, task: Task, architecture_dir: str |
         repos=[r.path for r in config.repos.values()],
         review_records=config.build.review_records,
     )
-    # The run's own project dir: Claude Code saves long tool output there and asks the agent to read it.
-    allow = (run_dir, checkout, login.config_dir / "projects" / project_slug(checkout))
+    # The run's own config copy (its project dir holds long tool output the agent is asked to read).
+    allow = (run_dir, checkout, config_copy)
     return LaunchPlan(
         run_id=run_id,
         architecture=architecture,
@@ -250,7 +282,8 @@ def build_plan(config: Config, login: Login, task: Task, architecture_dir: str |
         task=task,
         repo=repo.path,
         login=login.name,
-        config_dir=login.config_dir,
+        config_dir=config_copy,
+        login_config_dir=login.config_dir,
         data_dir=config.data_dir,
         run_dir=run_dir,
         checkout=checkout,
@@ -266,6 +299,7 @@ def build_plan(config: Config, login: Login, task: Task, architecture_dir: str |
         token_file=login.token_file,
         keychain=login.keychain,
         tmux_socket=run_socket(config.tmux_socket, run_id),
+        secrets=tuple(sorted({l.token_file for l in config.logins.values() if l.token_file is not None})),
     )
 
 
@@ -283,13 +317,14 @@ def sandbox_paths(plan: LaunchPlan, *, environ: Mapping[str, str] | None = None)
         claude_bin=plan.claude_bin or Path(plan.argv[0]),
         guarded=plan.deny,
         snapshots=plan.snapshots_path,
-        tmpdir=environ.get("TMPDIR"),
         ssh_auth_sock=environ.get("SSH_AUTH_SOCK"),
         tmux_tmpdir=environ.get("TMUX_TMPDIR"),
         readable=sandbox.hooks_python_paths(),
         keychain=plan.keychain,
         token_file=plan.token_file,
         marker=plan.profile_path,
+        secrets=plan.secrets,
+        login_config_dir=plan.login_config_dir,
     )
 
 
@@ -320,6 +355,7 @@ def render_brief(path: Path, values: Mapping[str, str]) -> str:
 def prepare_run(plan: LaunchPlan, *, env: Mapping[str, str] | None = None, now: float | None = None) -> None:
     """Make the run dir and the checkout. `env` is for git (tests isolate it)."""
     plan.run_dir.mkdir(parents=True, exist_ok=False)
+    (plan.run_dir / RUN_TMP).mkdir(mode=0o700)
     shutil.rmtree(plan.gh_config_dir, ignore_errors=True)  # empty, whatever an earlier attempt left
     plan.gh_config_dir.mkdir(mode=0o700, parents=True)
     make_checkout(plan.repo, plan.task.head_ref, plan.task.base_ref, plan.checkout, env=env)
@@ -344,7 +380,7 @@ def prepare_run(plan: LaunchPlan, *, env: Mapping[str, str] | None = None, now: 
         snapshots=plan.snapshots_path,
     )
     plan.settings_path.write_text(json.dumps(run_settings, indent=2))
-    (plan.config_dir / "projects").mkdir(parents=True, exist_ok=True)  # the run may make only its own folder there
+    make_config_copy(plan.login_config_dir or plan.config_dir, plan.config_dir)
     plan.snapshots_path.parent.mkdir(parents=True, exist_ok=True)
     sandbox.write_profile(plan.profile_path, sandbox.profile_text(sandbox_paths(plan)))
     (plan.run_dir / "launch.sh").write_text(launch_script(plan))
@@ -360,7 +396,35 @@ def prepare_run(plan: LaunchPlan, *, env: Mapping[str, str] | None = None, now: 
     )
 
 
-TOKEN_STEP = 'CLAUDE_CODE_OAUTH_TOKEN="$(cat "$1")" && [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || exit 78; export CLAUDE_CODE_OAUTH_TOKEN; shift; exec /usr/bin/env -u PWD -u OLDPWD -u SHLVL -u _ "$@"'
+def make_config_copy(login_dir: Path, copy: Path) -> None:
+    """The run's throwaway config dir: settings files copied, a fresh .claude.json with
+    CLAUDE_JSON_KEYS only, an empty projects/, and each other sandbox.SETUP_ENTRIES entry
+    (CLAUDE.md, skills, commands, agents, hooks) a link to the real one, which the sandbox lets
+    the run read but not write. Nothing else of the login (transcripts, history, memory,
+    credentials) is copied or linked. A copy left by an earlier attempt is replaced."""
+    if login_dir == copy:
+        copy.mkdir(parents=True, exist_ok=True)
+        return
+    shutil.rmtree(copy, ignore_errors=True)
+    copy.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    copy.mkdir(mode=0o700)
+    (copy / "projects").mkdir()
+    real_json = read_json(login_dir / ".claude.json")
+    fresh = {key: real_json[key] for key in CLAUDE_JSON_KEYS if key in real_json}
+    fresh["autoUpdates"] = False
+    write_json(copy / ".claude.json", fresh)
+    if not login_dir.is_dir():
+        return
+    for name in sandbox.CONFIG_PROTECTED:
+        if (login_dir / name).is_file():
+            shutil.copyfile(login_dir / name, copy / name)
+    for name in sandbox.SETUP_ENTRIES:
+        entry = login_dir / name
+        if name not in sandbox.CONFIG_PROTECTED and name not in sandbox.LOGIN_STATE and entry.exists():
+            (copy / name).symlink_to(entry)
+
+
+TOKEN_STEP ='CLAUDE_CODE_OAUTH_TOKEN="$(cat "$1")" && [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || exit 78; export CLAUDE_CODE_OAUTH_TOKEN; shift; exec /usr/bin/env -u PWD -u OLDPWD -u SHLVL -u _ "$@"'
 """Run by /bin/sh before the sandbox starts: read the login's token from its file (by path,
 so the token is never in an argv, launch.sh or a log) into the environment, then exec the
 sandboxed claude. The profile then denies the token file to the run."""
@@ -384,10 +448,33 @@ def launch_script(plan: LaunchPlan) -> str:
     return f'#!/bin/sh\nexec {" ".join(words)} "$(cat {brief})"\n'
 
 
-def start_run(plan: LaunchPlan, tmux: "Tmux", *, clock=time.time) -> float:
-    """Start the prepared run in its detached tmux session. Return the start time."""
+def keychain_logged_in(plan: LaunchPlan, *, timeout: float = 60) -> bool:
+    """True if claude, started as the run will be (its environment, its profile, its config
+    copy), finds its Keychain login: `claude auth status --json` says loggedIn. No model call."""
+    argv = ["/usr/bin/env", "-i", *[f"{k}={v}" for k, v in plan.env.items()], *sandbox.command(plan.profile_path),
+            str(plan.claude_bin or plan.argv[0]), "auth", "status", "--json"]
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=plan.checkout,
+                                stdin=subprocess.DEVNULL)
+        return json.loads(result.stdout or "{}").get("loggedIn") is True
+    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        return False
+
+
+def start_run(plan: LaunchPlan, tmux: "Tmux", *, clock=time.time, auth_check=keychain_logged_in) -> float:
+    """Start the prepared run in its detached tmux session. Return the start time.
+
+    A Keychain login is checked first: its copy finds the login only through the undocumented
+    CLAUDE_SECURESTORAGE_CONFIG_DIR. If that stops working, the launch fails here, with the
+    reason, instead of a session stuck at a login screen."""
     if not Path(sandbox.SANDBOX_EXEC).exists():
         raise RuntimeError(f"{sandbox.SANDBOX_EXEC} is missing: a run starts only inside its sandbox (macOS)")
+    if plan.keychain and not auth_check(plan):
+        raise RuntimeError(
+            f"login {plan.login!r} (keychain = true): claude under the run's profile is not logged in with its config "
+            f"copy. Keychain mode depends on the undocumented {SECURESTORAGE_ENV} (verified on claude 2.1.353), "
+            "which this claude may no longer honour. Use token_file instead (ADR 0003)."
+        )
     started_at = clock()
     tmux.new_session(plan.session, plan.checkout, shlex.join(["sh", str(plan.run_dir / "launch.sh")]))
     write_status(plan.run_dir, status="running", started_at=started_at)

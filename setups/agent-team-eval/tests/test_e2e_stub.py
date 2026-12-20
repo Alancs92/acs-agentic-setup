@@ -168,7 +168,8 @@ def world(tmp_path, git_env, monkeypatch, private_tmux):
     teammates = {arch: len(list((ARCHITECTURES_DIR / arch / "agents").glob("*.md"))) for arch in ARCHITECTURE_NAMES}
     assert len(set(teammates.values())) == len(teammates), (
         f"the stub tells architectures apart by their teammate files, but two have the same count: {teammates}")
-    (login_dir / "stub-plan.json").write_text(json.dumps({str(teammates[arch]): PLAN[arch] for arch in PLAN}))
+    (login_dir / "hooks").mkdir(exist_ok=True)  # the stub's switches: a setup entry the run's config copy links
+    (login_dir / "hooks" / "stub-plan.json").write_text(json.dumps({str(teammates[arch]): PLAN[arch] for arch in PLAN}))
 
     class World:
         pass
@@ -286,11 +287,12 @@ def test_a_stub_round_runs_four_architectures_twice_then_judges_ranks_and_alerts
     assert "/" not in alert["body"]
     assert read(round_dir / notify.ALERTS_FILE)[alert["dedupe_key"]]["status"] == "sent"
 
-    # Nothing left behind: no tmux session, no checkout, no project folder on the login.
+    # Nothing left behind: no tmux session, no checkout, no config copy, and the login's real
+    # config dir never written by a run (no projects/ folder there at all).
     assert tmux_sessions() == []
-    checkouts = world.data / "checkouts"
-    assert not checkouts.exists() or list(checkouts.iterdir()) == []
-    assert list((world.login_dir / "projects").iterdir()) == []
+    for leftovers in (world.data / "checkouts", world.data / "run-config"):
+        assert not leftovers.exists() or list(leftovers.iterdir()) == [], leftovers
+    assert not (world.login_dir / "projects").exists()
 
     # A second start finds the round finished: no run, no judge call, no second alert.
     before = state_file.read_bytes()

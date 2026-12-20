@@ -40,18 +40,17 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import random
 import re
 import subprocess
 import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-from harness.claude_cli import NoLoginError, ReplyError, pick_login, reply_text
+from harness import held
+from harness.claude_cli import NoLoginError, ReplyError, harness_cwd, headless_env, pick_login, reply_text
 from harness.config import Config
 from harness.jsonio import read_json, write_json
 from harness.launch import UNSET_ENV
@@ -178,7 +177,7 @@ def judge_round(config: Config, round_id: str, *, model_call: ModelCall | None =
     state = round_state(config.data_dir, round_id)
     judgements = []
     for run_dir in round_run_dirs(config.data_dir, round_id):
-        status = read_json(run_dir / "status.json")
+        status = held.status_of(run_dir)
         if status.get("status") in IN_FLIGHT:
             continue
         out = judgement_path(config.data_dir, round_id, run_dir.name)
@@ -204,7 +203,7 @@ def rescored(judgement: dict, run_dir: Path, task: Task) -> dict | None:
     scored from its verdicts against the task's known answer and the severities of the run's
     own findings. None if the verdicts do not give exactly one valid verdict per finding of
     the run's result.json: the run is then judged again."""
-    status = read_json(Path(run_dir) / "status.json").get("status")
+    status = held.status_of(Path(run_dir)).get("status")
     if judgement.get("status") == "not-judged":
         return {**judgement, "score": 0.0, "passed": False} if status != "done" else None
     if judgement.get("status") != "judged" or status != "done":
@@ -254,7 +253,7 @@ def run_identity(state: dict, run_dir: Path) -> dict:
     """The run's task_id and architecture: the round plan's own values. The run's status.json
     is read only for a value the plan lacks (a run started outside the nightly loop)."""
     entry = plan_entry(state, Path(run_dir).name)
-    status = read_json(Path(run_dir) / "status.json") if not (entry.get("task_id") and entry.get("architecture")) else {}
+    status = held.status_of(Path(run_dir)) if not (entry.get("task_id") and entry.get("architecture")) else {}
     return {
         "task_id": str(entry.get("task_id") or status.get("task_id") or ""),
         "architecture": str(entry.get("architecture") or status.get("architecture") or ""),
@@ -283,7 +282,7 @@ def round_run_dirs(data_dir: Path, round_id: str) -> list[Path]:
         run_id = entry if isinstance(entry, str) else entry.get("run_id") if isinstance(entry, dict) else None
         if isinstance(run_id, str) and ID_PATTERN.match(run_id) and run_id not in ids:
             ids.append(run_id)
-    return [runs_root / run_id for run_id in ids if (runs_root / run_id / "status.json").is_file()]
+    return [runs_root / run_id for run_id in ids if held.status_of(runs_root / run_id)]
 
 
 def find_task(data_dir: Path, task_id: str, *, prefer: str | None = None) -> Task:
@@ -319,9 +318,8 @@ def claude_judge(config: Config, *, timeout: int = 900) -> ModelCall:
             "--strict-mcp-config", "--mcp-config", EMPTY_MCP,
             "--no-session-persistence",
         ]
-        env = {k: v for k, v in os.environ.items() if k not in UNSET_ENV}
-        env["CLAUDE_CONFIG_DIR"] = str(login.config_dir)
-        with tempfile.TemporaryDirectory(prefix="ate-judge-") as cwd:
+        env = headless_env(login, UNSET_ENV)
+        with harness_cwd(config.data_dir, "judge-") as cwd:
             try:
                 result = subprocess.run(command, input=request.payload, capture_output=True, text=True, cwd=cwd,
                                         timeout=timeout, env=env)
@@ -381,7 +379,7 @@ def judge_run(
     is `judge-error` (no score, not passed) and `judge` can be run again for it.
     """
     run_dir = Path(run_dir)
-    status = read_json(run_dir / "status.json")
+    status = held.status_of(run_dir)
     run_id = run_dir.name
     architecture = architecture or str(status.get("architecture") or "")
     base = {

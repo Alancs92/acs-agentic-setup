@@ -11,11 +11,53 @@ message the caller wraps in its own.
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator, Mapping
 
 from harness.boundary import effective_classes
 from harness.config import Config, Login
 
 ERROR_TEXT_LIMIT = 300  # characters of a reported error kept in the message
+
+TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
+
+HARNESS_CWD = "harness-cwd"
+"""<data_dir>/harness-cwd/: where the judge, the quota probe and the planter work. Claude Code
+reads CLAUDE.md (and settings) from its working dir and the folders above it, so that dir
+must be one no run can write: the data dir is denied to every run's sandbox (ADR 0003)."""
+
+
+@contextmanager
+def harness_cwd(data_dir: Path, prefix: str) -> Iterator[Path]:
+    """A fresh, empty, owner-only working dir under <data_dir>/harness-cwd/, removed after."""
+    root = Path(data_dir) / HARNESS_CWD
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(root, 0o700)
+    path = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def headless_env(login: Login, unset: tuple[str, ...], source: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment of a headless call on `login`: the harness's own, less `unset`, with
+    the login's CLAUDE_CONFIG_DIR, and for a token_file login its token (a setup-token login
+    has no Keychain item to fall back on). The token is never logged; an empty file is
+    refused by path only."""
+    source = os.environ if source is None else source
+    env = {key: value for key, value in source.items() if key not in unset}
+    env["CLAUDE_CONFIG_DIR"] = str(login.config_dir)
+    if login.token_file is not None:
+        token = Path(login.token_file).read_text().strip()
+        if not token:
+            raise ValueError(f"login {login.name!r}: token_file {login.token_file} is empty")
+        env[TOKEN_ENV] = token
+    return env
 
 
 class NoLoginError(Exception):

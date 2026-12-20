@@ -58,12 +58,14 @@ from pathlib import Path
 from typing import Callable, Iterator
 from zoneinfo import ZoneInfo
 
-from harness import boundary, notify, quota, sandbox
+from harness import boundary, held, notify, quota, sandbox
 from harness import round as rounds
+from harness.checkout import remove_checkout
 from harness.config import Config, Login
 from harness.jsonio import read_json, write_json
-from harness.launch import GH_CONFIG_DIRS, Tmux, attach_command, run_socket  # one tmux class for runs and the loop
+from harness.launch import GH_CONFIG_DIRS, RUN_CONFIG_DIRS, Tmux, attach_command, run_socket  # one tmux class for runs and the loop
 from harness.tasks import Task, TaskError, TaskSet, load_task_file, runnable_sets
+from harness.watch import settle_held_run
 
 SETUP_DIR = Path(__file__).resolve().parent.parent
 SESSION = "ate-nightly"
@@ -126,6 +128,7 @@ def run_nightly(
     loop running); 2 refused (see the message)."""
     try:
         with loop_lock(config.data_dir):
+            retry_held_runs(config, out=out)
             try:
                 rnd, why = resolve_round(config, set_id=set_id, round_id=round_id, seed=seed, now=clock())
                 if rnd is None:
@@ -232,16 +235,36 @@ def close_lost_run(config: Config, run_id: str) -> list[int]:
     survivors = sandbox.reap(sandbox.RunProcesses(marker=profile))
     shutil.rmtree(Path(config.data_dir) / GH_CONFIG_DIRS / run_id, ignore_errors=True)
     if not survivors:
+        shutil.rmtree(Path(config.data_dir) / RUN_CONFIG_DIRS / run_id, ignore_errors=True)
         sandbox.remove_profile(profile)
     return survivors
 
 
+def retry_held_runs(config: Config, *, out: Callable[[str], None] = lambda line: None) -> list[str]:
+    """Try again to kill the processes of every held run (harness/held.py). A run with none
+    left is finished: its checkout goes, its run dir gets the final status the watcher
+    recorded (and loses the harness's files a survivor may have planted), and its record is
+    removed. Returns the ids still held."""
+    still = []
+    for run_id in held.held(config.data_dir):
+        survivors = close_lost_run(config, run_id)
+        if survivors:
+            still.append(run_id)
+            out(f"run {run_id}: processes of the run are still alive (pids {', '.join(map(str, survivors))}); "
+                "its run dir is left as it was until a later start can kill them")
+            continue
+        remove_checkout(Path(config.data_dir) / "checkouts" / run_id)
+        settle_held_run(Path(config.data_dir) / "runs" / run_id, held.record(config.data_dir, run_id))
+        held.release(config.data_dir, run_id)
+        out(f"run {run_id}: its surviving processes are gone; the run is closed as failed")
+    return still
+
+
 def harness_input_problems(config: Config) -> list[str]:
     """What the loop checks before it starts (B2): claude_bin and the config file must be the
-    owner's, writable by no one else and not links into a place a run can write; each
-    login's token_file must be readable by the owner only."""
-    area = sandbox.run_area(config.data_dir, [login.config_dir for login in config.logins.values()],
-                            os.environ.get("TMPDIR"))
+    owner's, writable by no one else, and neither inside nor passing (by a link) through a
+    place a run can write; each login's token_file must be readable by the owner only."""
+    area = sandbox.run_area(config.data_dir, [login.config_dir for login in config.logins.values()])
     tokens = [login.token_file for login in config.logins.values() if login.token_file is not None]
     return sandbox.check_harness_inputs([config.claude_bin, config.path], area, secrets=tokens)
 
@@ -272,7 +295,7 @@ def _call(run_fn: RunFn, config: Config, task: Task, run: dict) -> tuple[str, st
         status = rounds.FAILED_LAUNCH
     if status not in rounds.ENDED:
         return rounds.FAILED_LAUNCH, f"the run returned {status!r}, which is not a run status"
-    reason = read_json(Path(config.data_dir) / "runs" / run["run_id"] / "status.json").get("reason")
+    reason = held.status_of(Path(config.data_dir) / "runs" / run["run_id"]).get("reason")
     return status, (str(reason)[:300] if reason and status != rounds.DONE else None)
 
 
@@ -418,7 +441,7 @@ def run_one_run_fn(config: Config) -> RunFn:
         finally:
             sys.stderr.write(errors.getvalue())
         status_file = Path(config.data_dir) / "runs" / run_id / "status.json"
-        current = read_json(status_file)
+        current = held.status_of(status_file.parent)  # a held run's record, never what a survivor wrote
         if current.get("status") in (rounds.DONE, rounds.STUCK, rounds.INVALID_OUTPUT):
             return current["status"]
         if current.get("status") != "failed":  # refused before a run dir, or left prepared/running

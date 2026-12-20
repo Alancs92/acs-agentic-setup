@@ -32,7 +32,7 @@ work content. `tests/test_docs.py` fails when a module or test file below has no
 | [`harness/cli.py`](harness/cli.py) | The command line and its command registry. Loads the config for every command. |
 | [`harness/config.py`](harness/config.py) | The config loader. Refuses a data directory or notes directory inside any worktree of this repo. |
 | [`harness/boundary.py`](harness/boundary.py) | Which data classes a login may see now, and the refusal that names the missing class. |
-| [`harness/jsonio.py`](harness/jsonio.py) | JSON and JSON-lines reads that never raise (and one strict read), and atomic writes. |
+| [`harness/jsonio.py`](harness/jsonio.py) | JSON and JSON-lines reads that never raise (and one strict read), atomic writes, and writes relative to a folder fd opened without following a link. |
 | [`harness/claude_cli.py`](harness/claude_cli.py) | Shared by the headless `claude -p` callers: `pick_login` (the first login allowed for a class) and `reply_text` (the answer in either JSON reply shape). |
 | [`harness/tasks.py`](harness/tasks.py) | Tasks and task sets in the data dir; `approve` and `list-sets`. Only approved sets are runnable. |
 | [`harness/build_tasks.py`](harness/build_tasks.py) | `build-tasks`: 4 real tasks from past review records, 2 planted ones, saved as `pending-approval`. |
@@ -41,6 +41,7 @@ work content. `tests/test_docs.py` fails when a module or test file below has no
 | [`harness/run_one.py`](harness/run_one.py) | `run-one`: one architecture on one task, from checkout to metrics. The nightly loop uses it too. |
 | [`harness/launch.py`](harness/launch.py) | The launch plan (brief, argv, `env -i` allowlist), the run dir, and the tmux session. |
 | [`harness/sandbox.py`](harness/sandbox.py) | The per-run `sandbox-exec` profile, the checks on the harness inputs, and the reaper that kills and confirms every process a run left. |
+| [`harness/held.py`](harness/held.py) | Held runs: a run whose processes outlived the finish. Its status is recorded in the data dir, not the run dir, and every status reader asks `status_of` first. |
 | [`harness/checkout.py`](harness/checkout.py) | The per-run checkout: only the task's head and base, no remote. |
 | [`harness/settings.py`](harness/settings.py) | The run's `settings.json`: its hooks, the status line, and the paths the guard covers. |
 | [`harness/watch.py`](harness/watch.py) | Watches a run until it ends: result, trust dialog, prompts, idle waits, time limit; then cleans up. |
