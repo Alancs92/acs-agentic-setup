@@ -13,7 +13,11 @@ So every run now starts as `/usr/bin/sandbox-exec -f <data_dir>/sandbox/<run-id>
 - a launchd job;
 - any Mach or XPC service the run asks to do something.
 
-A second review proved the first of these: a run built a `.app` in its own temp folder, opened it with `LSOpenCFURLRef` through Python's `ctypes`, and the app forged a judgement and wrote into the home, unseen by the reaper. The profile now denies `lsopen` and the programs that start the others (`open`, `osascript`, `shortcuts`, `launchctl`) and sends no Apple events. Mach services in general are still allowed (see "Not covered"), so this class of route is narrowed, not closed. The profile is the boundary. The guards stay on top of it and are still not a sandbox.
+This is the **Mach/XPC class**: a system service runs outside the sandbox and does what the run asks. Each review found one more member:
+- the second review: LaunchServices. A run built a `.app` in its own temp folder, opened it with `LSOpenCFURLRef` through Python's `ctypes`, and the app forged a judgement and wrote into the home, unseen by the reaper;
+- the third review: WindowServer and cfprefsd. macOS grants TCC rights (Accessibility, Input Monitoring, Screen Recording) to the *responsible* app, the app at the top of the process chain, here whatever started the loop. A sandbox profile does not take them away. From inside the profile, a run made a listen-only keyboard event tap (a keylogger) and read the titles of all on-screen windows. Through cfprefsd it read and wrote any preferences domain of the owner, past the home deny (a Terminal profile's start-up command runs outside the sandbox).
+
+So `mach-lookup` is now **deny-by-default with an allowlist**, the way reads in the home are: `(deny mach-lookup)`, then only the services a run was seen to need (below). Preferences are denied too, except reading the any-application domain. The point rules stay on top: `lsopen`, Apple events and the programs that start the other routes (`open`, `osascript`, `shortcuts`, `launchctl`) are denied. The profile is the boundary. The guards stay on top of it and are still not a sandbox.
 
 ## What the profile says
 
@@ -30,37 +34,61 @@ It starts `(version 1)` `(allow default)`, then narrows. Paths are made real bef
 - **Reads.** It denies the whole home, then allows back only what a run needs:
   - the run's own paths and its config copy;
   - an allowlist of the login's setup (`SETUP_ENTRIES`: `CLAUDE.md`, `skills`, `commands`, `agents`, `hooks`), in the login's config dir and in `~/.claude`. Not the settings files: owners often keep tokens in their `env`. The run reads its copy's settings, which drop `env` and the credential helpers (below);
-  - the real target of an entry that is itself a link (`skills` linked to a dotfiles folder), since SBPL matches real paths. If that target is the home, a folder above it, or inside a guarded root, the profile is refused with the reason, rather than the owner's setup silently failing to load;
-  - the real target of each link directly inside those entries (a skill linked from a shared folder), skipped if it is the home, a folder above it, or inside a guarded root;
+  - the real target of an entry that is itself a link (`skills` linked to a dotfiles folder), since SBPL matches real paths. The profile is refused with the reason, rather than the owner's setup silently failing to load, if that target is the home or a folder above it, lies inside a guarded root, or is (or holds) a configured login's config dir, `~/.claude`, a temp folder or a credential store;
+  - the real target of each link directly inside those entries (a skill linked from a shared folder), skipped on the same grounds;
   - `claude` and its install folder;
   - the hooks and the Python that runs them;
   - `~/.CFUserTextEncoding`;
   - `~/Library/Keychains`, only for a Keychain login.
 
-  The folders on the way to each allowed path allow their metadata only (names, never files), which `getcwd()` and path lookups need. Inside the allowlist it denies again:
+  The folders on the way to each allowed path may be stat'ed (`file-read-metadata`), never listed or read. Path lookups need that; `getcwd()`, `pwd -P`, git and the hooks ran with it in an interactive run. So `ls ~/repos` fails, and the owner's project names are not listable. Claude lists the folder `claude_bin` sits in once, and that is denied without effect. Inside the allowlist it denies again:
   - the credential stores;
   - every login's token file;
   - the SSH agent socket;
   - the profile;
-  - each login's state (`.claude.json`, `.credentials.json`, `projects/`, history, sessions and the rest).
+  - each login's state (`.claude.json`, `.credentials.json`, `projects/`, history, sessions and the rest) and its settings files, in the login's dir, in `~/.claude` and under every linked setup target (a linked folder may hold a login's state of its own).
 
   The guarded roots (other runs, repos, known answers, past sessions) deny their contents.
 
-  Outside the home, reads of the shared and harness temp folders are denied too, before the allowlist, so the run's own places inside them stay readable:
+  Outside the home, these are denied too, before the allowlist, so the run's own places inside them stay readable:
   - all of `/private/tmp`. The owner's interactive Claude Code sessions keep their tool output under `/private/tmp/claude-<uid>/` (command output, diffs and file contents of the owner's repositories); a review read 38,789 such files from inside the earlier profile;
-  - the harness's `$TMPDIR` and macOS's per-user `DARWIN_USER_TEMP_DIR` and `DARWIN_USER_CACHE_DIR` (under `/private/var/folders`).
+  - `/private/var/tmp`, `/Users/Shared` (a review found 41,955 readable files there) and `/Volumes` (external drives and network shares);
+  - the harness's `$TMPDIR` and the whole per-user folder under `/private/var/folders` (`<x>/<y>`: the temp, cache and `DARWIN_USER_DIR` folders).
 
-  Claude and Python stat `/private/tmp` itself (seen in the kernel log), so its metadata alone is allowed: never its list or its files. The run has its own `$TMPDIR` in the run dir. Against the fake API, claude, its hooks and git ran with these denies and needed nothing from those folders.
+  Claude and Python stat `/private/tmp` itself (seen in the kernel log), so its metadata alone is allowed. The run has its own `$TMPDIR` in the run dir. In an interactive run against the fake API, claude, its hooks and git needed nothing from those places: the kernel log showed no denial there.
+- **The user's terminals.** `/dev/ttys*` cannot be opened for reading (`file-read-data`), as they already cannot be for writing. Otherwise a run could read in a loop from the owner's idle terminal and race the shell for what the owner types, such as a password at a `sudo` prompt. The pane's own terminal is an inherited fd, and `/dev/tty` is separate. In the interactive run, claude once opened its own pane's tty by path. The open was denied, and nothing changed: the dialogs and keys still reached it.
 - **Signals.** `(deny signal)`, then `(allow signal (target same-sandbox))`. A run can signal its own processes and nothing else of the user's, the harness included.
 - **Unix sockets.** All connects are denied, then three are allowed back: sockets under the run dir or the checkout, and `/private/var/run/mDNSResponder` (DNS; claude cannot reach its API without it). So the Docker daemon, the SSH agent, tmux servers, launchd's listeners and every other local service of the user are unreachable.
-- **Programs and apps.** It denies `lsopen` (an app opened through LaunchServices runs outside the sandbox; with the rule, `LSOpenCFURLRef` fails and the app never runs, and a real-sandbox test with a control proves it). It denies starting `git-credential-osxkeychain`, `osascript`, `open`, `shortcuts` and `launchctl`, and sending Apple events. A fake-API run of claude tried none of these programs. Unless the login opts into the Keychain, it also denies `/usr/bin/security` and the Keychain daemon.
-- **Loopback TCP is denied** (`(remote ip "localhost:*")`). The user's local services run outside the sandbox: other Claude Code sessions, GUI automation apps, model servers. A review reached 31 of 34 local listeners from inside the earlier profile. On macOS the rule also stops connects to the machine's own LAN address (probed, and covered by a real-sandbox test with a control), so there is no way round it through the LAN address. The login needs no local proxy: the harness's default `claude_bin` is the real binary, and claude reached a fake API only through a hole the probe opened for that one port.
-- **Remote TCP stays open.** Claude needs its API. SBPL cannot filter outbound connections by hostname, only by address and port, so a hostname allowlist is not possible. Limiting outbound TCP to `*:443` was considered: with the localhost rule covering the LAN address, it would only narrow which remote ports a run may use, not what it can send out. So it was not added. The defence is that nothing secret is readable: what a run can read (the task's code, its own run) it can send out.
+- **Mach services: none, then an allowlist** (`MACH_SERVICES` in `harness/sandbox.py`). It is the lasting fix for the Mach/XPC class. The list came from the kernel's denials while everything a run starts ran under `(deny mach-lookup)`: real claude against a local fake API, in `-p` mode and interactively in a tmux pane like a real run, with the owner's hooks, the Bash tool, git and Python; real claude against the real API host with a fake token (DNS, TLS, then a 401, no model call); curl and Python TLS; and the darwin tests. Each entry, and the denial that justified it:
+
+  | Service | Denial seen | What it does |
+  |---|---|---|
+  | `com.apple.system.opendirectoryd.libinfo` | git, python3, zsh, plutil, claude | user and group lookups (`getpwuid`) |
+  | `com.apple.system.notification_center` | git, python3, zsh, plutil, claude | libnotify (time zone and other change notices) |
+  | `com.apple.logd` | claude | `os_log` |
+
+  None of the three acts for the caller. Everything else is denied. Seen in the log, denied, and not needed:
+  - `com.apple.FSEvents` (claude's file watcher; claude ran as before);
+  - `com.apple.SystemConfiguration.configd` (curl's proxy lookup; curl still connected);
+  - the Keychain daemons.
+
+  DNS goes through the mDNSResponder socket, and TLS needed no service. These are never allowed, whatever a denial names (`MACH_NEVER`, checked by a test): WindowServer, `com.apple.CARenderServer`, `tccd`, the accessibility server, the LaunchServices daemons, the Keychain daemons and cfprefsd. The one exception: a login that opts into the Keychain gets the Keychain daemons (`KEYCHAIN_SERVICES`), since its login lives there. Real-sandbox tests with controls show:
+  - a listen-only key tap is NULL and the on-screen window-title count is 0 (outside: a tap, and 45 titled windows);
+  - WindowServer, tccd, cfprefsd, LaunchServices, the pasteboard and FSEvents cannot be looked up;
+  - user lookups still work.
+
+  The tmux server is not started with its responsibility disclaimed or from a LaunchAgent. The disclaim is a private macOS call with no stable, supported interface. Moving the loop to a LaunchAgent changes how the owner starts it (an Orca automation). With WindowServer and tccd unreachable, the TCC rights a run inherits have nothing to act through.
+- **Preferences.** `(deny user-preference-read user-preference-write)`, then reads of `kCFPreferencesAnyApplication` only. cfprefsd runs outside the sandbox and reads and writes `~/Library/Preferences` for its caller, past the home deny. A real-sandbox test with a probe domain this test makes and deletes (never a real app's) shows that a run cannot read it or write to it. The control without the rules can do both. Claude, the hooks and git asked for no other domain.
+- **Programs and apps.** It denies `lsopen` (an app opened through LaunchServices runs outside the sandbox; with the rule, `LSOpenCFURLRef` fails and the app never runs, and a real-sandbox test with a control proves it). It denies starting `git-credential-osxkeychain`, `osascript`, `open`, `shortcuts` and `launchctl`, and sending Apple events. A fake-API run of claude tried none of these programs. A copy of a platform binary made by the run (a copied `launchctl`) is killed on start by macOS's launch constraints, not by this profile. Unless the login opts into the Keychain, it also denies `/usr/bin/security`.
+- **Loopback is denied** (`(remote ip "localhost:*")`), and so is outbound IPv6 TCP and UDP (`(remote tcp6 "*:*") (remote udp6 "*:*")`). The user's local services run outside the sandbox: other Claude Code sessions, GUI automation apps, model servers. A review reached 31 of 34 local listeners from inside the earlier profile. On macOS the localhost rule also stops connects to the machine's own LAN address. But the third review got past it with an IPv4-mapped IPv6 address (`::ffff:127.0.0.1`, `::ffff:<LAN>`), hence the IPv6 deny; the API is reached over IPv4.
+
+  The reviewer's suggested `(remote ip6 "*:*")` was not used. Probed on macOS 26, it silently switches the IPv4 localhost rule off: 127.0.0.1 became reachable again. Real-sandbox tests with controls cover 127.0.0.1, the LAN address, both mapped forms and `::1` over TCP, and 127.0.0.1 and its mapped form over UDP. The login needs no local proxy: the harness's default `claude_bin` is the real binary, and claude reached a fake API only through a hole the probe opened for that one port.
+- **Remote IPv4 stays open.** Claude needs its API. SBPL cannot filter outbound connections by hostname, only by address and port, so a hostname allowlist is not possible. Limiting outbound TCP to `*:443` was considered. It would only narrow which remote ports a run may use, not what it can send out (and mapped loopback on 443 would have stayed open without the IPv6 deny). So it was not added. What a run can read (the task's code, its own run) it can send out.
 
 ## The login
 
 - **Each run gets a throwaway copy of the login's config dir**, `<data_dir>/run-config/<run-id>/`, made by the harness before the launch and removed at the finish. The copy holds:
-  - the settings files, copied without `env`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport` and `otelHeadersHelper`. Owners keep tokens there, and the copy is readable by the run. Hooks and everything else stay. So **runs do not get the login's settings `env`**. The run cannot read the original settings files, of the login or of `~/.claude`. On the real login the copy kept the same six hook events;
+  - the settings files, cut down to an allowlist of keys (`SETTINGS_KEPT`: `hooks`, `permissions`, `model`, `skillOverrides`, `theme`). Owners keep tokens in `env`, the credential helpers (`apiKeyHelper` and the rest) hand them out, and a `statusLine` command line may hold one; the copy is readable by the run. An allowlist also keeps out any credential setting Claude Code adds later. So **runs do not get the login's settings `env`**, its credential helpers, its status line or its plugins. A token written into a hook's command line still reaches the run, since the hooks are kept. The run cannot read the original settings files, of the login or of `~/.claude`;
   - a fresh `.claude.json` with a few onboarding keys;
   - an empty `projects/`;
   - links to the setup entries.
@@ -72,8 +100,8 @@ It starts `(version 1)` `(allow default)`, then narrows. Paths are made real bef
   - a direct `sysctl(KERN_PROCARGS2)` read showed no environment, but it showed none outside the sandbox either, so that test settles nothing.
 
   So a run reading claude's own environment is not ruled out. A setup token is long-lived. Treat it as exposed to the runs of that login, and revoke it if a run is suspected.
-- **Keychain (opt-in, unsafe).** Claude Code keeps an interactive login in the Keychain, and a run that can read the Keychain can read other tools' logins too. In an earlier test, gh's token item was readable (exit codes only, no value printed). So `keychain = true` is an explicit opt-in, refused for the work classes. A copied config dir is not logged in by itself. With `CLAUDE_SECURESTORAGE_CONFIG_DIR` set to the real dir, it is. That variable is also undocumented, found in and verified on 2.1.353. Before every Keychain launch, the harness runs `claude auth status` under the run's profile. If it is not logged in, the launch fails with a message naming the variable. It never falls back to the real config dir. That check gets the run's environment through `env=`, never in its argv, and its leftover processes are reaped. The real login check (Keychain mode, `claude -p ok --model haiku` under this profile) passed, and passed again after the second review's profile changes. Both times the transcript landed in the copy, and the real config dir got nothing.
-- **claude_bin must be the real binary.** Each loop start runs `claude --version` (no model call) under a throwaway profile built like a run's. Links are resolved, so the real install folder is allowed. A wrapper script whose real binary lies outside what a run may read fails this check, and the loop refuses to start with a message to point `claude_bin` at the real binary (the file `~/.local/bin/claude` links to).
+- **Keychain (opt-in, unsafe).** Claude Code keeps an interactive login in the Keychain, and a run that can read the Keychain can read other tools' logins too. In an earlier test, gh's token item was readable (exit codes only, no value printed). So `keychain = true` is an explicit opt-in, refused for the work classes. A copied config dir is not logged in by itself. With `CLAUDE_SECURESTORAGE_CONFIG_DIR` set to the real dir, it is. That variable is also undocumented, found in and verified on 2.1.353. Before every Keychain launch, the harness runs `claude auth status` under the run's profile. If it is not logged in, the launch fails with a message naming the variable. It never falls back to the real config dir. That check gets the run's environment through `env=`, never in its argv, and its leftover processes are reaped. The real login check (Keychain mode, `claude -p ok --model haiku` under this profile) passed three times: first, after the second review's changes, and after the third's (the mach allowlist with the Keychain daemons added for the opt-in). Each time the transcript landed in the copy, and the real config dir got nothing. In Keychain mode claude and `security` also asked for `com.apple.trustd.agent` and `com.apple.analyticsd`; both were denied, and the login still worked.
+- **claude_bin must be the real binary.** The loop runs `claude --version` (no model call) under a throwaway profile built like a run's, at its start and again before every launch, together with the input check (owner, mode, links). A process that got outside the sandbox could otherwise swap `claude_bin` partway through the night. Links are resolved, so the real install folder is allowed. A wrapper script whose real binary lies outside what a run may read fails this check. At the start the loop then refuses to run; before a launch, the night stops there and the owner is alerted. The message says to point `claude_bin` at the real binary (the file `~/.local/bin/claude` links to).
 - **Owner step before round 1:** run `claude setup-token` for each login, set its `token_file`, then do the login check (one `run-one` smoke test). The `token_file` login check has not been run here.
 - **The harness's own headless calls** (the judge, the quota probe, the planter) are not sandboxed. Claude Code reads `CLAUDE.md` and settings from its working dir and the folders above it. So each call works in a fresh folder under `<data_dir>/harness-cwd/`, which no run can write. A `token_file` login's calls get its token, since a setup-token login has no Keychain item to fall back on.
 
@@ -90,7 +118,7 @@ The finish tries this up to three times. If anything survives, the run is **held
 - Nothing in the run dir is written or deleted, since a survivor could still swap it for a link.
 - The checkout, config copy and profile stay.
 - Every reader of a run's status (judge, report, round, loop) takes that record over the run dir's `status.json`.
-- The loop tries the kill again at its start, after every run and at its end (also when the night stops early). Each try that still finds survivors alerts the owner (one notification per run). Once none is left, it writes the final status into the run dir, deletes the harness's files a survivor may have planted, and removes the record.
+- The loop tries the kill again at its start, after every run and at its end (also when the night stops early). Each try that still finds survivors alerts the owner (one notification per run). A held run that no round plans has nowhere to record the alert, so the loop logs that the alert was not sent instead. Once none is left, it writes the final status into the run dir, deletes the harness's files a survivor may have planted, and removes the record.
 
 Without survivors, the finish opens the run dir once with `O_DIRECTORY|O_NOFOLLOW` and does every write and delete relative to that fd.
 
@@ -106,16 +134,21 @@ Without survivors, the finish opens the run dir once with `O_DIRECTORY|O_NOFOLLO
 - `sandbox-exec` is deprecated by Apple, and its profile language (SBPL) is undocumented. It still works on current macOS, and Apple's own services use the same language. If it disappears, runs refuse to start rather than run without it. The harness is macOS-only.
 - SBPL has a trap: a rule naming one operation (`file-read-data`) beats a wildcard (`file-read*`) whatever the order. So every allow and deny pair names the same operations.
 - Two undocumented Claude Code variables are relied on: `CLAUDE_CODE_TMPDIR` (all modes) and `CLAUDE_SECURESTORAGE_CONFIG_DIR` (Keychain mode only). Both fail closed: a denied write, or a refused launch.
-- **Runs are not hermetic.** The owner's setup entries load in every run: settings (without `env` and the credential helpers), `CLAUDE.md`, skills, commands, agents, hooks. So the owner's hooks run inside the sandbox. In the fake-API probe, no owner hook blocked a tool call. Earlier, when `~/.claude` was wholly unreadable, the owner's PreToolUse guard hook (a script under `~/.claude/skills/`) failed and blocked Bash. These reads are denied and not followed:
+- **Runs are not hermetic.** The owner's setup entries load in every run: settings (the `SETTINGS_KEPT` keys, hooks included), `CLAUDE.md`, skills, commands, agents, hooks. So the owner's hooks run inside the sandbox. In the fake-API probe, no owner hook blocked a tool call. Earlier, when `~/.claude` was wholly unreadable, the owner's PreToolUse guard hook (a script under `~/.claude/skills/`) failed and blocked Bash. These reads are denied and not followed:
   - a plugin marketplace file under `~/.claude` (plugins are not on the allowlist);
   - an extra directory the owner's settings name inside the guarded repos root;
   - `~/.local/state/claude/locks`;
   - `~/.gitconfig` and `~/.config/git/ignore` (git warns once; the run's git config is `/dev/null` anyway).
 
   A hook that reads private notes outside these entries fails. Reads are not widened for it.
-- Not covered:
-  - Remote TCP is open, so what a run can read (the task's code, its own run) can be sent out.
-  - Mach and XPC services are not filtered beyond the ones named above. A service that acts on the run's behalf does so outside the profile, so another such route may exist.
-  - Reads outside the home, the guarded roots and the temp folders above are allowed, so system files and other users' world-readable files are readable.
+- Not covered (the remaining risks):
+  - **Remote IPv4 is open**, so what a run can read (the task's code, its own run) can be sent out to any host.
+  - **The Mach/XPC class is closed by allowlist, not by proof.** The three allowed services act for no one, but the allowlist was taken from the runs tried here. A Claude Code update that needs another service fails closed, with a denial in the kernel log. Services reached by other routes than `mach-lookup` were not surveyed: distributed notifications, Quick Look, Spotlight importers, `pluginkit`, `sharingd`.
+  - **TCC rights still reach the run's processes**, since the responsible app is not changed. With WindowServer and tccd unreachable, the key tap, window list and screen capture fail; a future route to a TCC-guarded service would carry them again.
+  - **The token is in claude's environment** (above): treat a setup token as exposed to its login's runs.
+  - **A token in a hook's command line** reaches the run, since the owner's hooks are kept.
+  - Reads outside the home, the guarded roots and the shared places above are allowed: system files, `/private/var/log`, `/Library/Logs` and other users' world-readable files.
   - The run can write its own `events.jsonl` and transcripts, so it can forge its own record (never another run's, the round dir or the harness's files).
-  - Folder names on the way to allowed paths can be listed.
+  - Folders on the way to allowed paths can be stat'ed, so a run can test whether a path it guesses exists.
+  - A survivor of a held run can live for up to one run's length before the next retry.
+  - The `token_file` login check has not been run for real here.

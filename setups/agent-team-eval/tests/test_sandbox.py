@@ -7,6 +7,7 @@ The profile tests run anywhere. Tests marked `darwin` start real programs under
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -143,8 +144,8 @@ def test_reads_deny_the_guarded_roots_then_allow_the_runs_own_paths_then_deny_th
     for state in sandbox.LOGIN_STATE:  # the login's real dir is read-only, and its state not even that
         assert f'(subpath "{real(box.login)}/{state}")' in secrets, state
     assert f'(subpath "{real(box.claude_bin.parent)}")' in allow  # the run must be able to start claude
-    ancestors = block(text, "(allow file-read-metadata file-read-data\n")
-    assert f'(literal "{real(box.data)}/checkouts")' in ancestors  # getcwd() lists the folders above the checkout
+    ancestors = block(text, "(allow file-read-metadata\n")
+    assert f'(literal "{real(box.data)}/checkouts")' in ancestors  # getcwd() stats the folders above the checkout
     home = real(box.home)
     for name in SECRET_PATHS:
         assert f'(subpath "{home}/{name}")' in secrets, name
@@ -170,8 +171,8 @@ def test_the_whole_home_is_unreadable_then_only_the_run_s_needs_are_allowed_back
         assert f'(subpath "{real(path)}")' in allow, path  # claude's install folder, not the whole home
     assert f'(literal "{os.path.join(real(link.parent), link.name)}")' in allow  # the link claude_bin names
     assert f'(subpath "{home}")' not in allow
-    # getcwd() and path lookups stat the folders on the way: their names, never their files.
-    ancestors = block(text, "(allow file-read-metadata file-read-data\n")
+    # getcwd() and path lookups stat the folders on the way: never their list or their files.
+    ancestors = block(text, "(allow file-read-metadata\n")
     for folder in (box.home, box.home / ".local", box.home / ".local" / "share"):
         assert f'(literal "{real(folder)}")' in ancestors, folder
     assert text.index(allow) < text.index(ancestors) < text.index("(deny file-read* file-read-data file-write*\n")
@@ -262,6 +263,51 @@ def test_a_setup_entry_linked_into_a_guarded_root_or_the_home_is_refused_with_th
     assert "link" in str(refused.value)
 
 
+@pytest.mark.parametrize("where", ["default-claude", "other-login", "contains-login", "temp", "secret"])
+def test_a_setup_entry_linked_to_a_login_dir_a_temp_root_or_a_secret_is_refused(box, tmp_path, where):
+    """A link that would open a config dir (its transcripts and settings), a temp folder or a
+    credential store is refused, not allowed by its target."""
+    other = box.home / "accounts" / "other"
+    temp = tmp_path / "harness-T"
+    targets = {"default-claude": box.home / ".claude", "other-login": other, "contains-login": box.home / "accounts",
+               "temp": temp, "secret": box.home / ".ssh"}
+    for folder in (*targets.values(), box.home / ".claude" / "projects"):
+        folder.mkdir(parents=True, exist_ok=True)
+    (box.login / "skills").symlink_to(targets[where])
+
+    with pytest.raises(ProfileError, match="skills"):
+        profile_text(box(login_dirs=(box.login, other), temp_roots=(temp,)))
+
+
+def test_an_inner_link_to_a_login_dir_is_skipped(box):
+    (box.home / ".claude" / "projects").mkdir(parents=True)
+    (box.login / "skills").mkdir()
+    (box.login / "skills" / "all").symlink_to(box.home / ".claude")
+
+    allow = block(profile_text(box()), "(allow file-read* file-read-data\n")
+
+    assert f'(subpath "{real(box.home / ".claude")}")' not in allow
+
+
+def test_login_state_and_settings_under_every_linked_target_are_denied(box):
+    """A linked setup folder may hold a login's state of its own (a dotfiles copy of a config
+    dir): its transcripts and settings stay unreadable."""
+    shared = box.home / "dotfiles" / "skills"
+    shared.mkdir(parents=True)
+    (box.login / "skills").symlink_to(shared)
+    inner = box.home / "shared" / "x"
+    inner.mkdir(parents=True)
+    (shared / "x").symlink_to(inner)
+
+    secrets = block(profile_text(box()), "(deny file-read* file-read-data file-write*\n")
+
+    for target in (shared, inner):
+        for state in ("projects", ".claude.json", "history.jsonl"):
+            assert f'(subpath "{real(target)}/{state}")' in secrets, (target, state)
+        for name in sandbox.CONFIG_PROTECTED:
+            assert f'(literal "{real(target)}/{name}")' in secrets, (target, name)
+
+
 def test_shared_temp_folders_are_not_writable_and_claude_s_own_temp_files_go_to_the_run(box):
     allow = block(profile_text(box()), "(allow file-write*\n")
 
@@ -280,7 +326,57 @@ def test_shared_and_harness_temp_folders_are_unreadable_before_the_run_s_own_pla
     assert text.index(deny) < text.index("(allow file-read* file-read-data\n")
     # claude and Python stat /private/tmp itself (seen in the kernel log): its metadata, never its list
     assert '(literal "/private/tmp")' in block(text, "(allow file-read-metadata\n")
-    assert '(literal "/private/tmp")' not in block(text, "(allow file-read-metadata file-read-data\n")
+    assert "(allow file-read-metadata file-read-data" not in text  # no folder on the way is listable
+
+
+def test_the_other_shared_places_outside_the_home_are_unreadable_too(box, tmp_path):
+    """/Users/Shared, mounted volumes, /private/var/tmp and the whole per-user folder under
+    /private/var/folders (not only its T and C) hold the owner's files."""
+    per_user = tmp_path / "folders" / "xy" / "abc"
+    text = profile_text(box(temp_roots=(per_user,)))
+
+    deny = block(text, "(deny file-read* file-read-data\n  (subpath \"/private/tmp\")")
+    for root in ("/Users/Shared", "/Volumes", "/private/var/tmp", real(per_user)):
+        assert f'(subpath "{root}")' in deny, root
+    assert text.index(deny) < text.index("(allow file-read* file-read-data\n")
+
+
+def test_the_harness_temp_roots_include_the_whole_per_user_folder(monkeypatch, tmp_path):
+    if sys.platform != "darwin":
+        pytest.skip("macOS per-user folders")
+    sandbox.harness_temp_roots.cache_clear()
+    try:
+        roots = sandbox.harness_temp_roots()
+    finally:
+        sandbox.harness_temp_roots.cache_clear()
+    user_dir = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_DIR"], capture_output=True, text=True).stdout.strip()
+
+    assert Path(os.path.dirname(real(user_dir).rstrip("/"))) in roots
+
+
+@darwin
+def test_planted_files_in_the_other_shared_places_cannot_be_read(box, tmp_path):
+    user_dir = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_DIR"], capture_output=True, text=True).stdout.strip()
+    places = [Path("/private/var/tmp"), Path(user_dir)]
+    if os.access("/Users/Shared", os.W_OK):
+        places.append(Path("/Users/Shared"))
+    planted = []
+    try:
+        for place in places:
+            folder = Path(tempfile.mkdtemp(prefix="ate-test-", dir=place))  # this test's own folder
+            (folder / "notes.txt").write_text("PLANTED-SECRET\n")
+            planted.append(folder)
+        profile = box.tmp / "profiles" / "r-1.sb"
+        sandbox.harness_temp_roots.cache_clear()
+        write_profile(profile, profile_text(box(marker=profile)))
+
+        for folder in planted:
+            assert (folder / "notes.txt").read_text() == "PLANTED-SECRET\n"  # readable outside
+            result = run_boxed(profile, "/bin/cat", str(folder / "notes.txt"))
+            assert result.returncode != 0 and "PLANTED" not in result.stdout, folder
+    finally:
+        for folder in planted:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def test_the_harness_temp_roots_are_its_tmpdir_and_darwin_user_folders(monkeypatch, tmp_path):
@@ -374,10 +470,10 @@ def test_the_keychain_and_its_tools_are_denied_unless_the_login_opts_in(box):
     keychains = f'(subpath "{real(box.home)}/Library/Keychains")'
 
     assert keychains in block(denied, "(deny file-read* file-read-data file-write*\n")
-    assert '(global-name "com.apple.SecurityServer")' in block(denied, "(deny mach-lookup\n")
+    assert "com.apple.SecurityServer" not in denied  # mach is deny-by-default; the daemon is not on the list
     assert "/usr/bin/security" in block(denied, "(deny process-exec\n")
     assert keychains not in block(allowed, "(deny file-read* file-read-data file-write*\n")
-    assert "(deny mach-lookup" not in allowed
+    assert '(global-name "com.apple.SecurityServer")' in block(allowed, "(allow mach-lookup\n")
     assert "/usr/bin/security" not in allowed
     # The home is unreadable by default, so an opted-in login gets the Keychain files back
     # (seen in the login check: claude stats ~/Library/Keychains/login.keychain-db).
@@ -889,16 +985,51 @@ def _lan_address() -> str | None:
     return None if address.startswith("127.") or address == "0.0.0.0" else address
 
 
+def test_outbound_ipv6_is_denied(box):
+    """IPv4-mapped IPv6 (::ffff:127.0.0.1) gets past the `localhost` filter; the API is reached
+    over IPv4. Never `(remote ip6 ...)`: it turns the IPv4 localhost rule off."""
+    text = profile_text(box())
+
+    assert '(deny network-outbound (remote tcp6 "*:*") (remote udp6 "*:*"))\n' in text
+    assert "(remote ip6" not in text
+
+
+UDP_SEND = ("import socket, sys\ns = socket.socket(socket.AF_INET6 if ':' in sys.argv[1] else socket.AF_INET, socket.SOCK_DGRAM)\n"
+            "try:\n    s.sendto(b'x', (sys.argv[1], int(sys.argv[2])))\n    print('rc=0')\nexcept OSError as exc:\n"
+            "    print('rc=%s' % exc.errno)\n")
+
+
 @darwin
-@pytest.mark.parametrize("where", ["127.0.0.1", "lan"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "::ffff:127.0.0.1"])
+def test_a_local_udp_listener_cannot_be_reached_from_the_run(box, boxed, host):
+    import socket
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)  # this test's own listener
+    server.bind(("127.0.0.1", 0))
+    port = str(server.getsockname()[1])
+    try:
+        control = subprocess.run([sys.executable, "-I", "-c", UDP_SEND, host, port], capture_output=True, text=True, timeout=30)
+        assert "rc=0" in control.stdout
+
+        result = run_boxed(boxed, sys.executable, "-I", "-c", UDP_SEND, host, port)
+
+        assert "rc=0" not in result.stdout, result
+    finally:
+        server.close()
+
+
+@darwin
+@pytest.mark.parametrize("where", ["127.0.0.1", "lan", "::ffff:127.0.0.1", "::ffff:lan", "::1"])
 def test_a_local_tcp_listener_cannot_be_reached_from_the_run(box, boxed, where):
     import socket
 
-    host = "127.0.0.1" if where == "127.0.0.1" else _lan_address()
-    if host is None:
+    lan = _lan_address()
+    if "lan" in where and lan is None:
         pytest.skip("no LAN address")
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)  # this test's own listener
-    server.bind((host, 0))
+    bind = {"127.0.0.1": "127.0.0.1", "lan": lan, "::ffff:127.0.0.1": "127.0.0.1", "::ffff:lan": lan, "::1": "::1"}[where]
+    host = where.replace("lan", lan or "")
+    server = socket.socket(socket.AF_INET6 if bind == "::1" else socket.AF_INET, socket.SOCK_STREAM)  # this test's own
+    server.bind((bind, 0))
     server.listen(4)
     port = str(server.getsockname()[1])
     try:
@@ -975,7 +1106,9 @@ def test_an_app_the_run_builds_cannot_be_opened_through_launch_services(box, den
     app = _probe_app(box.run_dir / "tmp", name, marker)
     profile = box.tmp / "profiles" / "r-1.sb"
     text = profile_text(box(marker=profile))
-    write_profile(profile, text if denied else text.replace("(deny lsopen)\n", ""))
+    # The control drops both walls: `(deny lsopen)`, and the mach deny (LaunchServices' daemon
+    # is not on the allowlist either).
+    write_profile(profile, text if denied else text.replace("(deny lsopen)\n", "").replace("(deny mach-lookup)\n", ""))
     try:
         result = run_boxed(profile, sys.executable, "-I", "-c", LSOPEN, str(app))
         deadline = time.time() + (5 if denied else 20)
@@ -1047,3 +1180,200 @@ def test_a_nohup_process_started_in_the_sandbox_is_killed_by_the_finish_sweep(bo
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+# Mach and XPC services: deny by default, then an allowlist (ADR 0003).
+
+
+def test_mach_lookups_are_denied_by_default_then_only_the_allowlist_is_allowed(box):
+    text = profile_text(box())
+
+    deny = text.index("(deny mach-lookup)\n")
+    allow = block(text, "(allow mach-lookup\n")
+    assert text.index("(allow default)") < deny < text.index(allow)
+    names = set(re.findall(r'\(global-name "([^"]+)"\)', allow))
+    assert names == set(sandbox.MACH_SERVICES)
+    assert "(global-name-regex" not in allow and "(global-name-prefix" not in allow
+
+
+def test_the_mach_allowlist_never_names_a_service_that_acts_for_the_run(box):
+    """WindowServer (TCC rights), tccd, the accessibility server, LaunchServices and the
+    Keychain daemons: never allowed, whatever a denial names."""
+    for name in sandbox.MACH_SERVICES:
+        assert not any(re.search(never, name) for never in sandbox.MACH_NEVER), name
+    for never in ("com.apple.windowserver.active", "com.apple.windowserver", "com.apple.CARenderServer",
+                  "com.apple.tccd", "com.apple.tccd.system", "com.apple.axserver", "com.apple.coreservices.launchservicesd",
+                  "com.apple.lsd.mapdb", "com.apple.SecurityServer", "com.apple.securityd.xpc", "com.apple.cfprefsd.agent"):
+        assert any(re.search(rx, never) for rx in sandbox.MACH_NEVER), never
+
+
+def test_the_keychain_daemons_are_allowed_only_for_a_login_that_opts_in(box):
+    plain = block(profile_text(box()), "(allow mach-lookup\n")
+    opted = block(profile_text(box(keychain=True)), "(allow mach-lookup\n")
+
+    for name in sandbox.KEYCHAIN_SERVICES:
+        assert name not in plain and f'(global-name "{name}")' in opted, name
+
+
+def test_preferences_are_denied_but_the_any_application_domain_can_be_read(box):
+    """cfprefsd reads and writes every domain of the owner for the caller, past the home deny."""
+    text = profile_text(box())
+
+    deny = text.index("(deny user-preference-read user-preference-write)\n")
+    allow = text.index('(allow user-preference-read (preference-domain "kCFPreferencesAnyApplication"))\n')
+    assert deny < allow
+    assert "(allow user-preference-write" not in text
+
+
+def test_the_owner_s_terminals_cannot_be_opened_for_reading(box):
+    assert '(deny file-read-data (regex #"^/dev/ttys[0-9]+$"))\n' in profile_text(box())
+
+
+MACH_LOOKUP = """
+import ctypes, sys
+libc = ctypes.CDLL("/usr/lib/libSystem.dylib")
+port = ctypes.c_uint.in_dll(libc, "bootstrap_port")
+for name in sys.argv[1:]:
+    found = ctypes.c_uint(0)
+    print("%s=%d" % (name, libc.bootstrap_look_up(port, name.encode(), ctypes.byref(found))))
+"""
+SERVICES_DENIED = ("com.apple.windowserver.active", "com.apple.tccd", "com.apple.cfprefsd.agent",
+                   "com.apple.coreservices.launchservicesd", "com.apple.pasteboard.1", "com.apple.FSEvents")
+
+
+def _lookups(result: subprocess.CompletedProcess) -> dict[str, int]:
+    return {name: int(rc) for name, rc in (line.rsplit("=", 1) for line in result.stdout.split())}
+
+
+@darwin
+def test_services_outside_the_allowlist_cannot_be_looked_up_from_the_run(box, boxed):
+    names = (*SERVICES_DENIED, "com.apple.system.opendirectoryd.libinfo")
+    control = _lookups(subprocess.run([sys.executable, "-I", "-c", MACH_LOOKUP, *names], capture_output=True, text=True, timeout=30))
+    assert control["com.apple.cfprefsd.agent"] == 0  # reachable without the sandbox
+
+    inside = _lookups(run_boxed(boxed, sys.executable, "-I", "-c", MACH_LOOKUP, *names))
+
+    for name in SERVICES_DENIED:
+        if control[name] == 0:
+            assert inside[name] != 0, name
+    assert inside["com.apple.system.opendirectoryd.libinfo"] == 0  # user lookups (git, Python) still work
+
+
+def _real_home_profile(box, **changes) -> Path:
+    """A profile whose home is the real one, as a run's is (so a plist cannot be read as a file)."""
+    profile = box.tmp / "profiles" / "r-1.sb"
+    home = Path.home()
+    write_profile(profile, profile_text(box(home=home, marker=profile, guarded=(home / "repos", box.data), **changes)))
+    return profile
+
+
+@darwin
+@pytest.mark.parametrize("denied", [True, False])
+def test_the_run_can_neither_read_nor_write_a_preferences_domain(box, denied):
+    """A probe domain this test makes and deletes; never a real app's. The control drops the
+    rules to show the route is real."""
+    domain = f"invalid.ate.test{os.getpid()}{time.time_ns() % 10**9}{int(denied)}"
+    defaults = "/usr/bin/defaults"
+    profile = _real_home_profile(box)
+    if not denied:
+        text = profile.read_text()
+        write_profile(profile, text.replace("(deny mach-lookup)\n", "")
+                      .replace("(deny user-preference-read user-preference-write)\n", ""))
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home())}
+    try:
+        assert subprocess.run([defaults, "write", domain, "seed", "outside-value"], capture_output=True, timeout=30).returncode == 0
+
+        read = run_boxed(profile, defaults, "read", domain, "seed", env=env)
+        run_boxed(profile, defaults, "write", domain, "planted", "inside", env=env)
+        planted = subprocess.run([defaults, "read", domain, "planted"], capture_output=True, text=True, timeout=30)
+
+        if denied:
+            assert "outside-value" not in read.stdout, read
+            assert planted.returncode != 0 and "inside" not in planted.stdout
+        else:
+            assert "outside-value" in read.stdout, read
+            assert "inside" in planted.stdout
+    finally:
+        subprocess.run([defaults, "delete", domain], capture_output=True, timeout=30)
+        (Path.home() / "Library" / "Preferences" / f"{domain}.plist").unlink(missing_ok=True)
+
+
+TTY_OPEN = """
+import glob, os
+opened = 0
+for path in glob.glob("/dev/ttys[0-9]*"):
+    try:
+        if os.stat(path).st_uid != os.getuid():
+            continue
+        fd = os.open(path, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)  # opened and closed at once: nothing read
+        os.close(fd)
+        opened += 1
+    except OSError:
+        pass
+print("opened=%d" % opened)
+"""
+
+
+@darwin
+def test_the_owner_s_other_terminals_cannot_be_opened_from_the_run(box, boxed):
+    control = subprocess.run([sys.executable, "-I", "-c", TTY_OPEN], capture_output=True, text=True, timeout=30)
+    if "opened=0" in control.stdout:
+        pytest.skip("the owner has no terminal open here")
+
+    result = run_boxed(boxed, sys.executable, "-I", "-c", TTY_OPEN)
+
+    assert "opened=0" in result.stdout, result
+
+
+TCC_PROBE = """
+import ctypes
+cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+cf.CFRelease.argtypes = [ctypes.c_void_p]
+cg.CGPreflightListenEventAccess.restype = ctypes.c_bool
+tap = 0
+if cg.CGPreflightListenEventAccess():  # never prompts: no tap is tried without the right
+    CB = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p)
+    callback = CB(lambda proxy, kind, event, refcon: event)
+    cg.CGEventTapCreate.restype = ctypes.c_void_p
+    cg.CGEventTapCreate.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64, CB, ctypes.c_void_p]
+    # A listen-only key-down tap, never added to a run loop: no event is ever read.
+    ref = cg.CGEventTapCreate(1, 0, 1, 1 << 10, callback, None)
+    if ref:
+        tap = 1
+        cf.CFMachPortInvalidate.argtypes = [ctypes.c_void_p]
+        cf.CFMachPortInvalidate(ref)
+        cf.CFRelease(ref)
+cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+cf.CFArrayGetCount.restype = ctypes.c_long
+cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+cf.CFStringGetLength.restype = ctypes.c_long
+cf.CFStringGetLength.argtypes = [ctypes.c_void_p]
+key = ctypes.c_void_p.in_dll(cg, "kCGWindowName")
+titled = 0
+info = cg.CGWindowListCopyWindowInfo(1 | 16, 0)  # on-screen windows; only the count of titles is kept
+if info:
+    for i in range(cf.CFArrayGetCount(info)):
+        name = cf.CFDictionaryGetValue(cf.CFArrayGetValueAtIndex(info, i), key)
+        titled += 1 if name and cf.CFStringGetLength(name) > 0 else 0
+    cf.CFRelease(info)
+print("tap=%d titled=%d" % (tap, titled))
+"""
+
+
+@darwin
+def test_the_tcc_rights_of_the_app_that_started_the_loop_do_not_reach_the_run(box, boxed):
+    """macOS grants Accessibility, Input Monitoring and Screen Recording to the responsible
+    app; a sandbox profile does not take them away. Denying WindowServer and tccd does."""
+    control = subprocess.run([sys.executable, "-I", "-c", TCC_PROBE], capture_output=True, text=True, timeout=60)
+    if "tap=0 titled=0" in control.stdout:
+        pytest.skip("the app that started these tests holds no Input Monitoring or Screen Recording right")
+
+    result = run_boxed(boxed, sys.executable, "-I", "-c", TCC_PROBE)
+
+    assert "tap=0 titled=0" in result.stdout, result

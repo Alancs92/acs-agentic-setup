@@ -39,7 +39,7 @@ from harness.launch import (
     session_env,
     start_run,
 )
-from harness import sandbox
+from harness import launch, sandbox
 from harness.metrics import project_slug
 from harness.settings import review_record_dirs
 from harness.tasks import APPROVED, PENDING, Finding, Task, TaskSet, load_task_file, save_set
@@ -750,6 +750,23 @@ def test_the_copy_s_settings_drop_env_and_credential_helpers_but_keep_hooks(worl
     copied = json.loads((plan.config_dir / name).read_text())
     assert copied == {"model": "x", "hooks": hooks}
     assert not (plan.config_dir / name).is_symlink()
+
+
+def test_the_copy_s_settings_keep_only_an_allowlist_of_keys(world):
+    """A denylist misses the next credential setting, or a token in a statusLine command: keep
+    only what a run needs (hooks, permissions and a few harmless keys)."""
+    hooks = {"Stop": [{"hooks": [{"type": "command", "command": "~/.claude/hooks/stop.py"}]}]}
+    (world.login_dir / "settings.json").write_text(json.dumps({
+        "hooks": hooks, "permissions": {"allow": ["Bash(ls)"]}, "model": "x",
+        "statusLine": {"type": "command", "command": "status --token owner-value"},
+        "someFutureCredentialHelper": "~/bin/cred", "enabledPlugins": {"p@m": True},
+        "extraKnownMarketplaces": {"m": {"source": {"source": "github", "repo": "o/m"}}}}))
+    plan = world.plan("a-solo")
+    prepare_run(plan, env=world.git_env)
+
+    copied = json.loads((plan.config_dir / "settings.json").read_text())
+    assert copied == {"hooks": hooks, "permissions": {"allow": ["Bash(ls)"]}, "model": "x"}
+    assert set(launch.SETTINGS_KEPT) >= {"hooks", "permissions"}
 
 
 def test_the_copy_links_only_the_setup_allowlist(world):

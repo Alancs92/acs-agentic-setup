@@ -18,22 +18,28 @@ names the operations it overrides.
            deny again the login's settings.json and settings.local.json, the harness config
            file, claude_bin (the link and its target) and the data dir outside this run's
            own paths.
-  reads    deny the contents of the guarded roots (settings.guarded_roots: ~/repos, the
-           work repos, the review-record folders, the data dir, past session state); allow
-           this run's own paths, claude_bin, the hooks and the Python that runs them, the
-           login's teams/ and tasks/ (an agent team keeps its state there) and the folders
-           above the working dir (getcwd lists them); then deny every read and write of the
-           credential stores (SECRET_PATHS), the login's token file, the SSH agent socket
-           and the profile itself.
+  reads    deny the whole home and the shared places outside it (SHARED_READ_DENIED, the
+           per-user folder, $TMPDIR) and the contents of the guarded roots
+           (settings.guarded_roots: ~/repos, the work repos, the review-record folders, the
+           data dir, past session state); allow this run's own paths, its config copy, the
+           login's setup (SETUP_ENTRIES), claude_bin, the hooks and the Python that runs
+           them; let the folders on the way be stat'ed, never listed; then deny every read
+           and write of the credential stores (SECRET_PATHS), the token files, the SSH agent
+           socket, the logins' state and settings, and the profile itself. The user's
+           terminals (/dev/ttys*) cannot be opened.
+  mach     deny every lookup, then allow MACH_SERVICES only: a system service acts for its
+           caller outside the sandbox (WindowServer with the TCC rights of the app that
+           started the loop, cfprefsd, LaunchServices). Preferences: none but reading the
+           any-application domain.
   keychain denied unless the login opts in (`keychain = true`): ~/Library/Keychains, the
-           security daemon and /usr/bin/security. Claude Code reads its own login from the
-           Keychain through /usr/bin/security, and that tool also hands out other items
-           (gh's token) with no prompt, so a run's login comes from a token file instead.
-  exec     deny git-credential-osxkeychain (wherever git keeps it), osascript and open,
-           and sending Apple events.
-  sockets  deny connecting to the SSH agent, launchd's per-user listeners and any tmux
-           server of the user (a tmux server runs outside the sandbox and would run any
-           command it is sent).
+           Keychain daemons (KEYCHAIN_SERVICES) and /usr/bin/security. That tool also hands
+           out other items (gh's token) with no prompt, so a run's login comes from a token
+           file instead.
+  exec     deny git-credential-osxkeychain (wherever git keeps it), osascript, open,
+           shortcuts and launchctl; deny lsopen and sending Apple events.
+  sockets  deny connecting to any unix socket but the run's own and DNS (the SSH agent,
+           launchd's listeners and the user's tmux servers named again); deny loopback and
+           outbound IPv6 TCP and UDP (a mapped address reaches loopback).
 
 `RunProcesses` finds every process of a run: the descendants and process group of the
 run's tmux pane, and every process of the user that carries this run's profile. The
@@ -89,8 +95,43 @@ HOME_READABLE = (".CFUserTextEncoding",)
 reads in every process. Everything else in the home is denied unless the run needs it."""
 
 KEYCHAINS = "Library/Keychains"
-SECURITY_SERVICES = ("com.apple.SecurityServer", "com.apple.securityd")
 SECURITY_TOOL = r"^/usr/bin/security$"
+
+MACH_SERVICES = (
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.notification_center",
+    "com.apple.logd",
+)
+"""The only Mach services a run may look up. Every other system service runs outside the
+sandbox and acts for its caller: WindowServer hands over the TCC rights (Accessibility,
+Input Monitoring, Screen Recording) of the app that started the loop, cfprefsd reads and
+writes every preferences domain of the owner, LaunchServices opens apps outside the sandbox.
+Each name here was taken from a kernel denial of a real run (claude, its hooks, git, Python,
+curl) under `(deny mach-lookup)`, and acts for no one: user and group lookups (getpwuid: git,
+Python, zsh), libnotify, and os_log. DNS goes through the mDNSResponder socket, TLS needs none.
+Denied and not needed: com.apple.FSEvents (claude's file watcher falls back), configd (curl's
+proxy lookup), the Keychain daemons. Add a name only when a denial shows a run needs it, and
+never one matching MACH_NEVER (ADR 0003)."""
+
+MACH_NEVER = (
+    r"^com\.apple\.windowserver", r"^com\.apple\.CARenderServer$", r"^com\.apple\.tccd", r"^com\.apple\.axserver",
+    r"^com\.apple\.coreservices\.launchservicesd", r"^com\.apple\.lsd\.", r"^com\.apple\.SecurityServer$",
+    r"^com\.apple\.securityd", r"^com\.apple\.cfprefsd\.",
+)
+"""Services MACH_SERVICES may never name, whatever a denial shows."""
+
+KEYCHAIN_SERVICES = ("com.apple.SecurityServer", "com.apple.securityd", "com.apple.securityd.xpc")
+"""The Keychain daemons: looked up only by a login that opts in (`keychain = true`, unsafe)."""
+
+TTYS = r"^/dev/ttys[0-9]+$"
+"""The user's terminals: never readable by path. The pane's own is an inherited fd, and
+/dev/tty is separate; a process reading another terminal would race its shell for what the
+owner types."""
+
+SHARED_READ_DENIED = ("/private/tmp", "/private/var/tmp", "/Users/Shared", "/Volumes")
+"""Places outside the home that hold the owner's files: other Claude Code sessions' tool
+output (/private/tmp/claude-<uid>), shared and older temp files, external drives and network
+shares. Unreadable, like the per-user folder and $TMPDIR (harness_temp_roots)."""
 
 CLAUDE_CODE_WRITES = (
     "session-env", "sessions", "shell-snapshots", "todos", "file-history", "plans",
@@ -140,17 +181,21 @@ class ProfileError(ValueError):
 
 @functools.lru_cache(maxsize=1)
 def harness_temp_roots() -> tuple[Path, ...]:
-    """The harness user's own temp and cache folders: $TMPDIR and macOS's per-user
-    DARWIN_USER_TEMP_DIR and DARWIN_USER_CACHE_DIR (under /private/var/folders). A run reads
-    none of them; it has its own tmp/ in the run dir."""
+    """The harness user's own temp and cache folders: $TMPDIR, macOS's per-user
+    DARWIN_USER_TEMP_DIR and DARWIN_USER_CACHE_DIR, and the whole per-user folder they lie in
+    (/private/var/folders/<x>/<y>, the parent of DARWIN_USER_DIR). A run reads none of them;
+    it has its own tmp/ in the run dir."""
     found = []
-    for name in ("DARWIN_USER_TEMP_DIR", "DARWIN_USER_CACHE_DIR"):
+    for name in ("DARWIN_USER_TEMP_DIR", "DARWIN_USER_CACHE_DIR", "DARWIN_USER_DIR"):
         try:
             out = subprocess.run(["/usr/bin/getconf", name], capture_output=True, text=True, timeout=10).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             out = ""
         if out:
             found.append(out)
+            per_user = os.path.dirname(real(out).rstrip("/"))
+            if name == "DARWIN_USER_DIR" and per_user.count("/") >= TEMP_PARENT.count("/") + 2:
+                found.append(per_user)  # /private/var/folders/<x>/<y>: never /private/var/folders itself
     if os.environ.get("TMPDIR"):
         found.append(os.environ["TMPDIR"])
     roots = []
@@ -195,6 +240,8 @@ class SandboxPaths:
     """The login's real config dir: readable (the owner's setup), never writable, its state denied."""
     temp_roots: tuple[Path, ...] = field(default_factory=lambda: harness_temp_roots())
     """The harness's own temp and cache folders: unreadable, like /private/tmp, except the run's own places."""
+    login_dirs: tuple[Path, ...] = ()
+    """Every configured login's real config dir: a setup link may not open one."""
 
 
 def real(path: str | Path) -> str:
@@ -285,12 +332,13 @@ def read_denied(p: SandboxPaths) -> list[str]:
 
 
 def _temp_roots(p: SandboxPaths) -> list[str]:
-    return list(dict.fromkeys([TEMP_ROOT, *[real(root) for root in p.temp_roots]]))
+    return list(dict.fromkeys([*SHARED_READ_DENIED, *[real(root) for root in p.temp_roots]]))
 
 
 def temp_read_denied(p: SandboxPaths) -> list[str]:
-    """/private/tmp and the harness's own temp and cache folders. The run's own places that
-    lie inside them (a test's tmp dir) are allowed back by the read allow that follows."""
+    """/private/tmp, the other shared places (SHARED_READ_DENIED) and the harness's own temp
+    and cache folders. The run's own places that lie inside them (a test's tmp dir) are
+    allowed back by the read allow that follows."""
     return [subpath(root) for root in _temp_roots(p)]
 
 
@@ -305,15 +353,26 @@ def setup_dirs(p: SandboxPaths) -> list[Path]:
 
 
 def _too_broad(p: SandboxPaths, target: str) -> str | None:
-    """Why a link target may not be allowed: it is the home or a folder above it, or it lies
-    in a guarded root. None if it may."""
+    """Why a link target may not be allowed, or None if it may. Refused: the home or a folder
+    above it; anything inside a guarded root; and anything that is, or holds, a configured
+    login's config dir, ~/.claude, a temp root or a credential store (SECRET_PATHS)."""
     home = real(p.home)
-    if home == target or home.startswith(target.rstrip("/") + "/"):
+
+    def holds(path: str) -> bool:
+        return target == path or path.startswith(target.rstrip("/") + "/")
+
+    if holds(home):
         return "the home or a folder above it"
     for root in p.guarded:
         g = real(root)
         if target == g or target.startswith(g + "/"):
             return f"inside the guarded root {g}"
+    logins = [*setup_dirs(p), *p.login_dirs]
+    for path, what in ([(real(d), "a login's config dir") for d in logins]
+                       + [(root, "a temp folder") for root in _temp_roots(p)]
+                       + [(f"{home}/{name}", "a credential store") for name in SECRET_PATHS]):
+        if holds(path):
+            return f"{what} ({path}) or a folder holding one"
     return None
 
 
@@ -426,8 +485,8 @@ def secret_filters(p: SandboxPaths) -> list[str]:
         filters.append(subpath(f"{home}/{KEYCHAINS}"))
     if p.marker is not None:
         filters.append(literal(real(p.marker)))
-    for setup in setup_dirs(p):
-        login = real(setup)
+    # The login dirs, and every linked setup target (it may hold a login's state of its own).
+    for login in dict.fromkeys([*(real(setup) for setup in setup_dirs(p)), *linked_setup(p)]):
         filters += [subpath(f"{login}/{name}") for name in LOGIN_STATE]
         filters += [literal(f"{login}/{name}") for name in CONFIG_PROTECTED]  # the run reads its copy's
         filters.append(f'(regex #"^{_regex(login)}/\\.claude\\.json")')  # its backups and temp files too
@@ -451,16 +510,26 @@ def profile_text(p: SandboxPaths) -> str:
     lines += _rule("deny", READ_DATA, read_denied(p), "the contents of the guarded roots (other runs, repos, known answers, past sessions)")
     lines += _rule("allow", f"{READ_ALL} {READ_DATA}", read_allowed(p),
                    "this run's own paths, its config copy, the login's setup (read-only), claude and its install folder, the hooks and their Python")
-    lines += _rule("allow", f"file-read-metadata {READ_DATA}", ancestors(p),
-                   "the folders on the way to those: their names, never their files")
-    lines += _rule("allow", "file-read-metadata", [literal(TEMP_ROOT)],
-                   "/private/tmp itself, which claude and Python stat: never its list or its files")
+    lines += _rule("allow", "file-read-metadata", [*ancestors(p), literal(TEMP_ROOT)],
+                   "the folders on the way to those, and /private/tmp itself (claude and Python stat it): "
+                   "stat only, never their list or their files")
     lines += _rule("deny", f"{READ_ALL} {READ_DATA} file-write*", secret_filters(p),
                    "credential stores, the token file, the SSH agent and this profile: never, whatever is allowed above")
+    lines += [";; the user's other terminals: never opened by path (the pane's own is an inherited fd)",
+              f'(deny {READ_DATA} (regex #"{TTYS}"))']
     lines.append("")
+    # Mach and XPC: a system service runs outside this sandbox and acts for its caller
+    # (WindowServer with the TCC rights of the app that started the loop, cfprefsd on every
+    # preferences domain, LaunchServices). So none, then the allowlist (MACH_SERVICES).
+    services = list(MACH_SERVICES) + (list(KEYCHAIN_SERVICES) if p.keychain else [])
+    lines += [";; Mach services: none, then the ones a run was seen to need", "(deny mach-lookup)"]
+    lines += _rule("allow", "mach-lookup", [f'(global-name "{name}")' for name in services],
+                   "user and group lookups, libnotify, os_log" + (" and the Keychain (the login opts in)" if p.keychain else ""))
+    lines += [";; preferences: cfprefsd would read and write every domain of the owner for the run",
+              "(deny user-preference-read user-preference-write)",
+              '(allow user-preference-read (preference-domain "kCFPreferencesAnyApplication"))']
     programs = list(DENIED_PROGRAMS)
     if not p.keychain:
-        lines += _rule("deny", "mach-lookup", [f'(global-name "{name}")' for name in SECURITY_SERVICES], "the Keychain's daemon")
         programs.append(SECURITY_TOOL)
     lines += _rule("deny", "process-exec", [f'(regex #"{rx}")' for rx in programs],
                    "programs that hand out credentials or run commands outside the sandbox")
@@ -487,8 +556,13 @@ def profile_text(p: SandboxPaths) -> str:
     lines += _rule("deny", "network-outbound", sockets, "the SSH agent, launchd's listeners and tmux servers, wherever the run's places are")
     # Loopback TCP: the user's local services (other Claude Code sessions, GUI automation
     # apps, model servers) run outside this sandbox. On macOS this also stops connects to the
-    # machine's own LAN address (tests/test_sandbox.py). Remote TCP stays open for the API.
-    lines += [";; loopback TCP: none", '(deny network-outbound (remote ip "localhost:*"))']
+    # machine's own LAN address (tests/test_sandbox.py). An IPv4-mapped IPv6 address
+    # (::ffff:127.0.0.1) gets past it, so outbound IPv6 TCP and UDP are denied too; the API is
+    # reached over IPv4. Not `(remote ip6 ...)`: on macOS 26 that rule switches the IPv4
+    # `localhost` rule above off (probed). Remote IPv4 stays open for the API.
+    lines += [";; loopback: none; IPv6: none (a mapped address reaches loopback)",
+              '(deny network-outbound (remote ip "localhost:*"))',
+              '(deny network-outbound (remote tcp6 "*:*") (remote udp6 "*:*"))']
     return "\n".join(lines) + "\n"
 
 

@@ -128,8 +128,10 @@ def run_nightly(
     out: Callable[[str], None] = print,
     clock: Callable[[], float] = time.time,
     seed: int | None = None,
+    input_check: Callable[[Config], str | None] = lambda config: None,
 ) -> int:
-    """One start of the loop. Exit codes: 0 the night ended as planned (round finished, a
+    """One start of the loop. `input_check` runs before each launch (`launch_problem` in
+    production): a non-None answer stops the night before that run. Exit codes: 0 the night ended as planned (round finished, a
     quota cap reached, or nothing to run); 1 it stopped on a problem (failed launches,
     unknown quota, judge or report failed, a configured round-end alert not sent, another
     loop running); 2 refused (see the message)."""
@@ -139,7 +141,7 @@ def run_nightly(
             try:
                 return _start(config, set_id=set_id, round_id=round_id, run_fn=run_fn, read_quota=read_quota,
                               judge=judge, report=report, loop_stopped=loop_stopped, kill_session=kill_session,
-                              out=out, clock=clock, seed=seed)
+                              out=out, clock=clock, seed=seed, input_check=input_check)
             finally:  # however the night ends: a held run's survivors must not wait for tomorrow
                 retry_held_runs(config, out=out)
     except LockHeld as exc:
@@ -148,7 +150,7 @@ def run_nightly(
 
 
 def _start(config, *, set_id, round_id, run_fn, read_quota, judge, report, loop_stopped, kill_session, out, clock,
-           seed) -> int:
+           seed, input_check) -> int:
     try:
         rnd, why = resolve_round(config, set_id=set_id, round_id=round_id, seed=seed, now=clock())
         if rnd is None:
@@ -173,10 +175,11 @@ def _start(config, *, set_id, round_id, run_fn, read_quota, judge, report, loop_
             out(f"round {rnd.id}: run {run['run_id']} skipped: {exc}")
     rnd.save()
     return _night(config, rnd, tasks, logins, run_fn=run_fn, read_quota=read_quota, judge=judge,
-                  report=report, loop_stopped=loop_stopped, out=out, clock=clock)
+                  report=report, loop_stopped=loop_stopped, out=out, clock=clock, input_check=input_check)
 
 
-def _night(config, rnd, tasks, logins, *, run_fn, read_quota, judge, report, loop_stopped, out, clock) -> int:
+def _night(config, rnd, tasks, logins, *, run_fn, read_quota, judge, report, loop_stopped, out, clock,
+           input_check=lambda config: None) -> int:
     total = len(rnd.runs)
     if rnd.status == rounds.OPEN:
         out(f"round {rnd.id} (set {rnd.set_id}, seed {rnd.state['seed']}): {total - len(rnd.pending())} of {total} runs ended")
@@ -194,6 +197,15 @@ def _night(config, rnd, tasks, logins, *, run_fn, read_quota, judge, report, loo
                 out(f"round {rnd.id}: stopped before run {rnd.position + 1} of {total}: {decision.reason}. "
                     "The next start resumes there.")
                 return 0 if decision.kind in CAP_STOPS else 1
+            problem = input_check(config)  # claude_bin or the config could have changed since the last run
+            if problem:
+                why = f"the harness inputs failed the check before run {rnd.position + 1}: {problem}"
+                rnd.stop("inputs", why, now=clock())
+                rnd.end_night(night, "inputs", now=clock())
+                rnd.save()
+                outcome = loop_stopped(config, rnd.id, why)
+                out(f"round {rnd.id}: stopped: {why}. The next start resumes there. Alert: {outcome}.")
+                return 1
             rnd.start(run, now=clock())
             night["runs"].append(run["run_id"])
             rnd.save()
@@ -273,7 +285,11 @@ def retry_held_runs(config: Config, *, out: Callable[[str], None] = lambda line:
             pids = ", ".join(map(str, survivors))
             out(f"run {run_id}: processes of the run are still alive (pids {pids}); "
                 "its run dir is left as it was until a later try can kill them")
-            round_id = held.record(config.data_dir, run_id).get("round_id") or _round_of(config, run_id) or ""
+            round_id = held.record(config.data_dir, run_id).get("round_id") or _round_of(config, run_id)
+            if not round_id:  # no round's alerts.json to record it in: notify cannot send it
+                out(f"run {run_id}: held, but no round plans it, so the owner alert was not sent; "
+                    f"check its processes (pids {pids}) by hand")
+                continue
             alert(config, str(round_id), run_id, f"pids {pids} are still alive after repeated kills")
             continue
         remove_checkout(Path(config.data_dir) / "checkouts" / run_id)
@@ -552,4 +568,14 @@ def run(config: Config, args: argparse.Namespace) -> int:
     if config.max_concurrent != 1:
         say(f"note: max_concurrent is {config.max_concurrent}, but the loop runs one run at a time (D8)")
     return run_nightly(config, run_fn=run_one_run_fn(config), read_quota=quota_reader(config), judge=judge_step,
-                       report=report_step, set_id=args.set_id, round_id=args.round_id, out=say)
+                       report=report_step, set_id=args.set_id, round_id=args.round_id, out=say,
+                       input_check=launch_problem)
+
+
+def launch_problem(config: Config) -> str | None:
+    """The loop-start checks again, before each launch (N-recheck): the harness inputs
+    (owner, mode, links) and claude's start under a run-like profile. None if both pass."""
+    problems = harness_input_problems(config)
+    if problems:
+        return "; ".join(problems) + ". A run could change it; fix its owner, mode or link (ADR 0003)"
+    return claude_start_problem(config)

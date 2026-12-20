@@ -771,6 +771,63 @@ def test_the_owner_is_alerted_once_for_each_run_still_held(config, monkeypatch):
     assert "4242" in sent[0]["body"]
 
 
+def test_a_held_run_with_no_round_found_says_its_alert_was_not_sent(config, monkeypatch):
+    """No round, no alerts.json to dedupe in: the alert cannot go, and the loop must say so."""
+    _held_run(config)  # its record has no round_id, and no round plans r-held
+    monkeypatch.setattr(nightly.Tmux, "kill_server", lambda self: None)
+    monkeypatch.setattr(nightly.sandbox, "reap", lambda processes, **kw: [4242])
+    lines, sent = [], []
+
+    nightly.retry_held_runs(config, out=lines.append, alert=partial(notify.run_held, transport=sent.append))
+
+    assert sent == []
+    assert any("r-held" in line and "alert" in line and "not sent" in line for line in lines), lines
+
+
+def test_the_inputs_are_checked_again_before_every_run(config):
+    """claude_bin or the config could be swapped during the night: check before each launch."""
+    checks = []
+    fake = FakeQuota()
+    runs = StubRuns(config, fake)
+
+    assert night(config, runs, fake, input_check=lambda cfg: checks.append(len(runs.calls))) == 0
+
+    assert checks == list(range(8))  # before each of the 8 runs
+
+
+def test_the_night_stops_before_a_run_when_the_inputs_fail_the_check(config):
+    fake = FakeQuota()
+    runs = StubRuns(config, fake)
+    alerts = []
+    problems = iter([None, None, "claude_bin is writable by group"])
+
+    assert night(config, runs, fake, alerts=alerts, input_check=lambda cfg: next(problems, "again")) == 1
+
+    assert len(runs.calls) == 2
+    rnd = only_round(config)
+    assert rnd.state["stops"][-1]["kind"] == "inputs"
+    assert "claude_bin is writable by group" in rnd.state["stops"][-1]["reason"]
+    assert len(rnd.pending()) == 6  # the third run never started; the next start resumes there
+    assert len(alerts) == 1
+
+
+def test_the_loop_checks_inputs_and_claude_s_start_before_each_run_in_production(config, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(nightly, "harness_input_problems", lambda cfg: [])
+    monkeypatch.setattr(nightly, "claude_start_problem", lambda cfg: None)
+    monkeypatch.setattr(nightly, "run_nightly", lambda *a, **kw: seen.update(kw) or 0)
+    args = build_parser().parse_args(["nightly", "--config", str(config.path)])
+
+    assert nightly.run(config, args) == 0
+    check = seen["input_check"]
+    assert check(config) is None
+    monkeypatch.setattr(nightly, "harness_input_problems", lambda cfg: ["config file is writable by others"])
+    assert "config file is writable by others" in check(config)
+    monkeypatch.setattr(nightly, "harness_input_problems", lambda cfg: [])
+    monkeypatch.setattr(nightly, "claude_start_problem", lambda cfg: "claude_bin does not start")
+    assert "claude_bin does not start" in check(config)
+
+
 def test_the_loop_start_retries_held_runs(config, monkeypatch):
     seen = []
     monkeypatch.setattr(nightly, "retry_held_runs", lambda cfg, **kw: seen.append(cfg) or [])

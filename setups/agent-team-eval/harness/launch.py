@@ -163,6 +163,8 @@ class LaunchPlan:
     keychain: bool = False
     tmux_socket: str | None = None
     secrets: tuple[Path, ...] = field(default=())
+    login_dirs: tuple[Path, ...] = field(default=())
+    """Every configured login's real config dir: no setup link of the run may open one."""
     """Every configured login's token_file: the run may read none of them."""
     login_config_dir: Path | None = None
     """The login's real config dir. `config_dir` is the run's copy of it."""
@@ -301,6 +303,7 @@ def build_plan(config: Config, login: Login, task: Task, architecture_dir: str |
         keychain=login.keychain,
         tmux_socket=run_socket(config.tmux_socket, run_id),
         secrets=tuple(sorted({l.token_file for l in config.logins.values() if l.token_file is not None})),
+        login_dirs=tuple(dict.fromkeys(l.config_dir for l in config.logins.values())),
     )
 
 
@@ -326,6 +329,7 @@ def sandbox_paths(plan: LaunchPlan, *, environ: Mapping[str, str] | None = None)
         marker=plan.profile_path,
         secrets=plan.secrets,
         login_config_dir=plan.login_config_dir,
+        login_dirs=plan.login_dirs,
     )
 
 
@@ -397,13 +401,16 @@ def prepare_run(plan: LaunchPlan, *, env: Mapping[str, str] | None = None, now: 
     )
 
 
-SETTINGS_DROPPED = ("env", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper")
-"""Settings a run's config copy never gets: `env` (owners often keep tokens there) and the
-helpers that hand out credentials. Hooks, permissions, the model and the rest stay."""
+SETTINGS_KEPT = ("hooks", "permissions", "model", "skillOverrides", "theme")
+"""The only settings a run's config copy keeps: the owner's hooks (they load in every run)
+and a few that hand out nothing. An allowlist: `env` (owners keep tokens there), the
+credential helpers (apiKeyHelper, awsAuthRefresh, ...), statusLine (its command line may hold
+a token; the harness sets its own), plugins and marketplaces, and any setting added later
+never reach a run. A token written into a hook's command line still does (ADR 0003)."""
 
 
 def make_config_copy(login_dir: Path, copy: Path) -> None:
-    """The run's throwaway config dir: settings files copied less SETTINGS_DROPPED, a fresh .claude.json with
+    """The run's throwaway config dir: settings files with SETTINGS_KEPT keys only, a fresh .claude.json with
     CLAUDE_JSON_KEYS only, an empty projects/, and each other sandbox.SETUP_ENTRIES entry
     (CLAUDE.md, skills, commands, agents, hooks) a link to the real one, which the sandbox lets
     the run read but not write. Nothing else of the login (transcripts, history, memory,
@@ -424,7 +431,7 @@ def make_config_copy(login_dir: Path, copy: Path) -> None:
     for name in sandbox.CONFIG_PROTECTED:
         if (login_dir / name).is_file():
             settings = read_json(login_dir / name)  # a broken file reads as {}: no setting gets through
-            write_json(copy / name, {k: v for k, v in settings.items() if k not in SETTINGS_DROPPED})
+            write_json(copy / name, {k: v for k, v in settings.items() if k in SETTINGS_KEPT})
     for name in sandbox.SETUP_ENTRIES:
         entry = login_dir / name
         if name not in sandbox.CONFIG_PROTECTED and name not in sandbox.LOGIN_STATE and entry.exists():
@@ -481,6 +488,7 @@ def claude_start_problem(config: Config, *, timeout: float = 60) -> str | None:
                                              repos=[r.path for r in config.repos.values()],
                                              review_records=config.build.review_records)),
         readable=sandbox.hooks_python_paths(), marker=profile, login_config_dir=login_dir,
+        login_dirs=tuple(dict.fromkeys(l.config_dir for l in config.logins.values())),
     )
     env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "CLAUDE_CONFIG_DIR": str(cfg),
            "TMPDIR": str(run_dir / RUN_TMP), CLAUDE_TMP_ENV: str(run_dir / RUN_TMP), "DISABLE_AUTOUPDATER": "1"}
