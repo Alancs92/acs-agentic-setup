@@ -94,8 +94,11 @@ def write_report(config: Config, round_id: str, *, out: Callable[[str], None] = 
     unjudged = [f"{d.name} ({read_json(d / 'status.json').get('status') or 'no status'})"
                 for d in run_dirs if not judgements[d.name].is_file()]
     if unjudged:
+        old = [d.name for d in run_dirs if not judgements[d.name].is_file() and (d / "judgement.json").exists()]
+        hint = (f" Runs {', '.join(old)} have a judgement in the old place (the run dir), from before judgements "
+                "moved to the round dir; it is never read, so `judge` asks the model for them again." if old else "")
         raise ReportError(f"runs {', '.join(unjudged)} have no judgement; run `judge {round_id}` first, "
-                          "after every run has ended")
+                          f"after every run has ended.{hint}")
     runs = [_run_row(d, judgements[d.name], run_identity(state, d)) for d in run_dirs]
 
     picks = _picks(round_dir, state.get("seed", round_id), runs)

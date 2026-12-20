@@ -58,6 +58,7 @@ claude_bin = "/usr/bin/true"
 [logins.personal]
 config_dir = "{login_dir}"
 classes = ["public", "personal"]
+token_file = "{login_dir}.token"
 
 [repos.sample]
 path = "{repo}"

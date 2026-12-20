@@ -2,11 +2,15 @@
 
 One start of the loop:
 
+  0. Refuse (exit 2) if claude_bin or the config file is writable by anyone but the owner,
+     or is a link into a place a run can write, or a login's token_file is readable by
+     anyone but the owner (`harness_input_problems`; ADR 0003).
   1. Take the lock <data_dir>/nightly.lock, so only one loop runs at a time (D8).
   2. Pick the newest approved task set (or `--set`). A pending set never runs (R6). Resume
      its open round, or plan a new one (harness/round.py). A set whose rounds have all
      finished is not run again unless `--round <new id>` asks for it.
-  3. Close any run a dead loop left `running` (its tmux session is killed; it runs again).
+  3. Close any run a dead loop left `running` (its own tmux server and every process of the
+     run are killed, its gh config dir and sandbox profile removed; it runs again).
      Skip any pending run whose login may no longer see its task's data class (R5).
   4. Loop: check the quota gate (harness/quota.py), start the run, save the state. A
      night runs noon to noon in `[quota] night_timezone`; every start in one night shares
@@ -46,6 +50,7 @@ import getpass
 import io
 import os
 import shlex
+import shutil
 import sys
 import time
 from datetime import datetime, timedelta
@@ -53,11 +58,11 @@ from pathlib import Path
 from typing import Callable, Iterator
 from zoneinfo import ZoneInfo
 
-from harness import boundary, notify, quota
+from harness import boundary, notify, quota, sandbox
 from harness import round as rounds
 from harness.config import Config, Login
 from harness.jsonio import read_json, write_json
-from harness.launch import Tmux, attach_command  # one tmux class for runs and the loop
+from harness.launch import GH_CONFIG_DIRS, Tmux, attach_command, run_socket  # one tmux class for runs and the loop
 from harness.tasks import Task, TaskError, TaskSet, load_task_file, runnable_sets
 
 SETUP_DIR = Path(__file__).resolve().parent.parent
@@ -131,9 +136,11 @@ def run_nightly(
             except (rounds.RoundError, TaskError) as exc:
                 out(f"nightly: refused: {exc}")
                 return 2
-            kill = kill_session or Tmux(config.tmux_socket).kill
             for run_id in rnd.recover(config.data_dir, now=clock()):
-                kill(f"ate-{run_id}")
+                if kill_session is not None:
+                    kill_session(f"ate-{run_id}")
+                else:
+                    close_lost_run(config, run_id)
                 out(f"round {rnd.id}: run {run_id} was left running by a loop that stopped; it runs again")
             for run in rnd.pending():
                 try:
@@ -214,6 +221,29 @@ def _night(config, rnd, tasks, logins, *, run_fn, read_quota, judge, report, loo
         rnd.save()
         out(f"round {rnd.id}: finished")
     return 0
+
+
+def close_lost_run(config: Config, run_id: str) -> list[int]:
+    """Close a run a dead loop left `running`: kill its own tmux server and every process
+    under its sandbox profile, then remove its gh config dir and profile. Returns the pids
+    that would not die (the profile is then kept, so a later start can find them again)."""
+    Tmux(run_socket(config.tmux_socket, run_id)).kill_server()
+    profile = sandbox.profile_path(config.data_dir, run_id)
+    survivors = sandbox.reap(sandbox.RunProcesses(marker=profile))
+    shutil.rmtree(Path(config.data_dir) / GH_CONFIG_DIRS / run_id, ignore_errors=True)
+    if not survivors:
+        sandbox.remove_profile(profile)
+    return survivors
+
+
+def harness_input_problems(config: Config) -> list[str]:
+    """What the loop checks before it starts (B2): claude_bin and the config file must be the
+    owner's, writable by no one else and not links into a place a run can write; each
+    login's token_file must be readable by the owner only."""
+    area = sandbox.run_area(config.data_dir, [login.config_dir for login in config.logins.values()],
+                            os.environ.get("TMPDIR"))
+    tokens = [login.token_file for login in config.logins.values() if login.token_file is not None]
+    return sandbox.check_harness_inputs([config.claude_bin, config.path], area, secrets=tokens)
 
 
 def round_alert_sent(config: Config, round_id: str) -> bool:
@@ -462,6 +492,11 @@ def run(config: Config, args: argparse.Namespace) -> int:
     def say(line: str) -> None:
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}", flush=True)
 
+    problems = harness_input_problems(config)
+    if problems:
+        for problem in problems:
+            say(f"nightly: refused: {problem}. A run could change it; fix its owner, mode or link (ADR 0003)")
+        return 2
     if args.detach:
         return detach(config, set_id=args.set_id, round_id=args.round_id, out=say)
     if config.max_concurrent != 1:

@@ -2,14 +2,15 @@
 
 `read_json` and `read_jsonl` never raise: a missing, broken or non-object file reads as
 empty, so callers decide what an empty answer means. `read_json_strict` raises instead, for
-callers that must name the problem. Writes go to a temporary file in the same folder and are
-renamed into place, so a reader never sees half a file.
+callers that must name the problem. Writes go to a new temporary file in the same folder and
+are renamed into place, so a reader never sees half a file, and no planted link is followed.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 
 
@@ -57,11 +58,19 @@ def parse_jsonl(text: str) -> list[dict]:
 
 
 def write_text(path: str | Path, text: str) -> None:
+    """Write `text` to a new temporary file in the same folder (O_CREAT|O_EXCL|O_NOFOLLOW, a
+    random name, so a planted file or link there is never opened), then rename it over
+    `path`. The rename replaces a link at `path`; it never writes through it."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as out:
+            out.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def write_json(path: str | Path, data: dict) -> None:

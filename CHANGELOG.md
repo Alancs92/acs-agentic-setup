@@ -6,6 +6,7 @@ repo. This is the timeline view — for the structural map, see
 
 ## Unreleased
 
+- **Agent team evaluation: every run starts under its own `sandbox-exec` profile** ([`setups/agent-team-eval/`](setups/agent-team-eval/README.md), [ADR 0003](setups/agent-team-eval/docs/adr/0003-sandbox-exec-run-isolation.md)). A run may write only its run dir, checkout and Claude Code's own files, and may not read credential stores or the Keychain; it logs in with a `token_file`; the finish step kills and confirms gone every process the run left, never follows a link, and the judge re-scores kept judgements from their verdicts.
 - **Agent team evaluation: runs can no longer sway the gate, the score or the status** ([`setups/agent-team-eval/`](setups/agent-team-eval/README.md)). The quota gate now asks the probe before every run and never reads status-line snapshots, which moved out of the run dir and are checked before they feed a run's metrics. The judge keeps its judgements in the round dir and takes each run's task and architecture from the round plan; the finish step deletes the harness's files a run left behind and rebuilds `status.json` itself. Runs get no git or gh credentials: no global or system git config, no git password prompt, an empty per-run gh config dir, and never a GitHub token. Every change was tested first.
 
 ## 2026-12-18

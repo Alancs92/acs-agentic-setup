@@ -424,6 +424,69 @@ def test_the_judge_takes_the_task_and_architecture_from_the_round_plan(config):
     assert "c-team-generalists" not in model.requests[0].payload  # still scrubbed by the plan's name
 
 
+def test_a_kept_judgement_is_scored_again_from_its_verdicts_not_its_stored_score(config):
+    data = config.data_dir
+    save_tasks(data, make_task("t-1"))
+    write_round(data, "round-1", ["r-1"])
+    run_dir = write_run(data, "r-1", findings=TWO)
+    judge_round(config, "round-1", model_call=StubModel(GOOD))
+    path = judgement_file(run_dir)
+    forged = {**json.loads(path.read_text()), "score": 1.0, "passed": True, "share": 1.0, "missed_critical_high": []}
+    path.write_text(json.dumps(forged))
+    model = StubModel()
+
+    [judgement] = judge_round(config, "round-1", model_call=model)
+
+    assert model.requests == []  # kept, not asked again
+    assert (judgement["score"], judgement["passed"], judgement["missed_critical_high"]) == (0.3, False, ["K2"])
+    assert json.loads(path.read_text())["score"] == 0.3
+
+
+def test_a_kept_judgement_whose_verdicts_do_not_fit_the_run_s_findings_is_judged_again(config):
+    data = config.data_dir
+    save_tasks(data, make_task("t-1"))
+    write_round(data, "round-1", ["r-1"])
+    run_dir = write_run(data, "r-1", findings=TWO)
+    judge_round(config, "round-1", model_call=StubModel(GOOD))
+    path = judgement_file(run_dir)
+    kept = json.loads(path.read_text())
+    path.write_text(json.dumps({**kept, "verdicts": kept["verdicts"][:1]}))  # a finding with no verdict
+    model = StubModel(GOOD)
+
+    [judgement] = judge_round(config, "round-1", model_call=model)
+
+    assert len(model.requests) == 1
+    assert judgement["score"] == 0.3 and len(judgement["verdicts"]) == 2
+
+
+def test_a_kept_not_judged_judgement_always_scores_zero(config):
+    data = config.data_dir
+    save_tasks(data, make_task("t-1"))
+    write_round(data, "round-1", ["r-1"])
+    run_dir = write_run(data, "r-1", status="stuck", findings=TWO)
+    judge_round(config, "round-1", model_call=StubModel())
+    path = judgement_file(run_dir)
+    path.write_text(json.dumps({**json.loads(path.read_text()), "score": 1.0, "passed": True}))
+
+    [judgement] = judge_round(config, "round-1", model_call=StubModel())
+
+    assert (judgement["status"], judgement["score"], judgement["passed"]) == ("not-judged", 0.0, False)
+
+
+def test_a_run_that_names_the_round_only_in_its_own_status_is_not_part_of_it(config):
+    data = config.data_dir
+    save_tasks(data, make_task("t-1"))
+    write_round(data, "round-1", ["r-1"])
+    write_run(data, "r-1", findings=TWO)
+    stray = write_run(data, "r-stray", architecture="d-team-specialists", findings=TWO)
+    (stray / "status.json").write_text(json.dumps({"run_id": "r-stray", "task_id": "t-1", "status": "done",
+                                                   "architecture": "d-team-specialists", "round_id": "round-1"}))
+
+    judgements = judge_round(config, "round-1", model_call=StubModel(GOOD))
+
+    assert [j["run_id"] for j in judgements] == ["r-1"]
+
+
 def test_judging_an_unknown_round_is_refused(config):
     with pytest.raises(JudgeError, match="round-9"):
         judge_round(config, "round-9", model_call=StubModel())

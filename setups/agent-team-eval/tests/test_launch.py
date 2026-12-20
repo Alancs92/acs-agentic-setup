@@ -9,6 +9,7 @@ result.json, and then waits like an interactive session until it is killed.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
 import re
@@ -42,6 +43,8 @@ from harness.tasks import APPROVED, PENDING, Finding, Task, TaskSet, load_task_f
 from harness.watch import watch_run
 
 STUB = SETUP_DIR / "tests" / "fixtures" / "stub-claude"
+TOKEN = "sk-ant-oat-TEST-TOKEN-VALUE"
+darwin = pytest.mark.skipif(not Path("/usr/bin/sandbox-exec").exists(), reason="runs start under macOS sandbox-exec")
 
 BRIEF = """# Review
 TASK_ID={{task_id}}
@@ -61,6 +64,7 @@ claude_bin = "{claude_bin}"
 [logins.personal]
 config_dir = "{login_dir}"
 classes = ["public", "personal"]
+token_file = "{token_file}"
 
 [repos.sample]
 path = "{repo}"
@@ -85,8 +89,13 @@ def world(tmp_path, git_env):
     login_dir.mkdir()
     repo = tmp_path / "source-repo"
     config_path = tmp_path / "config.toml"
+    token_file = tmp_path / "secrets" / "personal.token"
+    token_file.parent.mkdir()
+    token_file.write_text(TOKEN + "\n")
+    token_file.chmod(0o600)
     config_path.write_text(
         CONFIG.replace("{data_dir}", str(data))
+        .replace("{token_file}", str(token_file))
         .replace("{claude_bin}", str(STUB))
         .replace("{login_dir}", str(login_dir))
         .replace("{repo}", str(repo))
@@ -140,7 +149,7 @@ def world(tmp_path, git_env):
     w = World()
     w.config, w.login = config, config.logins["personal"]
     w.archs, w.task, w.task_path, w.data, w.login_dir, w.git_env = archs, load_task_file(task_path), task_path, data, login_dir, git_env
-    w.save, w.tmp = save, tmp_path
+    w.save, w.tmp, w.token_file, w.config_path = save, tmp_path, token_file, config_path
     w.plan = lambda arch, run_id="r1": build_plan(w.config, w.login, w.task, archs / arch, run_id)
     return w
 
@@ -251,7 +260,8 @@ def test_the_session_starts_from_an_empty_environment_plus_an_allowlist(world, m
     plan = world.plan("c-team-generalists")
 
     assert set(plan.env) <= set(ENV_ALLOWLIST) | {"LC_ALL", "CLAUDE_CONFIG_DIR", "ATE_RUN_DIR", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
-                                                  "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GH_CONFIG_DIR"}
+                                                  "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GH_CONFIG_DIR",
+                                                  "DISABLE_AUTOUPDATER"}
     assert plan.env["LC_ALL"] == "C" and plan.env["LOGNAME"] == "someone" and plan.env["TMPDIR"] == "/tmp/x"
     assert not set(LEAKY) & set(plan.env)
     head = launch_script(plan).splitlines()[1]
@@ -452,10 +462,11 @@ def test_one_stub_run_end_to_end(world, tmux, monkeypatch):
     assert seen["env"]["CLAUDE_CONFIG_DIR"] == str(world.login_dir)
     assert seen["env"]["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"] == "1"
     assert seen["env"]["CLAUDE_CODE_EFFORT_LEVEL"] is None
-    assert not set(LEAKY) & set(seen["env_names"])
+    assert not (set(LEAKY) - {"CLAUDE_CODE_OAUTH_TOKEN"}) & set(seen["env_names"])
+    assert seen["token_sha256"] == hashlib.sha256(TOKEN.encode()).hexdigest()  # the login's own, never the harness's
     assert not set(GH_TOKENS) & set(seen["env_names"])
     assert {"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GH_CONFIG_DIR"} <= set(seen["env_names"])
-    assert set(seen["env_names"]) <= set(plan.env) | {"TERM", "__CF_USER_TEXT_ENCODING"}, seen["env_names"]
+    assert set(seen["env_names"]) <= set(plan.env) | {"TERM", "__CF_USER_TEXT_ENCODING", "CLAUDE_CODE_OAUTH_TOKEN"}, seen["env_names"]
     assert seen["argv"] == list(plan.argv[1:])
     assert Path(seen["cwd"]).resolve() == plan.checkout.resolve()
     assert seen["agents"] == ["generalist-1.md", "generalist-2.md", "generalist-3.md"]
@@ -640,6 +651,177 @@ def test_run_one_takes_its_tmux_server_and_poll_from_the_config_and_records_the_
     assert run_one.run(config, args) == 0
 
     assert seen["poll_seconds"] == 0.05
-    assert f"tmux -L {tmux.socket} attach -t ate-cli-4" in capsys.readouterr().out
+    assert f"tmux -L {tmux.socket}-cli-4 attach -t ate-cli-4" in capsys.readouterr().out  # the run's own server
     status = json.loads((world.data / "runs" / "cli-4" / "status.json").read_text())
     assert (status["status"], status["round_id"]) == ("done", "round-7")
+
+
+# The sandbox (ADR 0003).
+
+
+def test_the_run_s_claude_starts_under_its_own_profile_inside_tmux(world):
+    from harness.launch import launch_argv
+
+    plan = world.plan("a-solo", run_id="r5")
+
+    argv = launch_argv(plan)
+    at = argv.index("/usr/bin/sandbox-exec")
+    assert argv[at:at + 3 + len(plan.argv)] == ["/usr/bin/sandbox-exec", "-f", str(plan.profile_path), *plan.argv]
+    assert argv[:2] == ["/usr/bin/env", "-i"]
+    script = launch_script(plan)
+    assert f"/usr/bin/sandbox-exec -f {shlex.quote(str(plan.profile_path))} {shlex.quote(plan.argv[0])}" in script
+    assert script.index("/usr/bin/env -i") < script.index("/usr/bin/sandbox-exec")
+
+
+def test_the_profile_is_written_outside_every_path_the_run_may_write(world):
+    plan = world.plan("a-solo", run_id="r5")
+
+    prepare_run(plan, env=world.git_env)
+
+    profile = plan.profile_path
+    assert profile == world.data / "sandbox" / "r5.sb"
+    assert profile.is_file() and oct(profile.stat().st_mode & 0o777) == "0o600"
+    for writable in (plan.run_dir, plan.checkout, world.login_dir):
+        assert writable.resolve() not in profile.resolve().parents
+    text = profile.read_text()
+    assert text.startswith("(version 1)\n(allow default)\n")
+    assert f'(subpath "{plan.run_dir.resolve()}")' in text
+    assert f'(literal "{profile.resolve()}")' in text  # the marker the finish uses to find the run's processes
+    assert f'(literal "{world.token_file.resolve()}")' in text
+    assert (world.login_dir / "projects").is_dir()  # Claude Code may make its project folder there, nothing else
+    assert plan.snapshots_path.parent.is_dir()
+
+
+def test_the_ssh_agent_never_reaches_the_run(world, monkeypatch):
+    sock = world.tmp / "agent.sock"
+    sock.touch()
+    monkeypatch.setenv("SSH_AUTH_SOCK", str(sock))
+    monkeypatch.setattr("harness.launch.ENV_ALLOWLIST", (*ENV_ALLOWLIST, "SSH_AUTH_SOCK"))
+    plan = world.plan("a-solo")
+    prepare_run(plan, env=world.git_env)
+
+    assert "SSH_AUTH_SOCK" not in plan.env
+    assert str(sock) not in launch_script(plan)
+    assert f'(remote unix-socket (path-literal "{sock.resolve()}"))' in plan.profile_path.read_text()
+
+
+def test_a_token_file_login_gets_its_token_by_path_never_in_argv_or_a_file(world):
+    plan = world.plan("a-solo")
+    prepare_run(plan, env=world.git_env)
+
+    script = launch_script(plan)
+    assert shlex.quote(str(world.token_file)) in script
+    assert TOKEN not in script
+    assert all(TOKEN not in arg for arg in plan.argv) and TOKEN not in json.dumps(plan.env)
+    for path in [*plan.run_dir.rglob("*"), plan.profile_path]:
+        if path.is_file():
+            assert TOKEN not in path.read_text(errors="replace"), path
+    profile = plan.profile_path.read_text()
+    assert "Library/Keychains" in profile and "/usr/bin/security" in profile  # the Keychain is denied
+    assert plan.keychain is False
+
+
+def test_a_login_with_neither_a_token_file_nor_the_keychain_opt_in_is_refused(world):
+    login = dataclasses.replace(world.login, token_file=None, keychain=False)
+
+    with pytest.raises(ValueError, match="token_file"):
+        build_plan(world.config, login, world.task, world.archs / "a-solo", "r1")
+
+
+def test_the_keychain_opt_in_leaves_the_keychain_readable_but_never_for_a_work_class(world):
+    login = dataclasses.replace(world.login, token_file=None, keychain=True, classes=("personal", "work-code"),
+                                ai_use_policy=True, training_off=True)
+
+    plan = build_plan(world.config, login, world.task, world.archs / "a-solo", "r1")
+    assert plan.keychain is True
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in launch_script(plan)
+    with pytest.raises(ValueError, match="Keychain"):
+        build_plan(world.config, login, dataclasses.replace(world.task, data_class="work-code"), world.archs / "a-solo", "r1")
+
+
+def test_token_file_and_keychain_together_are_a_config_error(write_config):
+    from harness.config import ConfigError
+
+    path = write_config('data_dir = "{data_dir}"\n[logins.a]\nconfig_dir = "~/x"\nclasses = ["public"]\n'
+                        'token_file = "~/t"\nkeychain = true\n')
+
+    with pytest.raises(ConfigError, match="token_file"):
+        load_config(path)
+
+
+def test_each_run_gets_its_own_tmux_server():
+    from harness.launch import run_socket
+
+    assert run_socket(None, "r-1") == "ate-r-1"
+    assert run_socket("mine", "r-1") == "mine-r-1"
+
+
+def test_starting_a_run_without_sandbox_exec_is_refused(world, monkeypatch):
+    monkeypatch.setattr("harness.launch.sandbox.SANDBOX_EXEC", str(world.tmp / "no-such-sandbox-exec"))
+    plan = world.plan("a-solo")
+    prepare_run(plan, env=world.git_env)
+
+    class NoTmux:
+        def new_session(self, *a):
+            raise AssertionError("must not start")
+
+    with pytest.raises(RuntimeError, match="sandbox-exec"):
+        start_run(plan, NoTmux())
+
+
+@darwin
+def test_a_stub_run_under_the_sandbox_gets_its_token_and_leaves_no_process_behind(world, tmux):
+    """The stub starts `nohup sleep` in a new session with an empty environment; the finish
+    must kill it. Before any kill, every candidate must be a process this test started under
+    its own throwaway profile, or the test fails with no signal sent."""
+    from harness import sandbox
+
+    (world.login_dir / "stub-linger").touch()
+    plan = world.plan("a-solo", run_id="r-linger")
+    prepare_run(plan, env=world.git_env)
+    started_at = start_run(plan, tmux)
+    real_kill = sandbox.RunProcesses.kill_candidates
+    checked = []
+
+    def guarded_kill(self, candidates, *a, **kw):
+        for pid in candidates:
+            under_profile = self._under_profile(pid)
+            of_pane = self.pane_pid is not None and pid in _descendants(self.pane_pid) | {self.pane_pid}
+            if not (under_profile or of_pane):
+                pytest.fail(f"candidate {pid} was not started by this test's run; no signal sent")
+        checked.append(set(candidates))
+        return real_kill(self, candidates, *a, **kw)
+
+    try:
+        sandbox.RunProcesses.kill_candidates = guarded_kill
+        status = watch_run(plan, TmuxSession(tmux, plan.session, profile=plan.profile_path), started_at=started_at,
+                           poll_seconds=0.05, stuck_minutes=1)
+    finally:
+        sandbox.RunProcesses.kill_candidates = real_kill
+
+    assert status["status"] == "done", status
+    lingering = int((plan.run_dir / "linger.pid").read_text())
+    deadline = time.time() + 5
+    while time.time() < deadline and subprocess.run(["/bin/ps", "-p", str(lingering)], capture_output=True).returncode == 0:
+        time.sleep(0.05)
+    assert subprocess.run(["/bin/ps", "-p", str(lingering)], capture_output=True).returncode != 0
+    assert any(lingering in c for c in checked)
+    seen = json.loads((plan.run_dir / "stub-seen.json").read_text())
+    assert "CLAUDE_CODE_OAUTH_TOKEN" in seen["env_names"]
+    assert TOKEN not in json.dumps(seen["argv"])
+    assert seen["token_sha256"] == hashlib.sha256(TOKEN.encode()).hexdigest()
+
+
+def _descendants(root: int) -> set[int]:
+    rows = [line.split() for line in subprocess.run(["/bin/ps", "-A", "-o", "pid=,ppid="], capture_output=True,
+                                                    text=True).stdout.splitlines()]
+    children: dict[int, list[int]] = {}
+    for pid, ppid in rows:
+        children.setdefault(int(ppid), []).append(int(pid))
+    found, todo = set(), [root]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            if child not in found:
+                found.add(child)
+                todo.append(child)
+    return found

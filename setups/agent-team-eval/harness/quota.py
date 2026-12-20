@@ -28,6 +28,7 @@ new segment that starts at 0, and the night's use is the sum of (last - start).
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import tempfile
@@ -111,6 +112,9 @@ def parse_probe_output(text: str, *, at: float) -> Reading:
         windows = (event.get("rate_limit_info") or {}).get("unifiedWindows") or {}
         five, seven = windows.get("five_hour"), windows.get("seven_day")
         if _number(five, "utilization") is not None and _number(seven, "utilization") is not None:
+            for name, value in (("five_hour", five["utilization"]), ("seven_day", seven["utilization"])):
+                if not (math.isfinite(value) and 0 <= value <= 1):  # NaN compares false against every cap
+                    raise QuotaError(f"the probe's {name} utilization {value!r} is not a number from 0 to 1")
             found = Reading(five_hour=float(five["utilization"]), seven_day=float(seven["utilization"]),
                             five_hour_resets_at=_number(five, "resetsAt"), seven_day_resets_at=_number(seven, "resetsAt"),
                             at=at, source="probe")
@@ -144,6 +148,9 @@ class QuotaGate:
             reading = self.read(login)
         except QuotaError as exc:
             return Decision(False, "quota-unknown", f"the quota of login {login.name} is unknown: {exc}")
+        except Exception as exc:  # any other failure of the probe is no reading too, and is recorded
+            return Decision(False, "quota-unknown",
+                            f"the quota of login {login.name} is unknown: the probe failed ({type(exc).__name__}: {exc})"[:300])
         used = self._record(login.name, reading)
         if round(reading.seven_day, 6) >= self.caps.weekly_max:  # 0.7999999 is 80%
             return Decision(False, "weekly-max",

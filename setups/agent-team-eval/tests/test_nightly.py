@@ -605,3 +605,67 @@ def test_a_sent_round_end_alert_is_found_for_a_long_round_id(config):
     alerts.write_text(json.dumps({notify.dedupe_key("round", long_id): {"status": "sent"}}))
 
     assert nightly.round_alert_sent(config, long_id)
+
+
+# B2: the loop refuses to start on inputs a run could have changed.
+
+
+def inputs_config(write_config, tmp_path, *, bin_mode=0o755, config_mode=0o644, link_into_runs=False, token_mode=0o600):
+    data = tmp_path / "data"
+    target = tmp_path / "bin" / "claude"
+    target.parent.mkdir()
+    target.write_text("#!/bin/sh\n")
+    target.chmod(bin_mode)
+    claude_bin = target
+    if link_into_runs:
+        planted = data / "runs" / "r-1" / "claude"
+        planted.parent.mkdir(parents=True)
+        planted.write_text("#!/bin/sh\n")
+        planted.chmod(0o755)
+        claude_bin = tmp_path / "bin" / "claude-link"
+        claude_bin.symlink_to(planted)
+    token = tmp_path / "token"
+    token.write_text("x")
+    token.chmod(token_mode)
+    path = write_config(f'data_dir = "{{data_dir}}"\nclaude_bin = "{claude_bin}"\n[logins.personal]\n'
+                        f'config_dir = "{tmp_path}/login"\nclasses = ["public"]\ntoken_file = "{token}"\n', data_dir=data)
+    path.chmod(config_mode)
+    return load_config(path)
+
+
+def test_owner_only_inputs_pass_the_loop_s_start_check(write_config, tmp_path):
+    assert nightly.harness_input_problems(inputs_config(write_config, tmp_path)) == []
+
+
+@pytest.mark.parametrize("changes, words", [
+    ({"bin_mode": 0o775}, "writable"),
+    ({"config_mode": 0o666}, "writable"),
+    ({"link_into_runs": True}, "link into"),
+    ({"token_mode": 0o644}, "readable"),
+])
+def test_the_loop_refuses_to_start_on_inputs_others_or_a_run_could_change(write_config, tmp_path, capsys, changes, words):
+    config = inputs_config(write_config, tmp_path, **changes)
+    args = build_parser().parse_args(["nightly", "--config", str(config.path)])
+
+    code = nightly.run(config, args)
+
+    assert code == 2
+    assert words in capsys.readouterr().out
+
+
+def test_a_lost_run_is_closed_on_its_own_tmux_server_and_its_files_outside_the_run_dir_go(config, monkeypatch):
+    from harness import sandbox
+
+    data = config.data_dir
+    (data / "gh-config" / "r-lost").mkdir(parents=True)
+    profile = sandbox.profile_path(data, "r-lost")
+    sandbox.write_profile(profile, "(version 1)\n")
+    servers = []
+    monkeypatch.setattr(nightly.Tmux, "kill_server", lambda self: servers.append(self.socket))
+    monkeypatch.setattr(nightly.sandbox, "reap", lambda processes, **kw: [] if processes.marker == profile else ["wrong"])
+
+    nightly.close_lost_run(config, "r-lost")
+
+    assert servers == [f"{config.tmux_socket or 'ate'}-r-lost"]
+    assert not (data / "gh-config" / "r-lost").exists()
+    assert not profile.exists() and not sandbox.id_file(profile).exists()

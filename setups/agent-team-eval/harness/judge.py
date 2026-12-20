@@ -25,10 +25,13 @@ run's status, which the harness wrote when the run finished, and as a fallback f
 the plan has no task_id or architecture for.
 
 `judge <round-id>` judges every started run of a round. A run already judged (a judgement
-in the round dir) is kept (`--force` judges it again); a `judge-error` run is asked again.
+in the round dir) is kept (`--force` judges it again), but its score and pass are always
+worked out again from its stored verdicts (`rescored`), never read from the file; verdicts
+that do not fit the run's findings send it to the model again. A `judge-error` run is asked
+again.
 
-A round's runs: the `run_id` of each entry in rounds/<round-id>/state.json `runs`, plus any
-run whose status.json names the round in `round_id`. A run with no run dir has not started
+A round's runs: the `run_id` of each entry in rounds/<round-id>/state.json `runs` (never a
+run's own status.json, which the run could write). A run with no run dir has not started
 and is left out. A run's task is found by its task id under tasks/*/ (the state's `set_id`
 first, if it has one).
 """
@@ -180,15 +183,55 @@ def judge_round(config: Config, round_id: str, *, model_call: ModelCall | None =
             continue
         out = judgement_path(config.data_dir, round_id, run_dir.name)
         previous = read_json(out)
-        if (not force and previous.get("status") in ("judged", "not-judged")
-                and previous.get("run_status") == status.get("status")):
-            judgements.append(previous)
-            continue
         identity = run_identity(state, run_dir)
         task = find_task(config.data_dir, identity["task_id"], prefer=state.get("set_id"))
+        if (not force and previous.get("status") in ("judged", "not-judged")
+                and previous.get("run_status") == status.get("status")):
+            kept = rescored(previous, run_dir, task)
+            if kept is not None:  # its score and pass worked out again from its verdicts
+                if kept != previous:
+                    write_json(out, kept)
+                judgements.append(kept)
+                continue
         judgements.append(judge_run(run_dir, task, model_call, seed=state.get("seed", round_id), out=out,
                                     architecture=identity["architecture"]))
     return judgements
+
+
+def rescored(judgement: dict, run_dir: Path, task: Task) -> dict | None:
+    """A kept judgement with its score and pass worked out again, never taken from the file:
+    a `not-judged` one scores 0 and fails (if the run did not end `done`); a `judged` one is
+    scored from its verdicts against the task's known answer and the severities of the run's
+    own findings. None if the verdicts do not give exactly one valid verdict per finding of
+    the run's result.json: the run is then judged again."""
+    status = read_json(Path(run_dir) / "status.json").get("status")
+    if judgement.get("status") == "not-judged":
+        return {**judgement, "score": 0.0, "passed": False} if status != "done" else None
+    if judgement.get("status") != "judged" or status != "done":
+        return None
+    findings = read_json(Path(run_dir) / "result.json").get("findings")
+    stored = judgement.get("verdicts")
+    if not isinstance(findings, list) or not isinstance(stored, list):
+        return None
+    own_ids = [str(f.get("id", "")) if isinstance(f, dict) else "" for f in findings]
+    if len(set(own_ids)) != len(own_ids):
+        return None
+    known_ids = {k.id for k in task.known_answer}
+    by_finding: dict[str, Verdict] = {}
+    for item in stored:
+        if not isinstance(item, dict):
+            return None
+        own, verdict, known_id = str(item.get("finding", "")), item.get("verdict"), item.get("known_id")
+        if own not in own_ids or own in by_finding or verdict not in VERDICTS:
+            return None
+        if verdict == "matched" and known_id not in known_ids:
+            return None
+        by_finding[own] = Verdict(finding=own, verdict=verdict, known_id=known_id if verdict == "matched" else None,
+                                  reason=str(item.get("reason") or ""))
+    if set(by_finding) != set(own_ids):
+        return None
+    severities = {own: f.get("severity") for own, f in zip(own_ids, findings) if isinstance(f, dict)}
+    return {**judgement, **score(by_finding.values(), task, severities=severities)}
 
 
 def judgement_path(data_dir: Path, round_id: str, run_id: str) -> Path:
@@ -240,10 +283,6 @@ def round_run_dirs(data_dir: Path, round_id: str) -> list[Path]:
         run_id = entry if isinstance(entry, str) else entry.get("run_id") if isinstance(entry, dict) else None
         if isinstance(run_id, str) and ID_PATTERN.match(run_id) and run_id not in ids:
             ids.append(run_id)
-    if runs_root.is_dir():
-        for status_file in sorted(runs_root.glob("*/status.json")):
-            if read_json(status_file).get("round_id") == round_id and status_file.parent.name not in ids:
-                ids.append(status_file.parent.name)
     return [runs_root / run_id for run_id in ids if (runs_root / run_id / "status.json").is_file()]
 
 
@@ -431,7 +470,8 @@ def parse_verdicts(text: str, judge_input: JudgeInput) -> list[Verdict]:
     return [by_finding[f] for f in expected]
 
 
-def score(verdicts: Iterable[Verdict], task: Task, *, judge_input: JudgeInput | None = None) -> dict:
+def score(verdicts: Iterable[Verdict], task: Task, *, judge_input: JudgeInput | None = None,
+          severities: dict | None = None) -> dict:
     """Weighted share of known findings matched, less 0.1 per invalid finding, floored at 0.
 
     Weights: critical 4, high 3, medium 2, low 1, info 0. A known finding matched by two
@@ -440,7 +480,8 @@ def score(verdicts: Iterable[Verdict], task: Task, *, judge_input: JudgeInput | 
     `info` (read from `judge_input`) costs nothing; one of unknown severity costs 0.1.
     """
     verdicts = list(verdicts)
-    severities = {f.get("id"): f.get("severity") for f in (judge_input.payload["findings"] if judge_input else [])}
+    if severities is None:  # by judge id (R1, ...); `rescored` passes them by the run's own finding id
+        severities = {f.get("id"): f.get("severity") for f in (judge_input.payload["findings"] if judge_input else [])}
     matched = {v.known_id for v in verdicts if v.verdict == "matched"}
     total = sum(WEIGHTS[k.severity] for k in task.known_answer)
     got = sum(WEIGHTS[k.severity] for k in task.known_answer if k.id in matched)

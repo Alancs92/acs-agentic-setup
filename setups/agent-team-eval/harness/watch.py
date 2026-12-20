@@ -36,7 +36,13 @@ Then it finishes, in this order:
      claude process has ended, or no transcript has grown for 2 x poll_seconds (at least
      1 s), or 60 s have passed. Claude Code writes its closing message after result.json.
   3. Kills the session and waits, at most 10 s, for the claude process to end: it still
-     writes on its way out.
+     writes on its way out. Then kills every process of the run (its own tmux server, the
+     pane's descendants and process group, and every process under the run's sandbox
+     profile; see sandbox.RunProcesses) and confirms they are gone. If any survive, the run
+     is `failed`, and its transcripts are not copied (a survivor could still write them).
+     If the run dir is no longer a real folder (the run swapped it for a link), the link is
+     removed, never followed, and the run is `failed`. Only now is a valid result.json
+     rewritten (with `architecture`).
   4. Deletes every HARNESS_FILES entry the run left in its run dir (judgement.json,
      metrics.json, pane.txt, transcripts/, ...): the run can write its run dir, and nothing
      it wrote may pass for the harness's own. Then saves the screen (pane.txt).
@@ -51,12 +57,15 @@ Then it finishes, in this order:
 
 from __future__ import annotations
 
+import os
 import shutil
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Protocol
 
+from harness import sandbox
 from harness.checkout import remove_checkout
 from harness.hooks import events
 from harness.jsonio import write_json, write_text
@@ -84,6 +93,7 @@ class Session(Protocol):
     def request_exit(self) -> None: ...  # type /exit, then Enter
     def capture(self) -> str: ...
     def kill(self) -> None: ...
+    def reap(self) -> list[int]: ...  # kill every process of the run; return the pids still alive
 
 
 TRUST_DIALOG = "Yes, I trust this folder"
@@ -96,7 +106,7 @@ EXIT_IDLE_SECONDS = 30  # with no Stop event, the lead's turn counts as over aft
 KILL_WAIT_SECONDS = 10  # longest wait for claude to end after the session is killed
 
 HARNESS_FILES = ("judgement.json", "metrics.json", "pane.txt", "transcripts",
-                 "metrics.json.tmp", "pane.txt.tmp", "status.json.tmp")
+                 "metrics.json.tmp", "pane.txt.tmp", "status.json.tmp", "result.json.tmp")
 """Run-dir entries only the harness writes after a run (and the temporary names its atomic
 writes use). The finish deletes each one the run may have left before writing its own, so
 nothing the run planted is taken for the harness's. status.json is not deleted: it is
@@ -129,10 +139,10 @@ def watch_run(
     result_path = run_dir / "result.json"
     invalid_since: float | None = None
 
-    def finish(status: str, now: float, result_at: float | None = None, **fields) -> dict:
+    def finish(status: str, now: float, result_at: float | None = None, result: dict | None = None, **fields) -> dict:
         return _finish(run, session, status, started_at=started_at, ended_at=now, locators=locators, home=home,
                        poll_seconds=poll_seconds, clock=clock, sleep=sleep, result_at=result_at,
-                       identity=identity, **fields)
+                       identity=identity, result=result, **fields)
 
     while True:
         now = clock()
@@ -145,9 +155,8 @@ def watch_run(
         if result_path.exists():
             check = check_result(result_path, architecture=run.architecture)
             if check.valid:
-                written_at = _mtime(result_path, now)  # before the rewrite below changes it
-                write_json(result_path, check.data)
-                return finish("done", now, result_at=written_at)
+                written_at = _mtime(result_path, now)  # before the finish rewrites it
+                return finish("done", now, result_at=written_at, result=check.data)
             invalid_since = now if invalid_since is None else invalid_since
             if now - invalid_since >= settle_seconds:
                 return finish("invalid-output", now, errors=check.errors)
@@ -180,8 +189,7 @@ def watch_run(
             if result_path.exists():  # possibly written just before the session ended; no one will fix it now
                 check = check_result(result_path, architecture=run.architecture)
                 if check.valid:
-                    write_json(result_path, check.data)
-                    return finish("done", now)
+                    return finish("done", now, result=check.data)
                 return finish("invalid-output", now, errors=check.errors)
             return finish("failed", now, reason="the session ended without a result")
 
@@ -251,7 +259,7 @@ def _deliver(session: Session, *keys: str, reply: bool = False) -> bool:
 
 def _finish(run, session: Session, status: str, *, started_at, ended_at, locators, home, poll_seconds,
             clock, sleep, result_at: float | None = None, identity: Mapping[str, object] | None = None,
-            **fields) -> dict:
+            result: dict | None = None, **fields) -> dict:
     run_dir = Path(run.run_dir)
     screen = None
     if status != "done":
@@ -269,12 +277,26 @@ def _finish(run, session: Session, status: str, *, started_at, ended_at, locator
     deadline = clock() + KILL_WAIT_SECONDS
     while not session.exited() and clock() < deadline:
         sleep(step)
+    survivors = session.reap()  # every process of the run, wherever it went
+    if survivors:
+        status, result = "failed", None
+        fields = {**fields, "reason": f"processes of the run survived the finish (pids {', '.join(map(str, survivors))}); "
+                                      "its transcripts were not copied"}
+    if not _is_real_dir(run_dir):
+        _replace_link(run_dir)
+        status, result = "failed", None
+        fields = {**fields, "reason": "the run dir was replaced by a link or another file; nothing in it was followed"}
 
-    _remove_harness_files(run_dir)  # the session has ended: from here on, only the harness writes
+    # From here on only the harness writes, and never through a link (jsonio.write_text).
+    _remove_harness_files(run_dir)
+    if result is not None:
+        write_json(run_dir / "result.json", result)
     if screen is not None:
         write_text(run_dir / "pane.txt", screen)
-    files = _copy_transcripts(run, locate_transcripts(run, locators), run_dir / "transcripts")
-    _remove_project_folder(run)
+    files: list[Path] = []
+    if not survivors:
+        files = _copy_transcripts(run, locate_transcripts(run, locators), run_dir / "transcripts")
+        _remove_project_folder(run)
     metrics = {
         "run_id": run.run_id,
         "architecture": run.architecture,
@@ -287,6 +309,9 @@ def _finish(run, session: Session, status: str, *, started_at, ended_at, locator
     gh_config_dir = getattr(run, "gh_config_dir", None)  # a LaunchPlan has one; a bare RunTarget does not
     if gh_config_dir is not None:
         shutil.rmtree(gh_config_dir, ignore_errors=True)
+    profile = getattr(run, "profile_path", None)
+    if profile is not None and not survivors:  # kept while a process of the run lives: it marks them
+        sandbox.remove_profile(profile)
     _remove_team_state(run, home or Path.home())
     final = {
         **run_identity(run, identity),
@@ -315,14 +340,36 @@ def run_identity(run, identity: Mapping[str, object] | None = None) -> dict:
     return found
 
 
+def _is_real_dir(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _replace_link(path: Path) -> None:
+    """Remove whatever is at `path` without following it, and make a new empty folder."""
+    try:
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+    path.mkdir(parents=True, exist_ok=True)
+
+
 def _remove_harness_files(run_dir: Path) -> None:
-    """Delete every HARNESS_FILES entry the run left. A symlink is removed, never followed."""
+    """Delete every HARNESS_FILES entry the run left. Checked with lstat: a link is removed,
+    never followed."""
     for name in HARNESS_FILES:
         path = run_dir / name
-        if path.is_symlink() or path.is_file():
-            path.unlink()
-        elif path.is_dir():
+        try:
+            mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(mode):
             shutil.rmtree(path)
+        else:
+            path.unlink()
 
 
 def _let_claude_exit(run, session: Session, locators, *, result_at: float, quiet_seconds: float, step: float,
@@ -395,6 +442,11 @@ def _copy_transcripts(run, files: list[Path], dest: Path) -> list[Path]:
     slug_root = (Path(run.config_dir) / "projects" / project_slug(run.checkout)).resolve()
     copies = []
     for source in files:
+        try:
+            if not stat.S_ISREG(os.lstat(source).st_mode):
+                continue  # a link (or anything but a plain file) the run planted: never followed
+        except OSError:
+            continue
         resolved = source.resolve()
         if slug_root in resolved.parents:
             target = dest / resolved.relative_to(slug_root)

@@ -92,6 +92,7 @@ tmux_socket = "{socket}"
 [logins.personal]
 config_dir = "{login_dir}"
 classes = ["public", "personal"]
+token_file = "{login_dir}.token"
 
 [repos.repo-a]
 path = "{repo}"
@@ -109,7 +110,7 @@ SOCKET = f"ate-e2e-{os.getpid()}"
 @pytest.fixture
 def private_tmux(monkeypatch):
     """A tmux server of the test's own, named in the config and in its own socket dir."""
-    socket_dir = tempfile.mkdtemp(prefix="ate-e2e-")  # short: a socket path has a length limit
+    socket_dir = tempfile.mkdtemp(prefix="ate-e2e-", dir="/tmp")  # short: a socket path has a length limit
     monkeypatch.setenv("TMUX_TMPDIR", socket_dir)
     monkeypatch.delenv("TMUX", raising=False)  # inside tmux, $TMUX would name the owner's server
     yield
@@ -150,6 +151,9 @@ def world(tmp_path, git_env, monkeypatch, private_tmux):
 
     login_dir = tmp_path / "login"
     login_dir.mkdir()
+    token = tmp_path / "login.token"  # how each run logs in (ADR 0003)
+    token.write_text("stub-token\n")
+    token.chmod(0o600)
     data_dir = tmp_path / "data"
     config_path = tmp_path / "config.toml"
     config_path.write_text(CONFIG.format(data_dir=data_dir, claude_bin=STUB, login_dir=login_dir, repo=repo, socket=SOCKET))

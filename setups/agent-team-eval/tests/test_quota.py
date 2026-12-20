@@ -259,3 +259,25 @@ def test_each_night_takes_its_own_baseline_so_a_new_night_may_run_again():
     assert last.go
     assert last.night_weekly == pytest.approx(0.04)
     assert (log_one["personal"]["weekly_used"], log_two["personal"]["weekly_used"]) == pytest.approx((0.16, 0.04))
+
+
+# N1: a reading that cannot be real never opens the gate.
+
+
+@pytest.mark.parametrize("five, seven", [("NaN", "NaN"), ("0.1", "-5"), ("0.1", "1.5"), ("Infinity", "0.1")])
+def test_a_reading_outside_0_to_1_is_no_reading(five, seven):
+    line = ('{"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {'
+            f'"five_hour": {{"utilization": {five}}}, "seven_day": {{"utilization": {seven}}}}}}}}}')
+
+    with pytest.raises(quota.QuotaError, match="0 to 1"):
+        quota.parse_probe_output(line, at=1.0)
+
+
+def test_any_error_from_the_probe_stops_the_gate_as_quota_unknown():
+    def broken(login):
+        raise UnicodeDecodeError("utf-8", b"x", 0, 1, "bad byte")
+
+    stop = quota.QuotaGate(CAPS, {}, broken).check(LOGIN)
+
+    assert (stop.go, stop.kind) == (False, "quota-unknown")
+    assert "UnicodeDecodeError" in stop.reason

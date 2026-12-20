@@ -59,3 +59,29 @@ def test_the_strict_reader_says_why_a_file_cannot_be_used(tmp_path):
         read_json_strict(tmp_path / "broken.json")
     with pytest.raises(ValueError, match="not a JSON object"):
         read_json_strict(tmp_path / "list.json")
+
+
+def test_write_text_never_follows_a_planted_temp_link(tmp_path):
+    from harness.jsonio import write_text
+
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    (tmp_path / "out.json.tmp").symlink_to(victim)
+
+    write_text(tmp_path / "out.json", "new")
+
+    assert victim.read_text() == "keep"
+    assert (tmp_path / "out.json").read_text() == "new"
+
+
+def test_write_text_replaces_a_link_at_the_target_without_following_it(tmp_path):
+    from harness.jsonio import write_text
+
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    (tmp_path / "out.json").symlink_to(victim)
+
+    write_text(tmp_path / "out.json", "new")
+
+    assert victim.read_text() == "keep"
+    assert not (tmp_path / "out.json").is_symlink()

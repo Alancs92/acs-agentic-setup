@@ -39,6 +39,9 @@ class FakeSession:
         self.after_keys = None  # the screen after a key press, if it changes
         self.on_exit_request = None
         self.on_kill = None
+        self.on_reap = None
+        self.survivors: list[int] = []
+        self.reaped = 0
 
     def alive(self):
         return self.is_alive and not self.killed
@@ -76,6 +79,13 @@ class FakeSession:
             self.on_kill()
         else:
             self.process_running = False
+
+    def reap(self):
+        """Kill every process of the run; return those still alive."""
+        self.reaped += 1
+        if self.on_reap is not None:
+            self.on_reap()
+        return list(self.survivors)
 
 
 TRUST_SCREEN = """ Accessing workspace:
@@ -703,3 +713,109 @@ def test_teams_and_tasks_folders_with_anything_in_them_are_kept(run):
     assert (run.target.config_dir / "teams" / "someone-elses-team").is_dir()
     assert (run.target.config_dir / "teams" / "notes.txt").exists()
     assert (run.target.config_dir / "tasks" / "older-list").is_dir()
+
+
+# --- no process survives the finish, and nothing in the run dir is followed (B1, B4, B5, B8) ---
+
+
+def test_the_finish_kills_every_process_of_the_run_before_it_touches_the_run_dir(run):
+    plant_harness_files(run.target.run_dir)
+    run.write_result()
+    seen = []
+    run.session.on_reap = lambda: seen.append((run.session.killed, (run.target.run_dir / "metrics.json").read_text()))
+
+    run.watch()
+
+    assert run.session.reaped == 1
+    assert seen == [(True, json.dumps({"interruptions": 0, "wall_clock_seconds": 1}))]  # after kill, before any clean-up
+    assert run.metrics()["wall_clock_seconds"] != 1
+
+
+def test_a_run_whose_processes_survive_is_failed_and_its_transcripts_are_not_copied(run):
+    shutil.copytree(FIXTURES, run.slug)
+    run.write_result()
+    run.session.survivors = [4242]
+
+    status = run.watch()
+
+    assert status["status"] == "failed"
+    assert "4242" in status["reason"]
+    assert run.status()["status"] == "failed"
+    assert not (run.target.run_dir / "transcripts").exists()
+
+
+@pytest.mark.parametrize("survivors", [[], [4242]])
+def test_the_sandbox_profile_goes_only_once_every_process_is_gone(run, tmp_path, survivors):
+    profile = tmp_path / "data" / "sandbox" / "r1.sb"
+    profile.parent.mkdir(parents=True)
+    profile.write_text("(version 1)")
+    profile.with_suffix(".id").write_text("r1")
+
+    class Plan:
+        pass
+
+    plan = Plan()
+    for name in ("run_id", "architecture", "run_dir", "checkout", "config_dir"):
+        setattr(plan, name, getattr(run.target, name))
+    plan.profile_path = profile
+    run.target = plan
+    run.write_result()
+    run.session.survivors = survivors
+
+    run.watch()
+
+    assert profile.exists() == bool(survivors)
+    assert profile.with_suffix(".id").exists() == bool(survivors)
+
+
+def test_a_run_dir_swapped_for_a_link_is_never_followed(run, tmp_path):
+    victim = tmp_path / "data" / "runs" / "r-victim"
+    victim.mkdir()
+    (victim / "status.json").write_text('{"status": "done"}')
+    (victim / "metrics.json").write_text('{"keep": true}')
+    (victim / "transcripts").mkdir()
+    (victim / "result.json").write_text("not json")
+    run.write_result()
+    run_dir = run.target.run_dir
+
+    def swap():  # what a run could do before the session ends
+        shutil.rmtree(run_dir)
+        run_dir.symlink_to(victim)
+        run.session.process_running = False
+
+    run.session.on_kill = swap
+
+    status = run.watch()
+
+    assert (victim / "status.json").read_text() == '{"status": "done"}'
+    assert (victim / "metrics.json").read_text() == '{"keep": true}'
+    assert (victim / "transcripts").is_dir()
+    assert status["status"] == "failed" and "link" in status["reason"]
+    assert not run_dir.is_symlink() and run.status()["status"] == "failed"
+
+
+@pytest.mark.parametrize("name", ["result.json.tmp", "metrics.json.tmp", "status.json.tmp", "pane.txt.tmp"])
+def test_a_planted_temp_file_link_is_never_followed(run, tmp_path, name):
+    victim = tmp_path / "victim.json"
+    victim.write_text("keep")
+    (run.target.run_dir / name).symlink_to(victim)
+    run.write_result()
+
+    run.watch()
+
+    assert victim.read_text() == "keep"
+    assert run.status()["status"] == "done"
+
+
+def test_a_transcript_that_is_a_link_is_not_copied(run, tmp_path):
+    secret = tmp_path / "secret.jsonl"
+    secret.write_text('{"type": "secret"}\n')
+    run.slug.mkdir(parents=True)
+    (run.slug / "s-lead.jsonl").symlink_to(secret)
+    run.write_result()
+
+    run.watch()
+
+    out = run.target.run_dir / "transcripts"
+    copied = list(out.rglob("*")) if out.exists() else []
+    assert all("secret" not in p.read_text() for p in copied if p.is_file())

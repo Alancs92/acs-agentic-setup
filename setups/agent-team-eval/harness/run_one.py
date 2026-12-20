@@ -8,11 +8,13 @@ before a round; the nightly loop uses the same steps.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import secrets
 import shutil
 import sys
 from pathlib import Path
 
+from harness import sandbox
 from harness.boundary import BoundaryError
 from harness.checkout import CheckoutError
 from harness.config import Config
@@ -24,6 +26,7 @@ from harness.launch import (
     TmuxSession,
     attach_command,
     build_plan,
+    run_socket,
     prepare_run,
     start_run,
     write_status,
@@ -61,7 +64,8 @@ def run(config: Config, args: argparse.Namespace) -> int:
         plan = build_plan(config, login, task, architecture_dir, run_id)
     except (BoundaryError, BriefError, ValueError) as exc:
         return _refuse(str(exc))
-    socket = args.tmux_socket or config.tmux_socket
+    socket = run_socket(args.tmux_socket or config.tmux_socket, run_id)  # the run's own tmux server
+    plan = dataclasses.replace(plan, tmux_socket=socket)
     poll_seconds = args.poll_seconds if args.poll_seconds is not None else config.poll_seconds
     try:
         prepare_run(plan)
@@ -70,7 +74,8 @@ def run(config: Config, args: argparse.Namespace) -> int:
     except (CheckoutError, FileExistsError) as exc:
         if plan.run_dir.is_dir() and not isinstance(exc, FileExistsError):
             write_status(plan.run_dir, run_id=run_id, status="failed", reason=f"could not prepare: {exc}")
-            shutil.rmtree(plan.gh_config_dir, ignore_errors=True)
+        if not isinstance(exc, FileExistsError):  # an existing run dir is another run's: leave its files alone
+            cleanup_launch(plan)
         print(f"run {run_id}: could not prepare: {exc}", file=sys.stderr)
         return 1
 
@@ -79,6 +84,7 @@ def run(config: Config, args: argparse.Namespace) -> int:
         started_at = start_run(plan, tmux)
     except RuntimeError as exc:
         write_status(plan.run_dir, status="failed", reason=f"launch failed: {exc}")
+        cleanup_launch(plan)
         print(f"run {run_id}: launch failed: {exc}", file=sys.stderr)
         return 1
     attach = attach_command(socket, plan.session)
@@ -86,7 +92,7 @@ def run(config: Config, args: argparse.Namespace) -> int:
 
     status = watch_run(
         plan,
-        TmuxSession(tmux, plan.session),
+        TmuxSession(tmux, plan.session, profile=plan.profile_path),
         started_at=started_at,
         poll_seconds=poll_seconds,
         stuck_minutes=config.stuck_minutes,
@@ -111,6 +117,12 @@ def run_identity(config: Config, plan, round_id: str | None) -> dict:
             if seed is not None:
                 identity["seed"] = seed
     return identity
+
+
+def cleanup_launch(plan) -> None:
+    """What prepare_run made outside the run dir, for a run that never started."""
+    shutil.rmtree(plan.gh_config_dir, ignore_errors=True)
+    sandbox.remove_profile(plan.profile_path)
 
 
 def new_run_id() -> str:

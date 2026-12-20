@@ -43,6 +43,8 @@ class Login:
     classes: tuple[str, ...]
     ai_use_policy: bool
     training_off: bool
+    token_file: Path | None = None  # a `claude setup-token` token: how a run logs in (ADR 0003)
+    keychain: bool = False  # opt-in: the run reads the login from the Keychain (unsafe; never for work classes)
 
 
 # A repo key is the only repo name a task file holds, so it is a plain word, never a path.
@@ -252,12 +254,19 @@ def _login(name: str, body: dict) -> Login:
             f"login {name!r} lists unknown data classes {unknown}; known classes: {', '.join(DATA_CLASSES)}"
         )
     checks = body.get("checks", {})
+    keychain = body.get("keychain", False)
+    if not isinstance(keychain, bool):
+        raise ConfigError(f"login {name!r}: keychain must be true or false")
+    if body.get("token_file") and keychain:
+        raise ConfigError(f"login {name!r} sets both token_file and keychain = true; a run logs in one way: keep token_file")
     return Login(
         name=name,
         config_dir=_expand(body["config_dir"]),
         classes=classes,
         ai_use_policy=checks.get("ai_use_policy") is True,
         training_off=checks.get("training_off") is True,
+        token_file=_expand(body["token_file"]) if body.get("token_file") else None,
+        keychain=keychain,
     )
 
 

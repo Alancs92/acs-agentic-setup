@@ -29,6 +29,7 @@ for a finding whose title is a known finding's title, `valid-extra` for a title 
 "Extra:", and `invalid` for any other. Any other headless call (the quota probe) fails.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -97,9 +98,15 @@ watched = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "CLAUDE_
             "env": {name: os.environ.get(name) for name in watched},
             "env_names": sorted(os.environ),
             "agents": sorted(p.name for p in Path(cwd, ".claude", "agents").glob("*.md")),
+            "token_sha256": hashlib.sha256(os.environ["CLAUDE_CODE_OAUTH_TOKEN"].encode()).hexdigest()
+            if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") else None,
         }
     )
 )
+if (config_dir / "stub-linger").exists():  # leave a process behind: own session, empty environment
+    linger = subprocess.Popen(["/usr/bin/env", "-i", "/usr/bin/nohup", "/bin/sleep", "300"], start_new_session=True,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (run_dir / "linger.pid").write_text(str(linger.pid))
 
 project = config_dir / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(Path(cwd).resolve()))
 lead_transcript = project / "s-lead.jsonl"

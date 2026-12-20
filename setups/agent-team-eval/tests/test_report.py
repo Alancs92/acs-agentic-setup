@@ -265,6 +265,15 @@ def test_the_report_needs_every_started_run_judged(config):
         write_report(config, "round-1", out=lambda line: None)
 
 
+def test_a_round_judged_before_judgements_moved_says_so(config):
+    make_round(config)
+    judgement_file(config.data_dir / "runs" / "c2").unlink()
+    (config.data_dir / "runs" / "c2" / "judgement.json").write_text("{}")  # the old place, in the run dir
+
+    with pytest.raises(ReportError, match="old place"):
+        write_report(config, "round-1", out=lambda line: None)
+
+
 def test_the_summary_has_no_code_no_diffs_no_paths_and_no_repo_names(config):
     findings = [finding("F1", "`eval()` in src/app/handler.py", file="src/app/handler.py",
                         description="diff --git a/src/app/handler.py b/src/app/handler.py\n+ eval(x)  # work-repo-a")]
