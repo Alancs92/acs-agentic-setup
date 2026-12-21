@@ -6,6 +6,8 @@ All alerts are priority 2 (one push, never chased):
   round_end     dedupe key agent-team-eval-round-<round-id>; the body is the round's summary
   loop_stopped  dedupe key agent-team-eval-loop-<round-id>; the body says why it stopped
   run_held      dedupe key agent-team-eval-held-<run-id>; the body names the live pids
+  disallowed_tool  dedupe key agent-team-eval-tool-<run-id>; a tool outside the run's set
+                ran (ADR 0004); the body names the tools
 
 `dedupe_key(kind, round_id)` gives the key as it is sent and recorded (a long one is cut
 to the hub's 100 characters plus a hash). Use it to look an alert up; never rebuild it.
@@ -57,7 +59,7 @@ DONE = ("sent", "skipped")
 """Recorded statuses that need no further send: sent, or skipped because [alerts] is not configured."""
 
 
-def dedupe_key(kind: Literal["round", "loop", "held"], round_id: str) -> str:
+def dedupe_key(kind: Literal["round", "loop", "held", "tool"], round_id: str) -> str:
     """The dedupe key of a round's round-end (`round`) or loop-stopped (`loop`) alert, or of a
     held run's alert (`held`, keyed by the run id), as sent and as recorded in alerts.json."""
     return _fit_key(f"{SOURCE}-{kind}-{round_id}")
@@ -88,6 +90,16 @@ def run_held(config: Config, round_id: str, run_id: str, reason: str, *, transpo
     body = (f"Run {run_id} of round {round_id} is held: {reason}. The loop tries the kill again after every "
             "run; check the processes if this alert repeats or the loop is not running.")
     return _send_once(config, round_id, dedupe_key("held", run_id), title, body, transport)
+
+
+def disallowed_tool(config: Config, round_id: str, run_id: str, tools: list[str], *,
+                    transport: Transport | None = None) -> Outcome:
+    """Send the disallowed-tool alert once per run: a tool outside the run's set ran, so
+    the run failed (harness/tools.py, ADR 0004). Recorded in the run's round. Never raises."""
+    title = f"Agent team eval run {run_id} used a disallowed tool"
+    body = (f"Run {run_id} of round {round_id} ran {', '.join(tools)}, which runs may not use. The run failed. "
+            "Check its transcripts and how the tool got through before the next round.")
+    return _send_once(config, round_id, dedupe_key("tool", run_id), title, body, transport)
 
 
 def hub_transport(settings: Alerts, *, urlopen=urllib.request.urlopen, timeout: float = 20) -> Transport:

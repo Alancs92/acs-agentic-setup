@@ -29,8 +29,9 @@ names the operations it overrides.
            terminals (/dev/ttys*) cannot be opened.
   mach     deny every lookup, then allow MACH_SERVICES only: a system service acts for its
            caller outside the sandbox (WindowServer with the TCC rights of the app that
-           started the loop, cfprefsd, LaunchServices). Preferences: none but reading the
-           any-application domain.
+           started the loop, cfprefsd, LaunchServices). Preferences: none. No Mach name
+           of the run's own (mach-register), no IOKit user client (iokit-open), no POSIX
+           shared memory or semaphores (ipc-posix*).
   keychain denied unless the login opts in (`keychain = true`): ~/Library/Keychains, the
            Keychain daemons (KEYCHAIN_SERVICES) and /usr/bin/security. That tool also hands
            out other items (gh's token) with no prompt, so a run's login comes from a token
@@ -46,8 +47,10 @@ run's tmux pane, and every process of the user that carries this run's profile. 
 profile denies reading its own file and allows reading its id file next to it, so
 `sandbox_check` tells a process under this profile (denied one, allowed the other) from an
 app under its own sandbox (denied both) and from an unsandboxed one (allowed both), and no
-process can leave its sandbox. (An environment marker variable cannot be used: macOS shows
-no other process's environment, and a process can drop a variable.) Finding sends no
+process can leave its sandbox. (An environment marker variable cannot be used: a process
+can drop a variable, and any process of the user can read another's environment through
+KERN_PROCARGS2, so a marker proves nothing. That read is also why runs get no shell at all:
+ADR 0004.) Finding sends no
 signal; killing checks each candidate again. The finish also kills the run's own tmux
 server. `reap` kills them all and returns any still alive, so the finish can refuse to
 touch the run dir while the run could still write it.
@@ -242,6 +245,8 @@ class SandboxPaths:
     """The harness's own temp and cache folders: unreadable, like /private/tmp, except the run's own places."""
     login_dirs: tuple[Path, ...] = ()
     """Every configured login's real config dir: a setup link may not open one."""
+    read_only: tuple[Path, ...] = ()
+    """Files in the run's own places the harness wrote for it (change.diff): readable, never written."""
 
 
 def real(path: str | Path) -> str:
@@ -321,7 +326,8 @@ def write_denied_again(p: SandboxPaths) -> list[str]:
     filters.append(literal(real(p.config_file)))
     filters += [literal(path) for path in claude_bin_paths(p.claude_bin)]
     filters += tmux_dirs(p)  # unlinking a server's socket would end the run's session or break the loop's
-    own = [*_own_files(p), subpath(real(p.config_dir))]
+    filters += [literal(real(path)) for path in p.read_only]  # the change the harness wrote for the run
+    own =[*_own_files(p), subpath(real(p.config_dir))]
     filters.append("(require-all " + subpath(real(p.data_dir)) + " "
                    + " ".join(f"(require-not {f})" for f in own) + ")")
     return filters
@@ -354,8 +360,10 @@ def setup_dirs(p: SandboxPaths) -> list[Path]:
 
 def _too_broad(p: SandboxPaths, target: str) -> str | None:
     """Why a link target may not be allowed, or None if it may. Refused: the home or a folder
-    above it; anything inside a guarded root; and anything that is, or holds, a configured
-    login's config dir, ~/.claude, a temp root or a credential store (SECRET_PATHS)."""
+    above it; anything inside a guarded root; anything inside a configured login's config dir
+    or ~/.claude but outside its SETUP_ENTRIES (another login's projects, plans or history:
+    review 4, N4-link); and anything that is, or holds, a login's config dir, ~/.claude, a
+    temp root or a credential store (SECRET_PATHS)."""
     home = real(p.home)
 
     def holds(path: str) -> bool:
@@ -368,6 +376,11 @@ def _too_broad(p: SandboxPaths, target: str) -> str | None:
         if target == g or target.startswith(g + "/"):
             return f"inside the guarded root {g}"
     logins = [*setup_dirs(p), *p.login_dirs]
+    for login in dict.fromkeys(real(d) for d in logins):  # inside a login dir: only its setup entries
+        if target.startswith(login + "/"):
+            entry = target[len(login) + 1:].split("/", 1)[0]
+            if entry not in SETUP_ENTRIES or entry in LOGIN_STATE or entry in CONFIG_PROTECTED:
+                return f"inside a login's config dir ({login}) but not in one of its setup entries"
     for path, what in ([(real(d), "a login's config dir") for d in logins]
                        + [(root, "a temp folder") for root in _temp_roots(p)]
                        + [(f"{home}/{name}", "a credential store") for name in SECRET_PATHS]):
@@ -525,9 +538,14 @@ def profile_text(p: SandboxPaths) -> str:
     lines += [";; Mach services: none, then the ones a run was seen to need", "(deny mach-lookup)"]
     lines += _rule("allow", "mach-lookup", [f'(global-name "{name}")' for name in services],
                    "user and group lookups, libnotify, os_log" + (" and the Keychain (the login opts in)" if p.keychain else ""))
+    lines += [";; no Mach service of the run's own: another process could look it up and trust it",
+              "(deny mach-register)",
+              ";; IOKit: a user client reaches a driver outside this sandbox",
+              "(deny iokit-open)",
+              ";; POSIX shared memory and semaphores: shared by name with every process of the user",
+              "(deny ipc-posix*)"]
     lines += [";; preferences: cfprefsd would read and write every domain of the owner for the run",
-              "(deny user-preference-read user-preference-write)",
-              '(allow user-preference-read (preference-domain "kCFPreferencesAnyApplication"))']
+              "(deny user-preference-read user-preference-write)"]
     programs = list(DENIED_PROGRAMS)
     if not p.keychain:
         programs.append(SECURITY_TOOL)

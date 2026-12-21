@@ -39,7 +39,7 @@ from harness.launch import (
     session_env,
     start_run,
 )
-from harness import launch, sandbox
+from harness import launch, sandbox, tools
 from harness.metrics import project_slug
 from harness.settings import review_record_dirs
 from harness.tasks import APPROVED, PENDING, Finding, Task, TaskSet, load_task_file, save_set
@@ -168,7 +168,7 @@ def test_every_plan_has_the_login_model_effort_bypass_and_run_settings(world, ar
     assert plan.argv[0] == str(STUB)
     assert option(plan.argv, "--model") == "claude-opus-5-5"
     assert option(plan.argv, "--effort") == "high"
-    assert "--dangerously-skip-permissions" in plan.argv
+    assert "--dangerously-skip-permissions" not in plan.argv  # ADR 0004: no shell, nothing skipped
     assert option(plan.argv, "--settings") == str(plan.run_dir / "settings.json")
     assert "--strict-mcp-config" in plan.argv
     assert option(plan.argv, "--mcp-config") == str(plan.run_dir / "mcp.json")
@@ -202,6 +202,91 @@ def test_a_variadic_mcp_config_never_swallows_the_prompt(world):
 
     after = argv[argv.index("--mcp-config") + 2]
     assert after.startswith("--")
+
+
+# ADR 0004: read-only tools, dontAsk, no project settings.
+
+
+@pytest.mark.parametrize("arch", ["a-solo", "b-hub-and-spoke", "c-team-generalists", "d-team-specialists"])
+def test_every_plan_asks_nothing_and_offers_only_its_architecture_s_tools(world, arch):
+    argv = world.plan(arch).argv
+
+    assert option(argv, "--permission-mode") == "dontAsk"
+    assert option(argv, "--tools") == ",".join(tools.lead_tools(arch))
+    assert "Bash" not in option(argv, "--tools")
+    assert argv[argv.index("--tools") + 2].startswith("--")  # a variadic --tools never swallows the prompt
+    assert option(argv, "--setting-sources") == "user"  # the reviewed checkout's settings, hooks and agents never load
+
+
+def test_the_agents_go_in_by_flag_with_the_architecture_s_tools_and_never_into_the_checkout(world):
+    plan = world.plan("d-team-specialists")
+
+    agents = json.loads(option(plan.argv, "--agents"))
+
+    assert sorted(agents) == ["correctness", "maintainability", "security", "tests"]
+    assert {tuple(a["tools"]) for a in agents.values()} == {tools.agent_tools("d-team-specialists")}
+    assert "--agents" not in world.plan("a-solo").argv
+    prepare_run(plan, env=world.git_env)
+    assert not (plan.checkout / ".claude" / "agents").exists()
+
+
+def test_an_agent_definition_that_grants_bash_refuses_the_launch(world):
+    (world.archs / "b-hub-and-spoke" / "agents").mkdir(exist_ok=True)
+    (world.archs / "b-hub-and-spoke" / "agents" / "helper.md").write_text("---\nname: helper\ndescription: x\ntools: Read, Bash\n---\nGo.\n")
+
+    with pytest.raises(tools.AgentDefinitionError, match="Bash"):
+        world.plan("b-hub-and-spoke")
+
+
+def test_the_run_settings_and_the_copy_s_settings_hold_only_the_harness_s_permissions(world):
+    (world.login_dir / "settings.json").write_text(json.dumps(
+        {"model": "x", "permissions": {"allow": ["Edit", "Write", "Bash"], "defaultMode": "auto"}}))
+    plan = world.plan("a-solo")
+
+    prepare_run(plan, env=world.git_env)
+
+    expected = tools.permissions(plan.run_dir, plan.config_dir / tools.REVIEW_SKILL)
+    assert json.loads(plan.settings_path.read_text())["permissions"] == expected
+    copied = json.loads((plan.config_dir / "settings.json").read_text())
+    assert copied == {"model": "x", "permissions": expected}  # the owner's allow rules pre-approve nothing
+    assert "permissions" not in launch.SETTINGS_KEPT
+
+
+def test_the_copy_gets_the_harness_s_permissions_even_when_the_login_has_no_settings(world):
+    plan = world.plan("a-solo")
+
+    prepare_run(plan, env=world.git_env)
+
+    assert json.loads((plan.config_dir / "settings.json").read_text())["permissions"]["defaultMode"] == "dontAsk"
+
+
+def test_the_harness_writes_the_diff_and_the_changed_files_before_the_run(world):
+    plan = world.plan("a-solo")
+
+    prepare_run(plan, env=world.git_env)
+
+    diff = (plan.run_dir / "change.diff").read_text()
+    assert "-x = 1" in diff and "+x = 2" in diff and "app.py" in diff
+    assert "app.py" in (plan.run_dir / "changed-files.txt").read_text()
+
+
+def test_the_profile_denies_the_run_writes_to_the_diff_files(world):
+    plan = world.plan("a-solo")
+
+    prepare_run(plan, env=world.git_env)
+
+    text = plan.profile_path.read_text()
+    again = text.split("never, even inside an allowed folder", 1)[1].split("\n)", 1)[0]
+    for name in tools.INPUT_FILES:
+        assert f'(literal "{(plan.run_dir / name).resolve()}")' in again, name
+
+
+def test_a_brief_can_name_the_review_skill_s_file_in_the_run_s_config_copy(world):
+    (world.archs / "a-solo" / "brief.md").write_text("Read {{review_skill}}")
+
+    plan = world.plan("a-solo")
+
+    assert plan.prompt == f"Read {plan.config_dir / 'skills' / 'pr-code-review' / 'SKILL.md'}"
 
 
 def test_the_prompt_is_the_brief_rendered_with_the_task_and_run_dir(world):
@@ -346,7 +431,7 @@ def test_a_task_whose_repo_has_no_config_table_is_refused(world):
         build_plan(world.config, world.login, task, world.archs / "a-solo", "r1")
 
 
-def test_prepare_writes_the_run_files_and_the_teammates_into_the_checkout(world):
+def test_prepare_writes_the_run_files(world):
     plan = world.plan("d-team-specialists")
 
     prepare_run(plan, env=world.git_env)
@@ -354,8 +439,6 @@ def test_prepare_writes_the_run_files_and_the_teammates_into_the_checkout(world)
     assert (plan.run_dir / "brief.md").read_text() == plan.prompt
     assert json.loads((plan.run_dir / "mcp.json").read_text()) == {"mcpServers": {}}
     assert json.loads((plan.run_dir / "result.schema.json").read_text())["title"]
-    agents = sorted(p.name for p in (plan.checkout / ".claude" / "agents").iterdir())
-    assert agents == ["correctness.md", "maintainability.md", "security.md", "tests.md"]
     status = json.loads((plan.run_dir / "status.json").read_text())
     assert status["status"] == "prepared"
     assert status["architecture"] == "d-team-specialists"
@@ -476,7 +559,7 @@ def test_one_stub_run_end_to_end(world, tmux, monkeypatch):
     assert set(seen["env_names"]) <= set(plan.env) | {"TERM", "__CF_USER_TEXT_ENCODING", "CLAUDE_CODE_OAUTH_TOKEN"}, seen["env_names"]
     assert seen["argv"] == list(plan.argv[1:])
     assert Path(seen["cwd"]).resolve() == plan.checkout.resolve()
-    assert seen["agents"] == ["generalist-1.md", "generalist-2.md", "generalist-3.md"]
+    assert seen["agents"] == ["generalist-1", "generalist-2", "generalist-3"]  # from --agents
 
     metrics = json.loads((plan.run_dir / "metrics.json").read_text())
     assert metrics["interruptions"] == 1
@@ -587,6 +670,56 @@ def test_run_one_runs_a_run_to_the_end_and_reports_it(world, tmux, capsys):
     assert json.loads((run_dir / "status.json").read_text())["status"] == "done"
     assert "done" in out and str(run_dir) in out
     assert not tmux.has_session("ate-cli-1")
+
+
+def test_run_one_prints_one_line_per_run_event_with_the_attach_command(world, tmux, capsys):
+    """ADR 0004: attended rounds. The stub's `git push` is refused by the guard: a blocked event."""
+    from harness.cli import main
+
+    assert main(run_one_args(world, tmux, "--run-id", "cli-5")) == 0
+
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("ate ")]
+    kinds = [line.split()[1] for line in lines]
+    assert kinds[0] == "started" and kinds[-1] == "finished", lines
+    assert "blocked" in kinds
+    attach = f"tmux -L {tmux.socket}-cli-5 attach -t ate-cli-5"
+    assert all(line.endswith(f"| {attach}") and " cli-5: " in line for line in lines)
+    assert "done" in lines[-1]
+
+
+def test_run_one_refuses_an_agent_definition_that_grants_bash(world, tmux, capsys):
+    from harness.cli import main
+
+    (world.archs / "b-hub-and-spoke" / "agents").mkdir(exist_ok=True)
+    (world.archs / "b-hub-and-spoke" / "agents" / "x.md").write_text("---\nname: x\ndescription: x\ntools: Bash\n---\nGo.\n")
+    args = run_one_args(world, tmux, "--run-id", "cli-6")
+    args[args.index("a-solo")] = "b-hub-and-spoke"
+
+    assert main(args) == 2
+    assert "Bash" in capsys.readouterr().err
+    assert not (world.data / "runs" / "cli-6").exists()
+
+
+def test_a_disallowed_tool_that_ran_is_printed_and_alerted(world, tmux, monkeypatch, capsys):
+    import argparse
+
+    from harness import run_one
+
+    sent = []
+    monkeypatch.setattr(run_one, "watch_run", lambda *a, **kw: {"status": "failed", "disallowed_tools": ["Bash"],
+                                                                 "reason": "a tool outside the run's set ran: Bash"})
+    monkeypatch.setattr(run_one.notify, "disallowed_tool", lambda config, round_id, run_id, names: sent.append((round_id, run_id, names)))
+    config = dataclasses.replace(world.config, tmux_socket=tmux.socket)
+    parser = argparse.ArgumentParser()
+    run_one.add_arguments(parser)
+    args = parser.parse_args(["--task", str(world.task_path), "--architecture", "a-solo", "--login", "personal",
+                              "--architectures-dir", str(world.archs), "--run-id", "cli-7", "--round-id", "round-7"])
+
+    assert run_one.run(config, args) == 1
+
+    assert sent == [("round-7", "cli-7", ["Bash"])]
+    assert any(line.startswith("ate alert cli-7: a disallowed tool ran: Bash") for line in capsys.readouterr().out.splitlines())
+    Tmux(f"{tmux.socket}-cli-7").kill_server()  # the run's own server: the stubbed watch never ended it
 
 
 def test_run_one_refuses_a_task_the_login_may_not_see(world, tmux, capsys):
@@ -725,7 +858,8 @@ def test_each_run_gets_a_throwaway_copy_of_the_login_s_config_dir(world):
     assert plan.config_dir == copy and plan.login_config_dir == world.login_dir
     assert plan.env["CLAUDE_CONFIG_DIR"] == str(copy)
     assert oct(copy.stat().st_mode & 0o777) == "0o700"
-    assert json.loads((copy / "settings.json").read_text()) == {"model": "x"} and not (copy / "settings.json").is_symlink()
+    copied = json.loads((copy / "settings.json").read_text())
+    assert copied == {"model": "x", "permissions": launch.run_permissions(plan)} and not (copy / "settings.json").is_symlink()
     assert (copy / "CLAUDE.md").read_text() == "owner notes\n"  # the owner's setup loads as before
     assert (copy / "skills" / "s").is_dir()
     assert list((copy / "projects").iterdir()) == []  # no past transcripts
@@ -748,13 +882,15 @@ def test_the_copy_s_settings_drop_env_and_credential_helpers_but_keep_hooks(worl
     prepare_run(plan, env=world.git_env)
 
     copied = json.loads((plan.config_dir / name).read_text())
+    copied.pop("permissions", None)  # the harness's own (ADR 0004)
     assert copied == {"model": "x", "hooks": hooks}
     assert not (plan.config_dir / name).is_symlink()
 
 
 def test_the_copy_s_settings_keep_only_an_allowlist_of_keys(world):
     """A denylist misses the next credential setting, or a token in a statusLine command: keep
-    only what a run needs (hooks, permissions and a few harmless keys)."""
+    only what a run needs (hooks and a few harmless keys). The owner's permission rules are
+    replaced by the harness's (ADR 0004)."""
     hooks = {"Stop": [{"hooks": [{"type": "command", "command": "~/.claude/hooks/stop.py"}]}]}
     (world.login_dir / "settings.json").write_text(json.dumps({
         "hooks": hooks, "permissions": {"allow": ["Bash(ls)"]}, "model": "x",
@@ -765,8 +901,9 @@ def test_the_copy_s_settings_keep_only_an_allowlist_of_keys(world):
     prepare_run(plan, env=world.git_env)
 
     copied = json.loads((plan.config_dir / "settings.json").read_text())
-    assert copied == {"hooks": hooks, "permissions": {"allow": ["Bash(ls)"]}, "model": "x"}
-    assert set(launch.SETTINGS_KEPT) >= {"hooks", "permissions"}
+    assert copied == {"hooks": hooks, "model": "x",
+                      "permissions": tools.permissions(plan.run_dir, plan.config_dir / tools.REVIEW_SKILL)}
+    assert "hooks" in launch.SETTINGS_KEPT
 
 
 def test_the_copy_links_only_the_setup_allowlist(world):

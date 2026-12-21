@@ -5,8 +5,9 @@ Three steps, so tests and the round loop can stop after any of them:
   build_plan   check the login may see the task (R5), render the architecture's brief, and
                work out the command, environment and paths. No side effects.
   prepare_run  make the run dir (brief.md, settings.json, mcp.json, result.schema.json,
-               launch.sh, status.json), the run's empty gh config dir and the checkout,
-               and copy the architecture's agents/*.md into the checkout's .claude/agents/.
+               launch.sh, status.json), the run's empty gh config dir, the checkout and
+               the run's config copy, and write change.diff and changed-files.txt into
+               the run dir (as the owner, before the sandbox starts).
   start_run    start `sh <run dir>/launch.sh` in a detached tmux session `ate-<run-id>`.
 
 Every tmux call (runs and the nightly loop) goes through `Tmux`: a named server, `ate` by
@@ -16,8 +17,16 @@ never holds the caller's variables (such as CLAUDECODE from a parent Claude Code
 The command is the real claude binary (config `claude_bin`), never a PATH wrapper:
 
   claude --mcp-config <run>/mcp.json --strict-mcp-config --settings <run>/settings.json
-         --model <model> --effort <effort> [--teammate-mode in-process]
-         --dangerously-skip-permissions "<brief>"
+         --setting-sources user --model <model> --effort <effort>
+         [--teammate-mode in-process] --tools <architecture's set>
+         --permission-mode dontAsk [--agents <architecture's agents as JSON>] "<brief>"
+
+No shell and no code (ADR 0004): `--tools` offers only the architecture's set
+(harness/tools.py), dontAsk refuses everything not allowed, settings.json allows Write to
+review.md and result.json only and denies the shell, web and skill tools, and
+`--setting-sources user` keeps the checkout's project settings, hooks and agents from
+loading. The architecture's agent definitions go in by `--agents`; one that grants a tool
+outside the set is refused before launch (tools.AgentDefinitionError).
 
 started by `env -i`: the session gets an empty environment plus ENV_ALLOWLIST (taken from
 the harness's environment; TERM from the tmux pane), CLAUDE_CONFIG_DIR set to the login's
@@ -48,8 +57,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 
-from harness import boundary, sandbox, settings
-from harness.checkout import make_checkout
+from harness import boundary, sandbox, settings, tools
+from harness.checkout import make_checkout, write_change
 from harness.config import Config, Login
 from harness.jsonio import read_json, write_json
 from harness.metrics import project_slug, snapshots_path
@@ -128,7 +137,7 @@ def credential_env(gh_config_dir: Path) -> dict[str, str]:
         "GH_CONFIG_DIR": str(gh_config_dir),
     }
 
-PLACEHOLDERS = ("task_id", "task", "run_id", "run_dir", "checkout", "result_schema", "review_guide")
+PLACEHOLDERS = ("task_id", "task", "run_id", "run_dir", "checkout", "result_schema", "review_guide", "review_skill")
 _PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_]+)\s*\}\}")
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
 
@@ -163,9 +172,9 @@ class LaunchPlan:
     keychain: bool = False
     tmux_socket: str | None = None
     secrets: tuple[Path, ...] = field(default=())
+    """Every configured login's token_file: the run may read none of them."""
     login_dirs: tuple[Path, ...] = field(default=())
     """Every configured login's real config dir: no setup link of the run may open one."""
-    """Every configured login's token_file: the run may read none of them."""
     login_config_dir: Path | None = None
     """The login's real config dir. `config_dir` is the run's copy of it."""
 
@@ -240,8 +249,11 @@ def build_plan(config: Config, login: Login, task: Task, architecture_dir: str |
             "checkout": str(checkout),
             "result_schema": str(run_dir / "result.schema.json"),
             "review_guide": str(review_guide) if review_guide else "",
+            "review_skill": str(config_copy / tools.REVIEW_SKILL / "SKILL.md"),
         },
     ).rstrip("\n")
+    lead = tools.lead_tools(architecture)  # an architecture with no tool list is refused
+    agents = tools.agent_definitions(architecture_dir)  # one that grants more than its tools is refused
     argv = [
         str(config.claude_bin),
         "--mcp-config",
@@ -249,6 +261,8 @@ def build_plan(config: Config, login: Login, task: Task, architecture_dir: str |
         "--strict-mcp-config",
         "--settings",
         str(run_dir / "settings.json"),
+        "--setting-sources",
+        "user",  # the run's config copy only: nothing project-scoped from the reviewed checkout loads
         "--model",
         config.model,
         "--effort",
@@ -256,7 +270,10 @@ def build_plan(config: Config, login: Login, task: Task, architecture_dir: str |
     ]
     if team:
         argv += ["--teammate-mode", "in-process"]
-    argv += ["--dangerously-skip-permissions", prompt]
+    argv += ["--tools", ",".join(lead), "--permission-mode", "dontAsk"]  # --tools is variadic: never last
+    if agents:
+        argv += ["--agents", json.dumps(agents, sort_keys=True)]
+    argv.append(prompt)
 
     env = session_env(os.environ)
     env.update({"CLAUDE_CONFIG_DIR": str(config_copy), "ATE_RUN_DIR": str(run_dir)})
@@ -330,6 +347,7 @@ def sandbox_paths(plan: LaunchPlan, *, environ: Mapping[str, str] | None = None)
         secrets=plan.secrets,
         login_config_dir=plan.login_config_dir,
         login_dirs=plan.login_dirs,
+        read_only=tuple(plan.run_dir / name for name in tools.INPUT_FILES),
     )
 
 
@@ -364,13 +382,8 @@ def prepare_run(plan: LaunchPlan, *, env: Mapping[str, str] | None = None, now: 
     shutil.rmtree(plan.gh_config_dir, ignore_errors=True)  # empty, whatever an earlier attempt left
     plan.gh_config_dir.mkdir(mode=0o700, parents=True)
     make_checkout(plan.repo, plan.task.head_ref, plan.task.base_ref, plan.checkout, env=env)
-
-    agents_src = plan.architecture_dir / "agents"
-    if agents_src.is_dir():
-        agents_dst = plan.checkout / ".claude" / "agents"
-        agents_dst.mkdir(parents=True, exist_ok=True)
-        for definition in sorted(agents_src.glob("*.md")):
-            shutil.copyfile(definition, agents_dst / definition.name)
+    # The change, as the owner and before the run starts: the run has no git (ADR 0004).
+    write_change(plan.checkout, plan.run_dir, env=env)
 
     (plan.run_dir / "brief.md").write_text(plan.prompt)
     if plan.review_guide_source is not None:
@@ -384,8 +397,13 @@ def prepare_run(plan: LaunchPlan, *, env: Mapping[str, str] | None = None, now: 
         teams=settings.team_roots(plan.config_dir, home=Path.home()),
         snapshots=plan.snapshots_path,
     )
-    plan.settings_path.write_text(json.dumps(run_settings, indent=2))
     make_config_copy(plan.login_config_dir or plan.config_dir, plan.config_dir)
+    permissions = run_permissions(plan)  # after the copy: the skill rule names the folder its link ends in
+    run_settings["permissions"] = permissions
+    plan.settings_path.write_text(json.dumps(run_settings, indent=2))
+    if plan.login_config_dir is not None and plan.config_dir != plan.login_config_dir:  # never the real dir
+        copy_settings = plan.config_dir / "settings.json"
+        write_json(copy_settings, {**read_json(copy_settings), "permissions": permissions})
     plan.snapshots_path.parent.mkdir(parents=True, exist_ok=True)
     sandbox.write_profile(plan.profile_path, sandbox.profile_text(sandbox_paths(plan)))
     (plan.run_dir / "launch.sh").write_text(launch_script(plan))
@@ -401,12 +419,19 @@ def prepare_run(plan: LaunchPlan, *, env: Mapping[str, str] | None = None, now: 
     )
 
 
-SETTINGS_KEPT = ("hooks", "permissions", "model", "skillOverrides", "theme")
+SETTINGS_KEPT = ("hooks", "model", "skillOverrides", "theme")
 """The only settings a run's config copy keeps: the owner's hooks (they load in every run)
 and a few that hand out nothing. An allowlist: `env` (owners keep tokens there), the
 credential helpers (apiKeyHelper, awsAuthRefresh, ...), statusLine (its command line may hold
 a token; the harness sets its own), plugins and marketplaces, and any setting added later
-never reach a run. A token written into a hook's command line still does (ADR 0003)."""
+never reach a run. A token written into a hook's command line still does (ADR 0003).
+`permissions` is the harness's own (`run_permissions`): an owner's `allow: ["Write"]` or
+`defaultMode` would pre-approve writes anywhere the sandbox allows (probed; ADR 0004)."""
+
+
+def run_permissions(plan: LaunchPlan) -> dict:
+    """The run's permission rules (harness/tools.py), in its --settings file and its copy's settings.json."""
+    return tools.permissions(plan.run_dir, plan.config_dir / tools.REVIEW_SKILL)
 
 
 def make_config_copy(login_dir: Path, copy: Path) -> None:

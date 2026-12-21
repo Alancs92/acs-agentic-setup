@@ -23,7 +23,7 @@ choice goes to $ATE_RUN_DIR/stub-trust.json. If hooks/stub-linger exists, it lea
 process behind.
 
 What a run finds can be set per test: if hooks/stub-plan.json exists, it maps
-the number of teammate files the run sees in .claude/agents/ (as a string) to
+the number of agents the run gets by --agents (as a string) to
 {"findings": [...], "ask": true|false}. `ask` false skips the AskUserQuestion call. With no
 plan file, a run finds nothing and asks once.
 
@@ -102,7 +102,7 @@ watched = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "CLAUDE_
             "cwd": cwd,
             "env": {name: os.environ.get(name) for name in watched},
             "env_names": sorted(os.environ),
-            "agents": sorted(p.name for p in Path(cwd, ".claude", "agents").glob("*.md")),
+            "agents": sorted(json.loads(argv[argv.index("--agents") + 1])) if "--agents" in argv else [],
             "token_sha256": hashlib.sha256(os.environ["CLAUDE_CODE_OAUTH_TOKEN"].encode()).hexdigest()
             if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") else None,
         }
@@ -116,7 +116,7 @@ if (switches / "stub-linger").exists():  # leave a process behind: own session, 
 project = config_dir / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(Path(cwd).resolve()))
 lead_transcript = project / "s-lead.jsonl"
 settings = json.loads(Path(argv[argv.index("--settings") + 1]).read_text())
-teammates = len(list(Path(cwd, ".claude", "agents").glob("*.md")))
+teammates = len(json.loads(argv[argv.index("--agents") + 1])) if "--agents" in argv else 0
 plan_file = switches / "stub-plan.json"
 plan = json.loads(plan_file.read_text()).get(str(teammates), {}) if plan_file.is_file() else {}
 

@@ -880,3 +880,81 @@ def test_a_transcript_that_is_a_link_is_not_copied(run, tmp_path):
     out = run.target.run_dir / "transcripts"
     copied = list(out.rglob("*")) if out.exists() else []
     assert all("secret" not in p.read_text() for p in copied if p.is_file())
+
+
+# --- ADR 0004: the tool audit at the finish --------------------------------------------------
+
+
+def tool_transcript(slug, name, result, is_error, file="s-lead.jsonl"):
+    """A transcript with one tool call and its result, in Claude Code's format."""
+    (slug / file).parent.mkdir(parents=True, exist_ok=True)
+    lines = [{"type": "assistant", "sessionId": "s-lead", "message": {"id": "m1", "content": [
+                 {"type": "tool_use", "id": "toolu_1", "name": name, "input": {"command": "echo hi"}}]}},
+             {"type": "user", "sessionId": "s-lead", "message": {"content": [
+                 {"type": "tool_result", "tool_use_id": "toolu_1", "is_error": is_error, "content": result}]}}]
+    (slug / file).write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+
+def test_a_refused_tool_call_is_recorded_as_a_blocked_event_and_the_run_still_counts(run):
+    tool_transcript(run.slug, "Bash", "<tool_use_error>Error: No such tool available: Bash.</tool_use_error>", True)
+    run.write_result()
+
+    status = run.watch()
+
+    assert status["status"] == "done"
+    blocked = [e for e in events.read(run.target.run_dir) if e["kind"] == "blocked" and e.get("source") == "audit"]
+    assert [(e["tool"], e["outcome"]) for e in blocked] == [("Bash", "refused")]
+    assert "disallowed_tools" not in status
+
+
+def test_a_disallowed_tool_that_ran_fails_the_run_whatever_it_wrote(run):
+    tool_transcript(run.slug, "WebFetch", "page text", False, file="s-lead/subagents/agent-1.jsonl")
+    run.write_result()
+
+    status = run.watch()
+
+    assert status["status"] == "failed"
+    assert status["disallowed_tools"] == ["WebFetch"]
+    assert "WebFetch" in status["reason"] and "ran" in status["reason"]
+    assert run.status() == status
+    blocked = [e for e in events.read(run.target.run_dir) if e["kind"] == "blocked" and e.get("source") == "audit"]
+    assert [(e["tool"], e["outcome"]) for e in blocked] == [("WebFetch", "ran")]
+
+
+def test_the_audit_never_writes_through_a_planted_event_log_link(run, tmp_path):
+    victim = tmp_path / "victim.jsonl"
+    victim.write_text("keep\n")
+    tool_transcript(run.slug, "Bash", "No such tool available: Bash", True)
+    run.clock.at(10, lambda: ((run.target.run_dir / "events.jsonl").unlink(),
+                             (run.target.run_dir / "events.jsonl").symlink_to(victim)))
+    run.clock.at(10, run.write_result)
+
+    run.watch()
+
+    assert victim.read_text() == "keep\n"
+    assert not (run.target.run_dir / "events.jsonl").is_symlink()
+    assert [e["tool"] for e in events.read(run.target.run_dir) if e.get("source") == "audit"] == ["Bash"]
+
+
+def test_on_event_gets_each_blocked_and_stuck_event_once_as_it_happens(run):
+    seen = []
+    run.clock.at(5, lambda: events.append(run.target.run_dir, {"kind": "blocked", "rule": "web-off", "tool": "WebFetch"},
+                                          now=run.clock.now))
+    run.clock.at(30, lambda: events.append(run.target.run_dir, {"kind": "stop", "session_id": "s-lead"}, now=run.clock.now))
+
+    status = run.watch(stuck_minutes=1, on_event=lambda e: seen.append((e["kind"], e.get("tool") or e.get("source"), run.elapsed())))
+
+    assert status["status"] == "stuck"
+    assert [(k, what) for k, what, _ in seen] == [("blocked", "WebFetch"), ("stuck", "time-limit")]
+    assert seen[0][2] < 60  # printed while the run went on, not at the end
+
+
+def test_a_broken_event_printer_never_stops_the_watch(run):
+    run.write_result()
+
+    def boom(event):
+        raise RuntimeError("printer down")
+
+    tool_transcript(run.slug, "Bash", "No such tool available: Bash", True)
+
+    assert run.watch(on_event=boom)["status"] == "done"

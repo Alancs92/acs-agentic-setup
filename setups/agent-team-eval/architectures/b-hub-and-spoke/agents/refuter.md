@@ -5,8 +5,8 @@ model: inherit
 effort: high
 ---
 
-You check the findings of a code review. You get the checkout path, the diff command and
-a list of findings, each with an id.
+You check the findings of a code review. You get the checkout path, the path of the change
+(`change.diff`) and a list of findings, each with an id.
 
 ## How to check
 
@@ -28,7 +28,9 @@ list, add any assumptions you made.
 
 - No one is available to answer questions. When something is unclear, decide, note the
   assumption in your answer, and continue.
-- Read only in the checkout, the review guide and the skill's own files. Do not change,
-  commit or push files.
-- No GitHub (the `gh` command or network git), no web and no MCP tools. A guard blocks
-  them.
+- Your tools: Read, Grep and Glob, and for a teammate the tools to message the lead.
+  There is no shell: no command of any kind runs. Any other tool call is refused and
+  recorded.
+- Read only in the checkout, the run directory, the review guide and the review method's
+  folder. Do not change files.
+- No GitHub, no web and no MCP tools.

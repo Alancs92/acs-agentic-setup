@@ -32,6 +32,11 @@ Every step that would reach a model or tmux is passed in, so tests run the loop 
 The defaults: `run_one_run_fn` (work group 2's run-one code path), `quota.current_reading`
 with `quota.claude_probe`, and the `judge` and `report` commands.
 
+Runs are attended for now (ADR 0004; ATTENDED_ONLY): the owner starts a round in the
+foreground from a supervising session, and each run prints one line per event (run_one).
+`--detach`, and so the Orca automation (D9), is refused with that reason. The detach code
+below stays for when unattended rounds come back.
+
 `--detach` does steps 1 and 2 in the foreground (so its exit code means something), then
 starts the loop in the detached tmux session `ate-nightly` and returns at once. The loop's
 output goes to <data_dir>/nightly.log. The loop gets a clean environment (`env -i` with
@@ -47,6 +52,7 @@ import argparse
 import contextlib
 import fcntl
 import getpass
+import hashlib
 import io
 import os
 import shlex
@@ -82,6 +88,9 @@ FAILED_LAUNCH_LIMIT = 3
 CAP_STOPS = ("weekly-max", "weekly-cap", "five-hour-cap")  # expected stops: the night ends normally
 NIGHT_STARTS_AT_HOUR = 12  # a night runs noon to noon, so 23:30 to 06:00 is one night
 CLEAN_ENV_OPTIONAL = ("TMPDIR", "AGENT_TEAM_EVAL_CONFIG")
+ATTENDED_ONLY = True
+"""Runs are attended (ADR 0004): the owner starts each round in the foreground and watches it.
+While True, `--detach` (and so the Orca automation, D9) is refused. The detach code stays."""
 
 RunFn = Callable[[Task, str, str, str], str]
 """run_fn(task, architecture, login name, run id) -> done | stuck | invalid-output | failed-launch."""
@@ -544,7 +553,8 @@ def report_step(config: Config, round_id: str) -> int:
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--detach", action="store_true",
-                        help=f"start the loop in tmux session {SESSION} and return at once (for the scheduled start)")
+                        help=f"start the loop in tmux session {SESSION} and return at once (for the scheduled start; "
+                             "refused while runs are attended-only, ADR 0004)")
     parser.add_argument("--set", dest="set_id", metavar="SET_ID", help="run this approved set (default: the newest approved set)")
     parser.add_argument("--round", dest="round_id", metavar="ROUND_ID",
                         help="resume this round, or plan a new round with this id")
@@ -554,6 +564,11 @@ def run(config: Config, args: argparse.Namespace) -> int:
     def say(line: str) -> None:
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}", flush=True)
 
+    if args.detach and ATTENDED_ONLY:
+        say("nightly: refused: runs are attended-only for now (ADR 0004). Start the round from a supervising "
+            "session with `nightly` without --detach, and watch each run's tmux session; it prints one line per "
+            "run event. --detach and the Orca automation (D9) are deferred.")
+        return 2
     problems = harness_input_problems(config)
     if problems:
         for problem in problems:
@@ -567,15 +582,40 @@ def run(config: Config, args: argparse.Namespace) -> int:
         return detach(config, set_id=args.set_id, round_id=args.round_id, out=say)
     if config.max_concurrent != 1:
         say(f"note: max_concurrent is {config.max_concurrent}, but the loop runs one run at a time (D8)")
+    baseline = input_fingerprints(config)  # what the checks above passed: each launch compares against it
     return run_nightly(config, run_fn=run_one_run_fn(config), read_quota=quota_reader(config), judge=judge_step,
                        report=report_step, set_id=args.set_id, round_id=args.round_id, out=say,
-                       input_check=launch_problem)
+                       input_check=lambda cfg: launch_problem(cfg, baseline=baseline))
 
 
-def launch_problem(config: Config) -> str | None:
+def input_fingerprints(config: Config) -> dict[str, tuple[int, int, str] | None]:
+    """claude_bin (the file it ends at) and the config file: inode, size and SHA-256 of
+    each, or None if it cannot be read."""
+    found: dict[str, tuple[int, int, str] | None] = {}
+    for path in (Path(config.claude_bin).expanduser(), Path(config.path)):
+        real = os.path.realpath(path)
+        try:
+            with open(real, "rb") as handle:
+                digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                info = os.fstat(handle.fileno())
+            found[str(path)] = (info.st_ino, info.st_size, digest)
+        except OSError:
+            found[str(path)] = None
+    return found
+
+
+def launch_problem(config: Config, *, baseline: dict | None = None) -> str | None:
     """The loop-start checks again, before each launch (N-recheck): the harness inputs
-    (owner, mode, links) and claude's start under a run-like profile. None if both pass."""
+    (owner, mode, links), that claude_bin and the config file are the same files, with the
+    same contents, as at loop start (N4-recheck), and claude's start under a run-like
+    profile. None if all pass."""
     problems = harness_input_problems(config)
     if problems:
         return "; ".join(problems) + ". A run could change it; fix its owner, mode or link (ADR 0003)"
+    if baseline is not None:
+        now = input_fingerprints(config)
+        changed = [name for name, mark in baseline.items() if now.get(name) != mark]
+        if changed:
+            return (f"{', '.join(changed)} changed since the loop started (another file, size or contents); "
+                    "check it, then start the loop again (ADR 0003)")
     return claude_start_problem(config)

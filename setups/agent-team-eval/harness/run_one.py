@@ -3,6 +3,11 @@
 It checks the login may see the task, makes the checkout and run dir, starts the session
 in tmux, watches it until it ends, and prints where the run dir is. Use it for a smoke test
 before a round; the nightly loop uses the same steps.
+
+Rounds are attended (ADR 0004): it prints one line per run event as it happens (`event_line`:
+started, blocked, stuck, held, finished, and alert when a disallowed tool ran), each with
+the tmux command that attaches to the run, so the owner, or a supervising session's
+Monitor on this output, sees the round live.
 """
 
 from __future__ import annotations
@@ -14,8 +19,9 @@ import shutil
 import sys
 from pathlib import Path
 
-from harness import sandbox
+from harness import held, notify, sandbox
 from harness.boundary import BoundaryError
+from harness.tools import ToolsError
 from harness.checkout import CheckoutError
 from harness.config import Config
 from harness.jsonio import read_json
@@ -62,7 +68,7 @@ def run(config: Config, args: argparse.Namespace) -> int:
 
     try:
         plan = build_plan(config, login, task, architecture_dir, run_id)
-    except (BoundaryError, BriefError, ValueError) as exc:
+    except (BoundaryError, BriefError, ToolsError, ValueError) as exc:  # ToolsError: an agent that grants Bash
         return _refuse(str(exc))
     socket = run_socket(args.tmux_socket or config.tmux_socket, run_id)  # the run's own tmux server
     plan = dataclasses.replace(plan, tmux_socket=socket)
@@ -88,7 +94,8 @@ def run(config: Config, args: argparse.Namespace) -> int:
         print(f"run {run_id}: launch failed: {exc}", file=sys.stderr)
         return 1
     attach = attach_command(socket, plan.session)
-    print(f"run {run_id}: {plan.architecture} on task {task.id}, login {login.name}. Watch it: {attach}", flush=True)
+    say = lambda kind, detail: print(event_line(kind, run_id, detail, attach), flush=True)  # noqa: E731
+    say("started", f"{plan.architecture} on task {task.id}, login {login.name}")
 
     status = watch_run(
         plan,
@@ -98,11 +105,36 @@ def run(config: Config, args: argparse.Namespace) -> int:
         stuck_minutes=config.stuck_minutes,
         idle_minutes=config.idle_minutes,
         identity=run_identity(config, plan, args.round_id),
+        on_event=lambda event: say(*describe(event)),
     )
     detail = status.get("reason") or "; ".join(status.get("errors", [])[:3])
-    print(f"run {run_id}: {status['status']}{': ' + detail if detail else ''}")
+    if run_id in held.held(config.data_dir):
+        say("held", detail)
+    say("finished", f"{status['status']}{': ' + detail if detail else ''}")
+    if status.get("disallowed_tools"):
+        say("alert", f"a disallowed tool ran: {', '.join(status['disallowed_tools'])}; the run failed")
+        if args.round_id:
+            notify.disallowed_tool(config, args.round_id, run_id, list(status["disallowed_tools"]))
     print(f"run dir: {plan.run_dir}")
     return 0 if status["status"] == "done" else 1
+
+
+def event_line(kind: str, run_id: str, detail: str, attach: str) -> str:
+    """One line per run event, for the owner watching an attended round (or a Monitor on its
+    output): `ate <kind> <run id>: <detail> | <tmux attach command>`. Kinds: started,
+    blocked, stuck, held, finished, alert."""
+    detail = " ".join(str(detail).split())[:300]
+    return f"ate {kind} {run_id}: {detail} | {attach}"
+
+
+def describe(event: dict) -> tuple[str, str]:
+    """(kind, detail) of a watcher event for `event_line`."""
+    kind = str(event.get("kind"))
+    if kind == "blocked":
+        if event.get("source") == "audit":
+            return kind, f"{event.get('tool')} {event.get('outcome')} (transcript audit)"
+        return kind, f"{event.get('tool')} refused by the guard ({event.get('rule')})"
+    return kind, str(event.get("source") or "")
 
 
 def run_identity(config: Config, plan, round_id: str | None) -> dict:

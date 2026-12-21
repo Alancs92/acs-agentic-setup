@@ -5,7 +5,10 @@ from their own directory and by the harness as `harness.hooks.events`. Stdlib on
 
 Event kinds:
   session       first hook call seen from a session: its session_id and transcript_path
-  blocked       a tool call the guard denied: rule, tool, detail
+  blocked       a tool call the guard denied: rule, tool, detail. Also written by the
+                harness's audit at the finish (source `audit`, rule `audit-refused` or
+                `audit-ran`, outcome refused | ran): a call outside the run's tools, or one a
+                rule refused (harness/tools.py)
   stop          a session ended its turn (never blocked; the watcher judges it)
   notification  Claude Code's notification: type prompt | idle (recorded only)
   interruption  the run needed someone: source ask (the hook replied) | stop (the watcher
@@ -27,6 +30,7 @@ import fcntl
 import json
 import os
 import re
+import stat
 import time
 from pathlib import Path
 
@@ -42,6 +46,27 @@ def append(run_dir: str | Path, event: dict, *, now: float | None = None) -> dic
     line = json.dumps(record, sort_keys=True) + "\n"
     fd = os.open(Path(run_dir) / EVENTS_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
+        os.write(fd, line.encode())
+    finally:
+        os.close(fd)
+    return record
+
+
+def append_at(run_fd: int, event: dict, *, now: float | None = None) -> dict:
+    """`append` for the harness after a run: relative to an fd on the run dir, never through a
+    link. A link (or anything but a plain file) the run left as events.jsonl is removed, not
+    followed, and a fresh log is started."""
+    record = {"ts": time.time() if now is None else now, **event}
+    line = json.dumps(record, sort_keys=True) + "\n"
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+    try:
+        fd = os.open(EVENTS_FILE, flags, 0o600, dir_fd=run_fd)
+    except OSError:  # ELOOP: a link
+        os.unlink(EVENTS_FILE, dir_fd=run_fd)
+        fd = os.open(EVENTS_FILE, flags | os.O_EXCL, 0o600, dir_fd=run_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{EVENTS_FILE} is not a plain file")
         os.write(fd, line.encode())
     finally:
         os.close(fd)

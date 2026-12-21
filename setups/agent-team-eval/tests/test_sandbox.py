@@ -33,6 +33,15 @@ from harness.sandbox import (
 
 darwin = pytest.mark.skipif(sys.platform != "darwin" or not Path(sandbox.SANDBOX_EXEC).exists(),
                             reason="needs macOS sandbox-exec")
+SECURITY_PROBES = "ATE_SECURITY_PROBES"
+security_probe = pytest.mark.skipif(
+    os.environ.get(SECURITY_PROBES) != "1",
+    reason=f"security probe (Keychain helper, LaunchServices, event taps, screen, preferences, terminals, system "
+           f"services or the Docker socket path): runs only with {SECURITY_PROBES}=1, and only with notice to the "
+           "company's security team, since endpoint security flags it")
+"""Real-sandbox tests that act like an attacker would (and that endpoint security flags). The
+routine suite skips them; the harmless real-sandbox tests (files in tmp, signals to the test's
+own sleep, listeners the test starts) always run."""
 
 
 def real(path) -> str:
@@ -236,6 +245,24 @@ def test_a_skill_linked_from_elsewhere_is_readable_but_a_link_to_the_home_or_a_g
     assert f'(subpath "{real(shared)}")' in allow
     for opened in (box.home, box.home.parent, box.home / "repos"):
         assert f'(subpath "{real(opened)}")' not in allow, opened
+
+
+def test_a_link_into_another_login_s_config_dir_is_followed_only_into_its_setup_entries(box):
+    """Review 4, N4-link: another login's projects/ or history is that login's state; its
+    skills/ is setup like any other."""
+    other = box.home / ".claude-accounts" / "other"
+    for name in ("projects/-x", "skills/y", "plans"):
+        (other / name).mkdir(parents=True)
+    skills = box.home / ".claude" / "skills"
+    skills.mkdir(parents=True)
+    (skills / "y").symlink_to(other / "skills" / "y")
+    (skills / "past").symlink_to(other / "projects" / "-x")
+    (skills / "plans").symlink_to(other / "plans")
+    allow = block(profile_text(box(login_dirs=(box.login, other))), "(allow file-read* file-read-data\n")
+
+    assert f'(subpath "{real(other / "skills" / "y")}")' in allow
+    for state in (other / "projects" / "-x", other / "plans"):
+        assert f'(subpath "{real(state)}")' not in allow, state
 
 
 def test_a_setup_entry_that_is_a_link_is_allowed_by_its_target_and_its_inner_links_are_followed(box):
@@ -915,6 +942,7 @@ def test_the_run_writes_its_config_copy_never_the_login_s_real_config_dir(box, b
 
 
 @darwin
+@security_probe
 @pytest.mark.parametrize("denied", [True, False])
 def test_git_s_keychain_helper_cannot_even_start(box, monkeypatch, denied):
     """The exec itself must fail (126, not permitted): an empty answer alone proves nothing,
@@ -936,7 +964,7 @@ def test_git_s_keychain_helper_cannot_even_start(box, monkeypatch, denied):
 
 
 @darwin
-@pytest.mark.parametrize("where", ["docker", "outside"])
+@pytest.mark.parametrize("where", [pytest.param("docker", marks=security_probe), "outside"])
 def test_unix_sockets_outside_the_run_cannot_be_reached(box, boxed, where):
     folder = box.home / ".docker" / "run" if where == "docker" else box.tmp / "elsewhere"
     name = "docker.sock" if where == "docker" else "service.sock"
@@ -1098,6 +1126,7 @@ def _end_probe_app(app: Path, name: str) -> None:
 
 
 @darwin
+@security_probe
 @pytest.mark.parametrize("denied", [True, False])
 def test_an_app_the_run_builds_cannot_be_opened_through_launch_services(box, denied):
     name = f"ATEProbe{os.getpid()}{time.time_ns() % 10**9}{int(denied)}"
@@ -1215,14 +1244,26 @@ def test_the_keychain_daemons_are_allowed_only_for_a_login_that_opts_in(box):
         assert name not in plain and f'(global-name "{name}")' in opted, name
 
 
-def test_preferences_are_denied_but_the_any_application_domain_can_be_read(box):
-    """cfprefsd reads and writes every domain of the owner for the caller, past the home deny."""
+def test_preferences_are_denied_with_no_exception(box):
+    """cfprefsd reads and writes every domain of the owner for the caller, past the home deny.
+    The old any-application read allow was inert (cfprefsd is not on the Mach allowlist), so
+    it is gone (review 4, N4-prefs)."""
     text = profile_text(box())
 
-    deny = text.index("(deny user-preference-read user-preference-write)\n")
-    allow = text.index('(allow user-preference-read (preference-domain "kCFPreferencesAnyApplication"))\n')
-    assert deny < allow
-    assert "(allow user-preference-write" not in text
+    assert "(deny user-preference-read user-preference-write)\n" in text
+    assert "(allow user-preference" not in text
+
+
+def test_registering_mach_services_opening_iokit_and_posix_ipc_are_denied(box):
+    """Review 4: R4-S1 (a run could register a Mach name other processes look up), R4-S2
+    (IOKit user clients reach drivers outside the sandbox) and N4-shm (POSIX shared memory
+    and semaphores shared with other processes of the user)."""
+    text = profile_text(box())
+
+    for rule in ("(deny mach-register)", "(deny iokit-open)", "(deny ipc-posix*)"):
+        assert rule + "\n" in text, rule
+    assert text.index("(allow default)") < text.index("(deny mach-register)")
+    assert "(allow mach-register" not in text and "(allow iokit-open" not in text and "(allow ipc-posix" not in text
 
 
 def test_the_owner_s_terminals_cannot_be_opened_for_reading(box):
@@ -1246,6 +1287,7 @@ def _lookups(result: subprocess.CompletedProcess) -> dict[str, int]:
 
 
 @darwin
+@security_probe
 def test_services_outside_the_allowlist_cannot_be_looked_up_from_the_run(box, boxed):
     names = (*SERVICES_DENIED, "com.apple.system.opendirectoryd.libinfo")
     control = _lookups(subprocess.run([sys.executable, "-I", "-c", MACH_LOOKUP, *names], capture_output=True, text=True, timeout=30))
@@ -1268,6 +1310,7 @@ def _real_home_profile(box, **changes) -> Path:
 
 
 @darwin
+@security_probe
 @pytest.mark.parametrize("denied", [True, False])
 def test_the_run_can_neither_read_nor_write_a_preferences_domain(box, denied):
     """A probe domain this test makes and deletes; never a real app's. The control drops the
@@ -1315,6 +1358,7 @@ print("opened=%d" % opened)
 
 
 @darwin
+@security_probe
 def test_the_owner_s_other_terminals_cannot_be_opened_from_the_run(box, boxed):
     control = subprocess.run([sys.executable, "-I", "-c", TTY_OPEN], capture_output=True, text=True, timeout=30)
     if "opened=0" in control.stdout:
@@ -1367,6 +1411,7 @@ print("tap=%d titled=%d" % (tap, titled))
 
 
 @darwin
+@security_probe
 def test_the_tcc_rights_of_the_app_that_started_the_loop_do_not_reach_the_run(box, boxed):
     """macOS grants Accessibility, Input Monitoring and Screen Recording to the responsible
     app; a sandbox profile does not take them away. Denying WindowServer and tccd does."""

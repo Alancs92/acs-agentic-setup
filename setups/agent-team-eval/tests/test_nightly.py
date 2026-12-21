@@ -3,6 +3,7 @@ stops after three failed launches with one alert, and never runs a pending set."
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import subprocess
@@ -508,6 +509,22 @@ def test_a_tmux_server_that_detach_starts_never_holds_the_callers_variables(conf
     assert "CLAUDECODE" not in server_env
 
 
+def test_detach_is_refused_while_runs_are_attended_only(config, monkeypatch, capsys):
+    """ADR 0004: the owner starts each round from a supervising session and watches it, so
+    neither `--detach` nor the Orca automation (which runs `nightly --detach`) may start one."""
+    import argparse
+
+    monkeypatch.setattr(nightly, "detach", lambda *a, **kw: pytest.fail("detach ran"))
+    monkeypatch.setattr(nightly, "run_nightly", lambda *a, **kw: pytest.fail("the loop ran"))
+
+    code = nightly.run(config, argparse.Namespace(detach=True, set_id=None, round_id=None))
+
+    out = capsys.readouterr().out
+    assert code == 2
+    assert "attended" in out and "ADR 0004" in out and "without --detach" in out and "Orca" in out
+    assert nightly.ATTENDED_ONLY is True
+
+
 def test_the_nightly_command_is_registered():
     args = build_parser().parse_args(["nightly", "--detach", "--set", "set-1", "--round", "set-1-r2"])
 
@@ -826,6 +843,33 @@ def test_the_loop_checks_inputs_and_claude_s_start_before_each_run_in_production
     monkeypatch.setattr(nightly, "harness_input_problems", lambda cfg: [])
     monkeypatch.setattr(nightly, "claude_start_problem", lambda cfg: "claude_bin does not start")
     assert "claude_bin does not start" in check(config)
+
+
+def test_a_config_or_claude_bin_replaced_after_the_loop_started_stops_the_next_launch(config, monkeypatch, tmp_path):
+    """Review 4, N4-recheck: the loop-start checks pass on the files as they were; a file
+    swapped or rewritten later (same owner and mode) must not reach the next run."""
+    claude = tmp_path / "claude-bin"
+    claude.write_bytes(b"binary one")
+    config = dataclasses.replace(config, claude_bin=claude)
+    seen = {}
+    monkeypatch.setattr(nightly, "harness_input_problems", lambda cfg: [])
+    monkeypatch.setattr(nightly, "claude_start_problem", lambda cfg: None)
+    monkeypatch.setattr(nightly, "run_nightly", lambda *a, **kw: seen.update(kw) or 0)
+    nightly.run(config, build_parser().parse_args(["nightly", "--config", str(config.path)]))
+    check = seen["input_check"]
+    assert check(config) is None
+
+    claude.write_bytes(b"binary two")  # same size, other contents
+    assert "claude-bin" in check(config) and "changed since the loop started" in check(config)
+    claude.write_bytes(b"binary one")
+    assert check(config) is None
+    replacement = tmp_path / "other"
+    replacement.write_bytes(b"binary one")
+    os.replace(replacement, claude)  # same contents, another file
+    assert "changed since the loop started" in check(config)
+    claude_back = config.path.read_text()
+    config.path.write_text(claude_back + "\n# edited\n")
+    assert str(config.path) in check(config)
 
 
 def test_the_loop_start_retries_held_runs(config, monkeypatch):

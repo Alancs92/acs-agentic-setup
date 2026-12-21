@@ -70,7 +70,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Protocol
 
-from harness import held, sandbox
+from harness import held, sandbox, tools
 from harness.checkout import remove_checkout
 from harness.hooks import events
 from harness.jsonio import exists_at, make_dir_at, open_dir, remove_at, write_bytes_at, write_json_at
@@ -136,24 +136,42 @@ def watch_run(
     locators: Iterable[Locator] = DEFAULT_LOCATORS,
     home: Path | None = None,
     identity: Mapping[str, object] | None = None,
+    on_event: Callable[[dict], None] | None = None,
 ) -> dict:
     """Poll until the run ends; finish it; return its status.json content.
 
     `identity` holds the round plan's own values for the run (run_id, task_id,
     architecture, login, round_id, seed); the finish writes them into status.json over
-    whatever the run left there."""
+    whatever the run left there. `on_event` (attended rounds) gets each `blocked` and
+    `stuck` event once, as the watcher first sees it, and the audit's events at the finish."""
     run_dir = Path(run.run_dir)
     result_path = run_dir / "result.json"
     invalid_since: float | None = None
+    reported = 0  # events already passed to on_event
+
+    def report(run_events: list[dict]) -> None:
+        nonlocal reported
+        if on_event is not None:
+            for event in run_events[reported:]:
+                if event.get("kind") in REPORTED_EVENTS:
+                    _call_quietly(on_event, event)
+        reported = max(reported, len(run_events))
 
     def finish(status: str, now: float, result_at: float | None = None, result: dict | None = None, **fields) -> dict:
-        return _finish(run, session, status, started_at=started_at, ended_at=now, locators=locators, home=home,
-                       poll_seconds=poll_seconds, clock=clock, sleep=sleep, result_at=result_at,
-                       identity=identity, result=result, **fields)
+        report(events.read(run_dir))
+        final = _finish(run, session, status, started_at=started_at, ended_at=now, locators=locators, home=home,
+                        poll_seconds=poll_seconds, clock=clock, sleep=sleep, result_at=result_at,
+                        identity=identity, result=result, **fields)
+        if on_event is not None:  # the audit's events (the log may have been replaced: match by source)
+            for event in events.read(run_dir):
+                if event.get("source") == "audit":
+                    _call_quietly(on_event, event)
+        return final
 
     while True:
         now = clock()
         run_events = events.read(run_dir)
+        report(run_events)
 
         stuck = next((e for e in run_events if e.get("kind") == "stuck"), None)
         if stuck:
@@ -208,6 +226,18 @@ def watch_run(
                 "the session (see pane.txt)",
             )
         sleep(poll_seconds)
+
+
+REPORTED_EVENTS = ("blocked", "stuck")
+"""Event kinds an attended round prints as they happen (`on_event`)."""
+
+
+def _call_quietly(callback: Callable[[dict], None], event: dict) -> None:
+    """A broken printer must not stop the watch."""
+    try:
+        callback(event)
+    except Exception:
+        pass
 
 
 def _waiting_since(run, run_events: list[dict], locators) -> float | None:
@@ -318,6 +348,11 @@ def _finish(run, session: Session, status: str, *, started_at, ended_at, locator
         if screen is not None:
             write_bytes_at(run_fd, "pane.txt", screen.encode())
         files = _copy_transcripts(run, locate_transcripts(run, locators), run_fd)
+        ran = _audit_tools(run, files, run_fd, now=ended_at)
+        if ran:  # a tool outside the run's set ran: the run fails, whatever it wrote (ADR 0004)
+            status = "failed"
+            fields = {**fields, "disallowed_tools": ran,
+                      "reason": f"a tool outside the run's set ran: {', '.join(ran)} (ADR 0004); check the transcripts"}
         _remove_project_folder(run)
         metrics = {
             "run_id": run.run_id,
@@ -494,6 +529,26 @@ def _copy_transcripts(run, files: list[Path], run_fd: int) -> list[Path]:
             os.close(folder_fd)
         copies.append(Path(run.run_dir, TRANSCRIPTS, *parts))
     return copies
+
+
+def _audit_tools(run, files: list[Path], run_fd: int, *, now: float) -> list[str]:
+    """Record each tool call of the copied transcripts outside the run's set, or refused, as a
+    `blocked` event (harness/tools.py `audit`). Return the disallowed tools that ran. An
+    architecture with no tool list allows nothing, so every call counts."""
+    try:
+        allowed = tools.allowed_in_run(run.architecture)
+    except tools.ToolsError:
+        allowed = frozenset()
+    found = tools.audit(files, allowed)
+    run_dir = Path(run.run_dir)
+    for finding in found:
+        where = Path(finding["file"])
+        events.append_at(run_fd, {
+            "kind": "blocked", "source": "audit", "rule": f"audit-{finding['outcome']}", "tool": finding["tool"],
+            "outcome": finding["outcome"], "tool_use_id": finding["tool_use_id"], "detail": finding["detail"],
+            "transcript": str(where.relative_to(run_dir)) if run_dir in where.parents else where.name,
+        }, now=now)
+    return sorted({f["tool"] for f in found if f["outcome"] == "ran"})
 
 
 def _remove_project_folder(run) -> None:

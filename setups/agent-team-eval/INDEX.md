@@ -11,7 +11,7 @@ work content. `tests/test_docs.py` fails when a module or test file below has no
 |---|---|
 | [`README.md`](README.md) | The setup: what it is and its commands, the safety boundary, install, every config key, task sets, architectures, running a round, the nightly loop, judging and the scorecard, status. |
 | [`UBIQUITOUS_LANGUAGE.md`](UBIQUITOUS_LANGUAGE.md) | The glossary: run, round, night, task, task set, architecture, judge, finding and more. |
-| [`docs/adr/`](docs/adr) | ADR 0001 (evaluation data outside the repo), ADR 0002 (interactive tmux runs) and ADR 0003 (`sandbox-exec` run isolation). |
+| [`docs/adr/`](docs/adr) | ADR 0001 (evaluation data outside the repo), ADR 0002 (interactive tmux runs), ADR 0003 (`sandbox-exec` run isolation) and ADR 0004 (attended, read-only runs). |
 | [`config.example.toml`](config.example.toml) | Every config key with its default and a comment, placeholders only. Copy it to `~/.config/agent-team-eval/config.toml`. |
 | [`pyproject.toml`](pyproject.toml), [`uv.lock`](uv.lock) | Python 3.11+, the one runtime dependency (`jsonschema`) and the pytest settings. |
 | [`.gitignore`](.gitignore) | Ignores `.venv/`, `__pycache__/` and, as defence in depth next to the hook, evaluation data paths. |
@@ -41,6 +41,7 @@ work content. `tests/test_docs.py` fails when a module or test file below has no
 | [`harness/run_one.py`](harness/run_one.py) | `run-one`: one architecture on one task, from checkout to metrics. The nightly loop uses it too. |
 | [`harness/launch.py`](harness/launch.py) | The launch plan (brief, argv, `env -i` allowlist), the run dir, and the tmux session. |
 | [`harness/sandbox.py`](harness/sandbox.py) | The per-run `sandbox-exec` profile, the checks on the harness inputs, and the reaper that kills and confirms every process a run left. |
+| [`harness/tools.py`](harness/tools.py) | What a run may use (ADR 0004): each architecture's tools, the deny list and permission rules, the agent definition check, and the transcript audit at the finish. |
 | [`harness/held.py`](harness/held.py) | Held runs: a run whose processes outlived the finish. Its status is recorded in the data dir, not the run dir, and every status reader asks `status_of` first. |
 | [`harness/checkout.py`](harness/checkout.py) | The per-run checkout: only the task's head and base, no remote. |
 | [`harness/settings.py`](harness/settings.py) | The run's `settings.json`: its hooks, the status line, and the paths the guard covers. |
@@ -87,6 +88,9 @@ work content. `tests/test_docs.py` fails when a module or test file below has no
 | [`tests/test_checkout.py`](tests/test_checkout.py) | R1: the per-run checkout with no future history and no remote. |
 | [`tests/test_launch.py`](tests/test_launch.py) | R1: the launch plan, and one run with a stub `claude` in a real tmux. |
 | [`tests/test_sandbox.py`](tests/test_sandbox.py) | R4: the profile text, the input checks, the reaper with a stub, and on macOS the real sandbox and kill. |
+| [`tests/test_tools.py`](tests/test_tools.py) | ADR 0004: the tools per architecture, the permission rules, the agent definition check and the transcript audit. |
+| [`tests/test_tool_limits.py`](tests/test_tool_limits.py) | ADR 0004 against the real claude and a fake API (no model call): no shell for the lead or a subagent, writes to the two result files only, and a planted checkout's settings, MCP config and agents never load. |
+| [`tests/fake_api.py`](tests/fake_api.py) | A scriptable fake Messages API on 127.0.0.1 for those tests. |
 | [`tests/test_watch.py`](tests/test_watch.py) | R1, R2: the watcher's state transitions. |
 | [`tests/test_metrics.py`](tests/test_metrics.py) | R7: tokens over every session of a run, deduped; teammate messages. |
 | [`tests/test_round.py`](tests/test_round.py) | R7: the round plan, its seed and resumable state. |
