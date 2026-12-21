@@ -148,7 +148,7 @@ def test_reads_deny_the_guarded_roots_then_allow_the_runs_own_paths_then_deny_th
     assert text.index(deny_guarded) < text.index(allow) < text.index(secrets)
     for root in (box.home / "repos", box.data, box.login / "projects", box.login / "history.jsonl"):
         assert f'(subpath "{real(root)}")' in deny_guarded, root
-    for own in (box.run_dir, box.checkout, box.cfg / "projects" / "-slug-r-1", box.cfg, box.login / "skills", Path("/opt/hooks")):
+    for own in (box.run_dir, box.checkout, box.cfg / "projects" / "-slug-r-1", box.cfg, box.login / "CLAUDE.md", Path("/opt/hooks")):
         assert f'(subpath "{real(own)}")' in allow, own
     for state in sandbox.LOGIN_STATE:  # the login's real dir is read-only, and its state not even that
         assert f'(subpath "{real(box.login)}/{state}")' in secrets, state
@@ -176,7 +176,7 @@ def test_the_whole_home_is_unreadable_then_only_the_run_s_needs_are_allowed_back
     assert f'(subpath "{home}")' in deny_home
     allow = block(text, "(allow file-read* file-read-data\n")
     assert text.index(deny_home) < text.index(allow)
-    for path in (box.run_dir, box.checkout, box.cfg, box.login / "skills", versions, Path("/opt/hooks")):
+    for path in (box.run_dir, box.checkout, box.cfg, box.login / "CLAUDE.md", versions, Path("/opt/hooks")):
         assert f'(subpath "{real(path)}")' in allow, path  # claude's install folder, not the whole home
     assert f'(literal "{os.path.join(real(link.parent), link.name)}")' in allow  # the link claude_bin names
     assert f'(subpath "{home}")' not in allow
@@ -228,64 +228,61 @@ def test_the_original_settings_cannot_be_read_but_the_copy_s_can(box):
     assert run_boxed(profile, "/bin/cat", str(box.cfg / "settings.json")).stdout == '{"model": "x"}'
 
 
-def test_a_skill_linked_from_elsewhere_is_readable_but_a_link_to_the_home_or_a_guarded_root_is_not(box):
-    """Skills are often links to a shared folder (~/.agents/skills/x). The link's target is the
-    skill, so it is allowed; a link that would open the home, a folder above it or a guarded
-    root is not followed."""
+def test_the_owner_s_skills_agents_commands_and_hooks_are_not_readable_even_through_links(box):
+    """Review 5, B1: nothing of the owner's that runs code loads in a run, so none of it is
+    readable either; a skill linked from a shared folder (~/.agents/skills/x) is not followed.
+    The review skill the briefs read is copied into the config copy before the run starts."""
     shared = box.home / ".agents" / "skills" / "x"
     shared.mkdir(parents=True)
-    skills = box.home / ".claude" / "skills"
-    skills.mkdir(parents=True)
-    (skills / "x").symlink_to(shared)
-    (skills / "all").symlink_to(box.home)
-    (skills / "up").symlink_to(box.home.parent)
-    (skills / "repos").symlink_to(box.home / "repos")
+    for setup in (box.home / ".claude", box.login):
+        (setup / "skills").mkdir(parents=True, exist_ok=True)
+        (setup / "skills" / f"x-{setup.name}").symlink_to(shared)
     allow = block(profile_text(box()), "(allow file-read* file-read-data\n")
 
-    assert f'(subpath "{real(shared)}")' in allow
-    for opened in (box.home, box.home.parent, box.home / "repos"):
-        assert f'(subpath "{real(opened)}")' not in allow, opened
+    assert f'(subpath "{real(shared)}")' not in allow
+    for setup in (box.home / ".claude", box.login):
+        for name in ("skills", "agents", "commands", "hooks"):
+            assert f'"{real(setup)}/{name}"' not in allow, (setup, name)
+
+
+def test_a_claude_md_that_is_a_link_is_allowed_by_its_target(box):
+    """SBPL matches real paths: a CLAUDE.md link is readable only if its target is."""
+    shared = box.home / "dotfiles" / "claude"
+    shared.mkdir(parents=True)
+    (shared / "CLAUDE.md").write_text("notes\n")
+    (box.login / "CLAUDE.md").symlink_to(shared / "CLAUDE.md")
+    allow = block(profile_text(box()), "(allow file-read* file-read-data\n")
+
+    assert f'(subpath "{real(shared / "CLAUDE.md")}")' in allow
+    assert f'(subpath "{real(shared)}")' not in allow
 
 
 def test_a_link_into_another_login_s_config_dir_is_followed_only_into_its_setup_entries(box):
     """Review 4, N4-link: another login's projects/ or history is that login's state; its
-    skills/ is setup like any other."""
+    CLAUDE.md is setup like any other."""
     other = box.home / ".claude-accounts" / "other"
-    for name in ("projects/-x", "skills/y", "plans"):
-        (other / name).mkdir(parents=True)
-    skills = box.home / ".claude" / "skills"
-    skills.mkdir(parents=True)
-    (skills / "y").symlink_to(other / "skills" / "y")
-    (skills / "past").symlink_to(other / "projects" / "-x")
-    (skills / "plans").symlink_to(other / "plans")
+    (other / "projects" / "-x").mkdir(parents=True)
+    (other / "CLAUDE.md").write_text("notes\n")
+    (box.home / ".claude").mkdir(parents=True)
+    (box.home / ".claude" / "CLAUDE.md").symlink_to(other / "CLAUDE.md")
     allow = block(profile_text(box(login_dirs=(box.login, other))), "(allow file-read* file-read-data\n")
+    assert f'(subpath "{real(other / "CLAUDE.md")}")' in allow
 
-    assert f'(subpath "{real(other / "skills" / "y")}")' in allow
-    for state in (other / "projects" / "-x", other / "plans"):
-        assert f'(subpath "{real(state)}")' not in allow, state
-
-
-def test_a_setup_entry_that_is_a_link_is_allowed_by_its_target_and_its_inner_links_are_followed(box):
-    """SBPL matches real paths: a `skills` link is allowed only if its target is."""
-    shared = box.home / "dotfiles" / "skills"
-    (shared / "own").mkdir(parents=True)
-    inner = box.home / ".agents" / "skills" / "x"
-    inner.mkdir(parents=True)
-    (shared / "x").symlink_to(inner)
-    (box.login / "skills").symlink_to(shared)
-    allow = block(profile_text(box()), "(allow file-read* file-read-data\n")
-
-    assert f'(subpath "{real(shared)}")' in allow
-    assert f'(subpath "{real(inner)}")' in allow
+    (box.home / ".claude" / "CLAUDE.md").unlink()
+    (box.home / ".claude" / "CLAUDE.md").symlink_to(other / "projects" / "-x")
+    with pytest.raises(ProfileError, match="CLAUDE.md"):
+        profile_text(box(login_dirs=(box.login, other)))
 
 
 @pytest.mark.parametrize("where", ["guarded", "home"])
 def test_a_setup_entry_linked_into_a_guarded_root_or_the_home_is_refused_with_the_reason(box, where):
-    target = box.home / "repos" / "dotfiles" / "commands" if where == "guarded" else box.home
-    target.mkdir(parents=True, exist_ok=True)
-    (box.login / "commands").symlink_to(target)
+    target = box.home / "repos" / "dotfiles" / "CLAUDE.md" if where == "guarded" else box.home
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if where == "guarded":
+        target.write_text("notes\n")
+    (box.login / "CLAUDE.md").symlink_to(target)
 
-    with pytest.raises(ProfileError, match="commands") as refused:
+    with pytest.raises(ProfileError, match="CLAUDE.md") as refused:
         profile_text(box())
     assert "link" in str(refused.value)
 
@@ -300,39 +297,10 @@ def test_a_setup_entry_linked_to_a_login_dir_a_temp_root_or_a_secret_is_refused(
                "temp": temp, "secret": box.home / ".ssh"}
     for folder in (*targets.values(), box.home / ".claude" / "projects"):
         folder.mkdir(parents=True, exist_ok=True)
-    (box.login / "skills").symlink_to(targets[where])
+    (box.login / "CLAUDE.md").symlink_to(targets[where])
 
-    with pytest.raises(ProfileError, match="skills"):
+    with pytest.raises(ProfileError, match="CLAUDE.md"):
         profile_text(box(login_dirs=(box.login, other), temp_roots=(temp,)))
-
-
-def test_an_inner_link_to_a_login_dir_is_skipped(box):
-    (box.home / ".claude" / "projects").mkdir(parents=True)
-    (box.login / "skills").mkdir()
-    (box.login / "skills" / "all").symlink_to(box.home / ".claude")
-
-    allow = block(profile_text(box()), "(allow file-read* file-read-data\n")
-
-    assert f'(subpath "{real(box.home / ".claude")}")' not in allow
-
-
-def test_login_state_and_settings_under_every_linked_target_are_denied(box):
-    """A linked setup folder may hold a login's state of its own (a dotfiles copy of a config
-    dir): its transcripts and settings stay unreadable."""
-    shared = box.home / "dotfiles" / "skills"
-    shared.mkdir(parents=True)
-    (box.login / "skills").symlink_to(shared)
-    inner = box.home / "shared" / "x"
-    inner.mkdir(parents=True)
-    (shared / "x").symlink_to(inner)
-
-    secrets = block(profile_text(box()), "(deny file-read* file-read-data file-write*\n")
-
-    for target in (shared, inner):
-        for state in ("projects", ".claude.json", "history.jsonl"):
-            assert f'(subpath "{real(target)}/{state}")' in secrets, (target, state)
-        for name in sandbox.CONFIG_PROTECTED:
-            assert f'(literal "{real(target)}/{name}")' in secrets, (target, name)
 
 
 def test_shared_temp_folders_are_not_writable_and_claude_s_own_temp_files_go_to_the_run(box):
@@ -849,19 +817,20 @@ def test_no_credential_store_or_other_file_in_the_home_can_be_read(box):
 
 
 @darwin
-def test_the_default_claude_dir_s_sessions_are_unreadable_but_its_skills_are_not(box):
+def test_the_default_claude_dir_s_sessions_and_skills_are_unreadable_but_its_claude_md_is_not(box):
     default = box.home / ".claude"
     for name, text in (("projects/-work-repo/s.jsonl", "PLANTED-SECRET\n"), ("history.jsonl", "PLANTED-SECRET\n"),
-                       ("memory/notes.md", "PLANTED-SECRET\n"), ("skills/s/SKILL.md", "skill\n")):
+                       ("memory/notes.md", "PLANTED-SECRET\n"), ("skills/s/SKILL.md", "PLANTED-SECRET\n"),
+                       ("CLAUDE.md", "notes\n")):
         (default / name).parent.mkdir(parents=True, exist_ok=True)
         (default / name).write_text(text)
     profile = box.tmp / "profiles" / "r-1.sb"
     write_profile(profile, profile_text(box(marker=profile)))
 
-    for name in ("projects/-work-repo/s.jsonl", "history.jsonl", "memory/notes.md"):
+    for name in ("projects/-work-repo/s.jsonl", "history.jsonl", "memory/notes.md", "skills/s/SKILL.md"):
         result = run_boxed(profile, "/bin/cat", str(default / name))
         assert result.returncode != 0 and "PLANTED" not in result.stdout, name
-    assert run_boxed(profile, "/bin/cat", str(default / "skills" / "s" / "SKILL.md")).stdout == "skill\n"
+    assert run_boxed(profile, "/bin/cat", str(default / "CLAUDE.md")).stdout == "notes\n"
 
 
 @darwin

@@ -81,8 +81,8 @@ def write_change(checkout: str | Path, out_dir: str | Path, *, env: Mapping[str,
     flags = ("--no-ext-diff", "--no-textconv", "--no-color")
     span = f"{BASE_BRANCH}...{REVIEW_BRANCH}"
     for name, extra in ((CHANGE_FILE, ()), (CHANGED_FILES, ("--stat=200",))):
-        proc = subprocess.run(["git", "-C", str(checkout), "diff", *flags, *extra, span],
-                              env=dict(os.environ if env is None else env), capture_output=True)
+        proc = subprocess.run(["git", *HARDENED_CONFIG, "-C", str(checkout), "diff", *flags, *extra, span],
+                              env=git_env(env), capture_output=True)
         if proc.returncode != 0:
             raise CheckoutError(f"git diff failed: {proc.stderr.decode(errors='replace').strip()}")
         Path(out_dir, name).write_bytes(proc.stdout)
@@ -93,10 +93,23 @@ def remove_checkout(dest: str | Path) -> None:
     shutil.rmtree(dest, ignore_errors=True)
 
 
+HARDENED_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_LFS_SKIP_SMUDGE": "1",
+                "GIT_TERMINAL_PROMPT": "0"}
+HARDENED_CONFIG = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
+"""The harness's own git on the reviewed checkout runs outside the sandbox, on files the
+reviewed repo controls, so the owner's global and system git config are left out: no smudge
+filter (git-lfs would read the repo's .lfsconfig), external diff, textconv, fsmonitor or
+hooks path of theirs runs (review 5, N6). The run itself gets the same variables."""
+
+
+def git_env(env: Mapping[str, str] | None) -> dict[str, str]:
+    return {**(os.environ if env is None else env), **HARDENED_ENV}
+
+
 def _git(cwd: Path, env: Mapping[str, str] | None, *args: str) -> None:
     proc = subprocess.run(
-        ["git", "-C", str(cwd), *args],
-        env=dict(os.environ if env is None else env),
+        ["git", *HARDENED_CONFIG, "-C", str(cwd), *args],
+        env=git_env(env),
         capture_output=True,
         text=True,
     )

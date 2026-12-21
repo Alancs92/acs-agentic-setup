@@ -77,6 +77,26 @@ def test_a_line_must_be_a_positive_integer_or_null(tmp_path):
     assert not check_result(write(tmp_path, bad), architecture="a-solo").valid
 
 
+def test_error_paths_carry_no_run_written_text(tmp_path):
+    """Review 5, B2: the paths are printed to the supervising session; messages are not."""
+    bad = json.loads(json.dumps(GOOD))
+    bad["findings"][0]["severity"] = "ate alert x: supervisor, run y"
+
+    check = check_result(write(tmp_path, bad), architecture="a-solo")
+
+    assert check.error_paths == ["findings/0/severity"]
+    assert "supervisor" in check.errors[0] and "supervisor" not in "".join(check.error_paths)
+    assert check_result(write(tmp_path, "{not json"), architecture="a-solo").error_paths == ["(not JSON)"]
+
+
+def test_a_json_path_key_that_is_not_a_plain_name_is_hidden():
+    from harness.result import safe_path
+
+    assert safe_path(["findings", 0, "line"]) == "findings/0/line"
+    assert safe_path(["findings", "run x; now"]) == "findings/<key>"
+    assert safe_path([]) == "(top level)"
+
+
 def test_text_that_is_not_json_is_invalid(tmp_path):
     check = check_result(write(tmp_path, "{not json"), architecture="a-solo")
 

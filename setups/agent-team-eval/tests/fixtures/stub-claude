@@ -14,15 +14,15 @@ It does what a run's session would do, in miniature:
   - then waits, like an interactive session, until the harness kills it or types
     `/exit`; on `/exit` it writes one more message (msg-4, 9 output tokens) and quits.
 
-Its switches live in $CLAUDE_CONFIG_DIR/hooks/, one of the login's setup entries a run's
-config copy links to (harness/sandbox.py SETUP_ENTRIES).
+Its switches live in $CLAUDE_CONFIG_DIR/skills/pr-code-review/, the review skill folder
+the harness copies from the login into a run's config copy (launch.copy_review_skill).
 
-If hooks/stub-trust exists, it first shows the folder trust dialog, with
+If stub-trust exists there, it first shows the folder trust dialog, with
 "No, exit" chosen, and reads keys until Enter, like Claude Code. On "No" it exits 1. Its
-choice goes to $ATE_RUN_DIR/stub-trust.json. If hooks/stub-linger exists, it leaves a
+choice goes to $ATE_RUN_DIR/stub-trust.json. If stub-linger exists, it leaves a
 process behind.
 
-What a run finds can be set per test: if hooks/stub-plan.json exists, it maps
+What a run finds can be set per test: if stub-plan.json exists, it maps
 the number of agents the run gets by --agents (as a string) to
 {"findings": [...], "ask": true|false}. `ask` false skips the AskUserQuestion call. With no
 plan file, a run finds nothing and asks once.
@@ -43,6 +43,10 @@ import time
 from pathlib import Path
 
 argv = sys.argv[1:]
+
+if argv == ["--version"]:  # the launch's version pin check (config claude_version)
+    print("2.1.353 (Claude Code)")
+    sys.exit(0)
 
 if "-p" in argv:
     if "--output-format" not in argv or argv[argv.index("--output-format") + 1] != "json":
@@ -67,7 +71,7 @@ if "-p" in argv:
 run_dir = Path(os.environ["ATE_RUN_DIR"])
 cwd = os.getcwd()
 config_dir = Path(os.environ["CLAUDE_CONFIG_DIR"])
-switches = config_dir / "hooks"
+switches = config_dir / "skills" / "pr-code-review"
 
 if (switches / "stub-trust").exists():
     import termios

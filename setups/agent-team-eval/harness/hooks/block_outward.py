@@ -19,6 +19,15 @@ to <run dir>/events.jsonl for each deny:
                  `..`, `~`, $HOME and symlinks resolved. The whole text is also searched
                  for a denied root. On macOS paths are compared without case.
   protected      Write or Edit on a --protect file (the run's settings.json, events.jsonl)
+  agent-scope    an Agent (or Task) call whose subagent_type, or name if given, is not one
+                 of the architecture's --agent names, or that asks for any `isolation`
+                 (worktree runs git for the run; remote starts a cloud session with a
+                 shell). This also refuses the built-in general-purpose, Explore and fork
+                 agents and any owner agent (review 5, B1)
+  message-scope  a SendMessage whose `to` is not one of the --agent names, or the lead
+                 (LEAD, from a teammate's call only), or that asks for notify_when_idle:
+                 SendMessage can address other local and cloud sessions of the account
+                 (review 5, S4)
   guard-error    input the guard cannot read
 
 Commands are checked in any tool that has a `command` (Bash, Monitor, ...), as written and
@@ -76,6 +85,12 @@ _WRITE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 _SEPARATORS = {"&&", "||", ";", "|", "&", "|&", ";;", "(", ")", "$", "`"}
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _TEAM_ID = re.compile(r"^[A-Za-z0-9-]{1,128}$")
+_AGENT_TOOLS = ("Agent", "Task")  # Task: the Agent tool's older name
+LEAD = "main"
+"""How a teammate addresses the lead in SendMessage (claude 2.1.353: "the main conversation
+(background subagents only)"; `team-lead` is not reachable). Allowed only from a teammate's
+call, which Claude Code marks with `agent_type` in the hook input: from the lead, `main`
+could name another session. Agent ids and `name [ref]` forms are never allowed."""
 _CASE_BLIND = sys.platform == "darwin"  # macOS file systems ignore case by default
 
 REASONS = {
@@ -91,6 +106,9 @@ REASONS = {
     "protected": "Blocked: the run's settings and event log belong to the harness. Write only result.json "
     "and review.md in the run directory.",
     "guard-error": "Blocked: the run's guard could not read this tool call.",
+    "agent-scope": "Blocked: start only the agents your instructions name, by their agent type and name, "
+    "with no isolation.",
+    "message-scope": "Blocked: message only your own teammates by name, or (from a teammate) the lead as \"main\".",
 }
 LOG_FAILED = "Blocked: the run's guard could not write its event log, so it lets no call through."
 
@@ -103,6 +121,7 @@ def check(
     home: str,
     protect: list[str] = (),
     team_roots: list[str] = (),
+    agents: list[str] = (),
 ) -> tuple[str, str] | None:
     """Return (rule, detail) for a call to deny, or None to let it through.
 
@@ -116,6 +135,21 @@ def check(
         return "mcp-off", tool
     if tool in ("WebFetch", "WebSearch"):
         return "web-off", str(tool_input.get("url") or tool_input.get("query") or "")
+    if tool in _AGENT_TOOLS:
+        kind, name = tool_input.get("subagent_type"), tool_input.get("name")
+        if not isinstance(kind, str) or kind not in agents:
+            return "agent-scope", f"subagent_type {_short(kind)}"
+        if "isolation" in tool_input:
+            return "agent-scope", f"isolation {_short(tool_input.get('isolation'))}"
+        if name is not None and (not isinstance(name, str) or name not in agents):
+            return "agent-scope", f"name {_short(name)}"
+    if tool == "SendMessage":
+        to = tool_input.get("to")
+        teammate = isinstance(payload.get("agent_type"), str) and payload.get("agent_type") in agents
+        if not isinstance(to, str) or not (to in agents or (teammate and to == LEAD)):
+            return "message-scope", f"to {_short(to)}"
+        if tool_input.get("notify_when_idle"):
+            return "message-scope", "notify_when_idle"
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
     allow = allow + _team_dirs(team_roots, payload.get("session_id"))
 
@@ -206,6 +240,11 @@ def _command_paths(command: str, cwd: str, home: str) -> list[tuple[str, str]]:
     return found
 
 
+def _short(value) -> str:
+    """A run-chosen value for the event log: JSON, at most 80 characters."""
+    return json.dumps(value)[:80]
+
+
 def _team_dirs(team_roots: list[str], session_id) -> list[str]:
     """The run's own team dirs: Claude Code names a team `session-<first 8 of the lead's id>`."""
     if not isinstance(session_id, str) or not _TEAM_ID.match(session_id):
@@ -269,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--deny", action="append", default=[], help="a root the run may not touch (repeatable)")
     parser.add_argument("--protect", action="append", default=[], help="a file no Write or Edit may touch (repeatable)")
     parser.add_argument("--team-root", action="append", default=[], help="a teams/ or tasks/ dir of the login (repeatable)")
+    parser.add_argument("--agent", action="append", default=[], help="an agent the run may start and message (repeatable)")
     parser.add_argument("--home", default=str(Path.home()))
     args = parser.parse_args(argv)
 
@@ -285,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
             home=args.home,
             protect=_roots(args.protect),
             team_roots=args.team_root,
+            agents=args.agent,
         )
     except Exception as exc:  # fail closed: a guard bug must not let a call through
         verdict = ("guard-error", f"{type(exc).__name__}: {exc}")
@@ -314,6 +355,8 @@ def main(argv: list[str] | None = None) -> int:
                     "tool": payload.get("tool_name"),
                     "detail": detail[:500],
                     "session_id": payload.get("session_id"),
+                    # the audit counts a "Blocked" result as refused only with this id (review 5, S1)
+                    "tool_use_id": payload.get("tool_use_id") if isinstance(payload.get("tool_use_id"), str) else None,
                 },
             )
     except Exception as exc:  # exit 2 blocks the call; Claude reads stderr

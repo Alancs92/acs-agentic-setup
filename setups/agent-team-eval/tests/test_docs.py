@@ -39,6 +39,7 @@ REQUIRED = {
 
 VALUES = {
     "claude_bin": lambda c: c.claude_bin,
+    "claude_version": lambda c: c.claude_version,
     "model": lambda c: c.model,
     "effort": lambda c: c.effort,
     "runs_per_task": lambda c: c.runs_per_task,

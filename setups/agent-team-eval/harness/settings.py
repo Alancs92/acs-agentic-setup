@@ -4,7 +4,8 @@ It wires the run's hooks and status line, all pointing at scripts in harness/hoo
 the run's paths written into each command (not passed by environment variable):
 
   PreToolUse "*"               block_outward.py: outward writes, answer leaks, read guard,
-                               no writes to the run's settings.json or events.jsonl
+                               no writes to the run's settings.json or events.jsonl, and
+                               only the architecture's agents (--agent) started or messaged
   PreToolUse AskUserQuestion   unattended.py: first question auto-reply, second = stuck
   Stop                         unattended.py: records the stop, never blocks it
   Notification                 unattended.py: recorded; the watcher answers prompt ones
@@ -13,8 +14,9 @@ the run's paths written into each command (not passed by environment variable):
                                to <data_dir>/quota-snapshots/<run-id>.jsonl (outside the
                                run dir; the guard denies the data dir)
 
-Hooks given with `--settings` add to the login's own hooks; they do not replace them. So a
-run is not hermetic, but every architecture on a login gets the same extra hooks.
+These are the only hooks a run gets: the run's config copy keeps none of the login's hooks
+(launch.SETTINGS_KEPT; review 5, B1), and --setting-sources user keeps the reviewed
+checkout's out.
 """
 
 from __future__ import annotations
@@ -101,10 +103,12 @@ def build_settings(
     home: Path | None = None,
     python: str | None = None,
     snapshots: Path | None = None,
+    agents: Iterable[str] = (),
 ) -> dict:
     """Return the settings for one run. Paths under `deny` are guarded unless also under
     `allow`; `teams` are the teams/ and tasks/ dirs whose `session-<8>` entry is the run's own.
-    `snapshots` is where the status line saves readings (default: metrics.snapshots_path)."""
+    `snapshots` is where the status line saves readings (default: metrics.snapshots_path).
+    `agents` are the only agents the run may start or message (the guard's --agent)."""
     python = python or sys.executable
     home = home or Path.home()
     snapshots = snapshots or snapshots_path(run_dir)
@@ -124,6 +128,8 @@ def build_settings(
         guard_args += ["--team-root", root]
     for name in PROTECTED:
         guard_args += ["--protect", run_dir / name]
+    for name in agents:
+        guard_args += ["--agent", name]
 
     return {
         "hooks": {

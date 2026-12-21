@@ -58,11 +58,15 @@ AGENT_ALIASES = {"Agent": ("Task",)}
 DENIED_TOOLS = (
     "Bash", "PowerShell", "WebFetch", "WebSearch", "Skill", "Workflow", "Monitor", "NotebookEdit",
     "RemoteTrigger", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "EnterWorktree", "ExitWorktree",
-    "TaskStop",
+    "TaskStop", "KillShell", "BashOutput", "TaskOutput", "LSP", "ListMcpResources", "ReadMcpResource",
+    "EnterPlanMode", "ExitPlanMode", "TeamDelete", "ListAgents",
 )
-"""Denied by rule as well as left out of --tools: tools that run code or commands, reach the
-web, load a skill (its dynamic context runs commands), or start work outside the run. Not
-Edit: a bare Edit deny would deny Write too (Edit rules cover every file write)."""
+"""Denied by rule as well as left out of --tools: tools that run code or commands (and their
+output and kill tools), start language servers (LSP), reach the web or MCP, load a skill or
+a command (its dynamic context runs commands), list other sessions (ListAgents), or start
+work outside the run. A second layer: --tools is the allowlist, so make this broad
+(review 5, N4). Not Edit: a bare Edit deny would deny Write too (Edit rules cover every
+file write)."""
 
 OUTPUT_FILES = ("review.md", "result.json")
 INPUT_FILES = ("change.diff", "changed-files.txt")
@@ -74,17 +78,15 @@ REVIEW_SKILL = Path("skills") / "pr-code-review"
 FORBIDDEN_KEYS = ("permissionMode", "mcpServers", "hooks", "skills", "disallowedTools")
 """Agent front matter keys the harness refuses: each would change what an agent may do."""
 
-REFUSALS = (
-    "No such tool available",
-    "has been denied",
-    "denied by your permission settings",
-    "Permission to use",
-    "Blocked",
-)
-"""Texts of an error tool result that mean the call was refused: tool not offered, a
-permission rule or dontAsk, or the run's guard hook (block_outward.REASONS start "Blocked")."""
-
 _RULE_UNSAFE = re.compile(r"[*?\[\]{}()\\]")
+TOOL_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+UNLISTED_TOOL = "<unlisted tool>"
+
+
+def safe_tool(name: object) -> str:
+    """A tool name as harness output may show it: the model picks tool names, including ones
+    that do not exist, so anything but a plain name prints as UNLISTED_TOOL (review 5, B2)."""
+    return name if isinstance(name, str) and TOOL_NAME.match(name) else UNLISTED_TOOL
 
 
 class ToolsError(Exception):
@@ -130,11 +132,17 @@ def _rules(tool: str, path: Path, suffix: str = "") -> list[str]:
     return [f"{tool}(/{p}{suffix})" for p in _paths(path)]  # "//" marks an absolute path
 
 
-def permissions(run_dir: Path, skill_dir: Path) -> dict:
-    """The `permissions` of a run's settings."""
+def permissions(run_dir: Path, skill_dir: Path, config_dir: Path | None = None) -> dict:
+    """The `permissions` of a run's settings.
+
+    `config_dir` (the run's config copy) is denied to Edit and Write as a whole: Claude Code
+    auto-allows a Write to its auto-memory folder (<config>/projects/<slug>/memory/) even under
+    dontAsk, outside the allow rules (review 5, R5, probed on 2.1.353). A deny rule wins."""
     allow = [rule for name in OUTPUT_FILES for rule in _rules("Edit", run_dir / name)]
     allow += _rules("Read", run_dir, "/**") + _rules("Read", skill_dir, "/**")
     deny = list(DENIED_TOOLS) + [rule for name in INPUT_FILES for rule in _rules("Edit", run_dir / name)]
+    if config_dir is not None:
+        deny += _rules("Edit", config_dir, "/**")
     return {"defaultMode": "dontAsk", "allow": list(dict.fromkeys(allow)), "deny": list(dict.fromkeys(deny))}
 
 
@@ -177,7 +185,11 @@ def agent_definitions(architecture_dir: Path) -> dict[str, dict]:
     architecture = architecture_dir.name
     allowed = agent_tools(architecture)
     found: dict[str, dict] = {}
-    for path in sorted((architecture_dir / "agents").glob("*.md")):
+    paths = sorted((architecture_dir / "agents").glob("*.md"))
+    if paths and not allowed:  # "tools": [] may read as none or as inherit (review 5, N7)
+        raise AgentDefinitionError(f"{architecture} has agent definitions but its agents get no tools (AGENT_TOOLS): "
+                                   "an architecture with no agent tools may have no agents")
+    for path in paths:
         meta, body = _front_matter(path)
         name, description = str(meta.get("name") or ""), str(meta.get("description") or "")
         if not name or not description:
@@ -201,32 +213,88 @@ def agent_definitions(architecture_dir: Path) -> dict[str, dict]:
 # The audit.
 
 
+class AuditError(ToolsError):
+    """A transcript the audit cannot read: the audit is incomplete, so the run fails."""
+
+
+WRITE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
+_WRAPPERS = ("<tool_use_error>", "Error: ")
+PATH_DENIED = "File is in a directory that is denied by your permission settings."
+
+
 def _result_text(content: object) -> str:
     if isinstance(content, str):
         return content
+    if isinstance(content, list):  # [{"type": "text", "text": ...}, ...]
+        return "".join(str(c.get("text", "")) for c in content if isinstance(c, dict))
     return json.dumps(content)
 
 
-def audit(files: Iterable[Path], allowed: Iterable[str]) -> list[dict]:
+def refusal(text: str, name: str, *, offered: bool, guard: bool) -> str | None:
+    """Which refusal an error result is, matched at its start against claude 2.1.353's exact
+    forms (review 5, S1), or None. A tool that is not offered (`offered` False) can only be
+    refused as "No such tool available: <name>"; any other text means it ran. "Blocked" counts
+    only with the guard's own event for that call (`guard`): the run can write that word."""
+    head = text.lstrip()
+    for wrapper in _WRAPPERS:
+        head = head.removeprefix(wrapper)
+    if head.startswith(f"No such tool available: {name}.") or head.rstrip("<>/tool_use_error").strip() == f"No such tool available: {name}":
+        return "not-offered"
+    if not offered:
+        return None
+    if head.startswith(f"Permission to use {name} has been denied"):
+        return "permission"
+    if head.startswith(PATH_DENIED):
+        return "path-denied"
+    if guard and head.startswith("Blocked"):
+        return "guard"
+    return None
+
+
+def result_paths(run_dir: Path) -> frozenset[str]:
+    """The only files a Write or Edit of the run may change: OUTPUT_FILES, named and real."""
+    return frozenset(form for name in OUTPUT_FILES for form in (os.path.abspath(run_dir / name),
+                                                               os.path.realpath(run_dir / name)))
+
+
+def _outside(tool_input: object, writable: frozenset[str]) -> bool:
+    path = tool_input.get("file_path") or tool_input.get("notebook_path") if isinstance(tool_input, dict) else None
+    if not isinstance(path, str) or not path:
+        return True
+    return not ({os.path.normpath(path), os.path.realpath(path)} & writable)
+
+
+def audit(files: Iterable[Path], allowed: Iterable[str], *, guard_refused: Iterable[str] = (),
+          writable: Iterable[str] | None = None) -> list[dict]:
     """Every tool call in the transcripts outside `allowed` (outcome `ran`, or `refused` if
-    its result says so) and every allowed call a rule or the guard refused (`refused`).
-    A disallowed call with no result counts as `ran`: it may have run when the run ended.
-    The tool's input is never copied."""
-    allowed = set(allowed)
+    its result is an exact refusal: `refusal`), every allowed call a rule or the guard
+    refused (`refused`), and, when `writable` is given, every Write or Edit that succeeded
+    on any other path (`ran`). A disallowed call with no result counts as `ran`: it may have
+    run when the run ended. `guard_refused` are the tool_use_ids the guard's own events
+    denied. Raises AuditError for a transcript it cannot read or a line that is not JSON
+    (review 5, S2), except an unterminated last line: the write a kill cut off. The tool's
+    input is never copied."""
+    allowed, guard_refused = set(allowed), set(guard_refused)
+    writable = frozenset(writable) if writable is not None else None
     found = []
     for path in files:
         try:
-            lines = Path(path).read_text(errors="replace").splitlines()
-        except OSError:
-            continue
-        calls: dict[str, str] = {}
+            text = Path(path).read_text(errors="replace")
+        except OSError as exc:
+            raise AuditError(f"cannot read transcript {Path(path).name}: {type(exc).__name__}") from None
+        lines = text.splitlines()
+        calls: dict[str, tuple[str, object]] = {}
         order: list[str] = []
         results: dict[str, tuple[bool, str]] = {}
-        for line in lines:
+        for number, line in enumerate(lines, 1):
+            if not line.strip():
+                continue
             try:
                 entry = json.loads(line)
             except ValueError:
-                continue
+                if number == len(lines) and not text.endswith("\n"):
+                    continue  # the last write, cut off when the session was killed
+                raise AuditError(f"transcript {Path(path).name}, line {number}, is not JSON") from None
             message = entry.get("message") if isinstance(entry, dict) else None
             content = message.get("content") if isinstance(message, dict) else None
             for item in content if isinstance(content, list) else []:
@@ -235,15 +303,23 @@ def audit(files: Iterable[Path], allowed: Iterable[str]) -> list[dict]:
                 if item.get("type") == "tool_use" and isinstance(item.get("id"), str):
                     if item["id"] not in calls:
                         order.append(item["id"])
-                    calls[item["id"]] = str(item.get("name"))
+                    calls[item["id"]] = (str(item.get("name")), item.get("input"))
                 elif item.get("type") == "tool_result" and isinstance(item.get("tool_use_id"), str):
                     results[item["tool_use_id"]] = (item.get("is_error") is True, _result_text(item.get("content")))
         for call_id in order:
-            name = calls[call_id]
+            name, tool_input = calls[call_id]
             is_error, text = results.get(call_id, (False, None))
-            refused = is_error and text is not None and any(marker in text for marker in REFUSALS)
-            if name in allowed and not refused:
+            kind = refusal(text, name, offered=name in allowed, guard=call_id in guard_refused) \
+                if is_error and text is not None else None
+            if kind:
+                outcome = "refused"
+            elif name not in allowed:
+                outcome = "ran"
+            elif (writable is not None and name in WRITE_TOOLS and text is not None and not is_error
+                  and _outside(tool_input, writable)):
+                outcome = "ran"  # a write outside the result files went through
+            else:
                 continue
-            found.append({"tool": name, "outcome": "refused" if refused else "ran", "tool_use_id": call_id,
-                          "file": str(path), "detail": (text or "")[:200] if refused else ""})
+            found.append({"tool": name, "outcome": outcome, "tool_use_id": call_id, "file": str(path),
+                          "detail": kind or ("a write outside the run's result files" if name in allowed else "")})
     return found

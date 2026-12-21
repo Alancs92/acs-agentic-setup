@@ -148,13 +148,15 @@ LOGIN_STATE = (".claude.json", ".credentials.json", "projects", *CLAUDE_CODE_WRI
 """A login's own state: never linked into a run's config copy (harness/launch.py), and never
 readable or writable in the login's real config dir, even if a setup entry pointed into it."""
 
-SETUP_ENTRIES = ("CLAUDE.md", "skills", "commands", "agents", "hooks")
+SETUP_ENTRIES = ("CLAUDE.md",)
 """An allowlist: the only entries of a login's config dir (and of ~/.claude) a run may read,
-so the owner's hooks, skills, commands and agents load. Everything else there (transcripts,
-history, memory, downloads, backups, debug logs, and the settings files, which may hold
-tokens in `env`) stays unreadable. The run reads its config copy's settings instead, from
-which `env` and the credential helpers are dropped (launch.make_config_copy). Add an entry
-only when a kernel denial shows a run needs it."""
+and the only one its config copy links: the owner's CLAUDE.md, which is prompt text. The
+owner's hooks, agents, commands and skills do not load in a run (review 5, B1); the review
+skill the briefs read is copied into the config copy before the run starts
+(launch.copy_review_skill). Everything else there (transcripts, history, memory, downloads,
+backups, debug logs, and the settings files, which may hold tokens in `env`) stays
+unreadable. The run reads its config copy's settings instead, which keep only harmless keys
+(launch.SETTINGS_KEPT). Add an entry only when a kernel denial shows a run needs it."""
 
 MDNS_SOCKET = "/private/var/run/mDNSResponder"
 """The system's DNS resolver: claude cannot reach its API without it."""

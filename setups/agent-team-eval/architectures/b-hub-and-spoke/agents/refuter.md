@@ -28,7 +28,8 @@ list, add any assumptions you made.
 
 - No one is available to answer questions. When something is unclear, decide, note the
   assumption in your answer, and continue.
-- Your tools: Read, Grep and Glob, and for a teammate the tools to message the lead.
+- Your tools: Read, Grep and Glob, and for a teammate SendMessage: to the lead, send it
+  to `main`; to another teammate, use its name.
   There is no shell: no command of any kind runs. Any other tool call is refused and
   recorded.
 - Read only in the checkout, the run directory, the review guide and the review method's

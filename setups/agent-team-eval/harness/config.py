@@ -24,6 +24,12 @@ DATA_CLASSES = ("public", "personal", "work-code", "work-customer-data")
 HARNESS_DIR = Path(__file__).resolve().parent
 
 
+VERIFIED_CLAUDE_VERSION = "2.1.353"
+"""The Claude Code the tool limits were checked against (tests/test_tool_limits.py, R1 to R4).
+The default `claude_version` pin: a launch refuses any other version (review 5)."""
+_VERSION = re.compile(r"^\d+\.\d+\.\d+$")
+
+
 class ConfigError(Exception):
     """The config cannot be used. The message says why and what to change."""
 
@@ -109,6 +115,7 @@ class Config:
     review_guide: Path | None = None  # copied into each run dir as review-guide.md
     poll_seconds: float = 5  # how often the watcher checks a run
     tmux_socket: str | None = None  # the tmux server (`tmux -L`) for runs and the loop; None is `ate` (launch.DEFAULT_TMUX_SOCKET)
+    claude_version: str = VERIFIED_CLAUDE_VERSION  # the pinned Claude Code; a launch refuses any other
 
 
 def load_config(
@@ -172,7 +179,18 @@ def load_config(
         review_guide=_expand(raw["review_guide"]) if raw.get("review_guide") else None,
         poll_seconds=_positive(raw, "poll_seconds", 5),
         tmux_socket=_socket(raw.get("tmux_socket")),
+        claude_version=_claude_version(raw.get("claude_version", VERIFIED_CLAUDE_VERSION)),
     )
+
+
+def _claude_version(value: object) -> str:
+    text = str(value)
+    if not _VERSION.match(text):
+        raise ConfigError(
+            f"claude_version {text!r} is not a version like {VERIFIED_CLAUDE_VERSION}. Pin the exact "
+            "Claude Code version you re-ran the tool-limit checks (R1 to R4) against."
+        )
+    return text
 
 
 def _checked_data_dir(value: str | Path, repo_anchor: Path) -> Path:

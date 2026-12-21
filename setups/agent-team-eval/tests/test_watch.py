@@ -144,7 +144,14 @@ def run(tmp_path):
     r = Run()
     r.target, r.home, r.clock, r.session, r.slug = target, tmp_path / "home", clock, FakeSession(), slug
 
-    def watch(**kw):
+    def watch(lead_transcript=True, **kw):
+        """lead_transcript: give the run a quiet lead transcript if the test made none, since
+        the finish audit fails a run with no lead transcript (review 5, S2)."""
+        has_lead = slug.exists() and any(p.parent.name != "subagents" for p in slug.rglob("*.jsonl"))
+        if lead_transcript and not has_lead:
+            slug.mkdir(parents=True, exist_ok=True)
+            (slug / "s-lead.jsonl").write_text('{"type": "summary"}\n')
+            os.utime(slug / "s-lead.jsonl", (clock.start - 1, clock.start - 1))
         options = dict(started_at=clock.start, poll_seconds=5, stuck_minutes=45, startup_minutes=5, idle_minutes=3, settle_seconds=10)
         options.update(kw)
         return watch_run(r.target, r.session, clock=clock, sleep=clock.sleep, home=r.home, **options)
@@ -173,6 +180,21 @@ def run(tmp_path):
     r.metrics = lambda: json.loads((target.run_dir / "metrics.json").read_text())
     r.elapsed = lambda: clock.now - clock.start
     return r
+
+
+def copy_audited_fixtures(run) -> None:
+    """The transcript fixtures without the lead's half-written line, which the finish audit
+    would refuse as unreadable (review 5, S2); the metrics tests keep it."""
+    shutil.copytree(FIXTURES, run.slug)
+    lead = run.slug / "s-lead.jsonl"
+    kept = []
+    for line in lead.read_text().splitlines():
+        try:
+            json.loads(line)
+        except ValueError:
+            continue
+        kept.append(line)
+    lead.write_text("".join(line + "\n" for line in kept))
 
 
 def kinds(run_dir):
@@ -369,7 +391,7 @@ def test_a_question_and_a_later_wait_share_one_count(run):
 
 
 def test_a_stuck_event_closes_the_run_and_keeps_partial_transcripts(run):
-    shutil.copytree(FIXTURES, run.slug)
+    copy_audited_fixtures(run)
     run.clock.at(300, lambda: events.append(run.target.run_dir, {"kind": "stuck", "source": "ask"}))
 
     status = run.watch()
@@ -600,7 +622,7 @@ def exit_times(run) -> list[float]:
 
 def test_exit_is_typed_only_after_the_leads_turn_has_ended(run):
     """Smoke 3: /exit typed while the lead was still writing its closing message cut it."""
-    shutil.copytree(FIXTURES, run.slug)
+    copy_audited_fixtures(run)
     run.clock.at(30, run.write_result)
     run.clock.at(42, lambda: late_message(run))  # the closing message lands 12 s after result.json
     run.clock.at(42, run.stop)  # then the turn ends
@@ -660,7 +682,7 @@ def test_the_exit_wait_stops_at_sixty_seconds(run):
 
 
 def test_a_killed_session_is_given_time_to_write_before_its_transcripts_are_copied(run):
-    shutil.copytree(FIXTURES, run.slug)
+    copy_audited_fixtures(run)
     run.clock.at(300, lambda: events.append(run.target.run_dir, {"kind": "stuck", "source": "ask"}))
 
     def dies_slowly():
@@ -947,6 +969,69 @@ def test_on_event_gets_each_blocked_and_stuck_event_once_as_it_happens(run):
     assert status["status"] == "stuck"
     assert [(k, what) for k, what, _ in seen] == [("blocked", "WebFetch"), ("stuck", "time-limit")]
     assert seen[0][2] < 60  # printed while the run went on, not at the end
+
+
+def test_a_run_with_no_lead_transcript_fails_as_an_incomplete_audit(run):
+    """Review 5, S2: no transcript is not a clean transcript."""
+    run.write_result()
+
+    status = run.watch(lead_transcript=False)
+
+    assert status["status"] == "failed" and status["audit_incomplete"] is True
+    assert status["reason"].startswith("audit incomplete: no lead transcript was copied")
+
+
+def test_a_transcript_the_audit_cannot_parse_fails_the_run(run):
+    tool_transcript(run.slug, "Read", "1\tx", False)
+    with open(run.slug / "s-lead.jsonl", "a") as f:
+        f.write("not json\n")
+    run.write_result()
+
+    status = run.watch()
+
+    assert status["status"] == "failed" and status["audit_incomplete"] is True and "not JSON" in status["reason"]
+
+
+def test_an_event_log_the_audit_cannot_write_fails_the_run_but_the_finish_completes(run):
+    """Review 5, S2 and N2: events.jsonl turned into a folder used to abort the finish and
+    leave the run `running`, its checkout and config copy behind."""
+    tool_transcript(run.slug, "Bash", "<tool_use_error>Error: No such tool available: Bash.</tool_use_error>", True)
+
+    def swap():
+        (run.target.run_dir / "events.jsonl").unlink()
+        (run.target.run_dir / "events.jsonl").mkdir()
+        run.write_result()
+
+    run.clock.at(10, swap)
+
+    status = run.watch()
+
+    assert status["status"] == "failed" and status["audit_incomplete"] is True
+    assert run.status()["status"] == "failed"  # the final status.json was written
+    assert not run.target.checkout.exists()
+
+
+def test_a_disallowed_tool_whose_error_echoes_a_refusal_still_counts_as_ran(run):
+    """Review 5, S1."""
+    tool_transcript(run.slug, "WebFetch", "Exit 1: No such tool available: WebFetch. Blocked", True)
+    run.write_result()
+
+    status = run.watch()
+
+    assert status["status"] == "failed" and status["disallowed_tools"] == ["WebFetch"]
+
+
+def test_a_guard_refusal_is_cross_checked_with_the_guard_s_event(run):
+    tool_transcript(run.slug, "Read", "Blocked: that path is outside this run.", True)
+    events.append(run.target.run_dir, {"kind": "blocked", "rule": "read-guard", "tool": "Read", "tool_use_id": "toolu_1"},
+                  now=run.clock.now)
+    run.write_result()
+
+    status = run.watch()
+
+    assert status["status"] == "done"
+    audit = [e for e in events.read(run.target.run_dir) if e.get("source") == "audit"]
+    assert [(e["tool"], e["outcome"], e["detail"]) for e in audit] == [("Read", "refused", "guard")]
 
 
 def test_a_broken_event_printer_never_stops_the_watch(run):

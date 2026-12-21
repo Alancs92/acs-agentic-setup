@@ -184,7 +184,7 @@ def watch_run(
                 return finish("done", now, result_at=written_at, result=check.data)
             invalid_since = now if invalid_since is None else invalid_since
             if now - invalid_since >= settle_seconds:
-                return finish("invalid-output", now, errors=check.errors)
+                return finish("invalid-output", now, errors=check.errors, error_paths=check.error_paths)
 
         hooks_fired = any(e.get("kind") != STARTUP_DIALOG for e in run_events)
         if not hooks_fired and now - started_at < dialog_seconds:
@@ -215,7 +215,7 @@ def watch_run(
                 check = check_result(result_path, architecture=run.architecture)
                 if check.valid:
                     return finish("done", now, result=check.data)
-                return finish("invalid-output", now, errors=check.errors)
+                return finish("invalid-output", now, errors=check.errors, error_paths=check.error_paths)
             return finish("failed", now, reason="the session ended without a result")
 
         if not hooks_fired and elapsed >= startup_minutes * 60:
@@ -348,9 +348,14 @@ def _finish(run, session: Session, status: str, *, started_at, ended_at, locator
         if screen is not None:
             write_bytes_at(run_fd, "pane.txt", screen.encode())
         files = _copy_transcripts(run, locate_transcripts(run, locators), run_fd)
-        ran = _audit_tools(run, files, run_fd, now=ended_at)
+        ran, incomplete = _audit_tools(run, files, run_fd, now=ended_at)
+        if incomplete:  # the audit cannot vouch for the run: it fails (review 5, S2)
+            status = "failed"
+            fields = {**fields, "audit_incomplete": True,
+                      "reason": f"{incomplete} (ADR 0004); check the transcripts by hand"}
         if ran:  # a tool outside the run's set ran: the run fails, whatever it wrote (ADR 0004)
             status = "failed"
+            ran = list(dict.fromkeys(tools.safe_tool(name) for name in ran))  # the model names tools (review 5, B2)
             fields = {**fields, "disallowed_tools": ran,
                       "reason": f"a tool outside the run's set ran: {', '.join(ran)} (ADR 0004); check the transcripts"}
         _remove_project_folder(run)
@@ -531,24 +536,40 @@ def _copy_transcripts(run, files: list[Path], run_fd: int) -> list[Path]:
     return copies
 
 
-def _audit_tools(run, files: list[Path], run_fd: int, *, now: float) -> list[str]:
-    """Record each tool call of the copied transcripts outside the run's set, or refused, as a
-    `blocked` event (harness/tools.py `audit`). Return the disallowed tools that ran. An
-    architecture with no tool list allows nothing, so every call counts."""
+def _audit_tools(run, files: list[Path], run_fd: int, *, now: float) -> tuple[list[str], str | None]:
+    """Record each tool call of the copied transcripts outside the run's set, refused, or a
+    write outside the result files, as a `blocked` event (harness/tools.py `audit`). Return
+    (the disallowed tools that ran, why the audit is incomplete or None). An architecture
+    with no tool list allows nothing, so every call counts.
+
+    It fails closed (review 5, S2): no lead transcript copied, a transcript it cannot read,
+    or any error while it writes its events makes the audit incomplete, and the run fails.
+    A "Blocked" result counts as refused only when the guard's own event names the call."""
     try:
         allowed = tools.allowed_in_run(run.architecture)
     except tools.ToolsError:
         allowed = frozenset()
-    found = tools.audit(files, allowed)
-    run_dir = Path(run.run_dir)
-    for finding in found:
-        where = Path(finding["file"])
-        events.append_at(run_fd, {
-            "kind": "blocked", "source": "audit", "rule": f"audit-{finding['outcome']}", "tool": finding["tool"],
-            "outcome": finding["outcome"], "tool_use_id": finding["tool_use_id"], "detail": finding["detail"],
-            "transcript": str(where.relative_to(run_dir)) if run_dir in where.parents else where.name,
-        }, now=now)
-    return sorted({f["tool"] for f in found if f["outcome"] == "ran"})
+    ran: list[str] = []
+    try:
+        if not any(Path(f).parent.name != "subagents" for f in files):
+            raise tools.AuditError("no lead transcript was copied")
+        guard = {e["tool_use_id"] for e in events.read_at(run_fd)
+                 if e.get("kind") == "blocked" and e.get("source") != "audit" and isinstance(e.get("tool_use_id"), str)}
+        found = tools.audit(files, allowed, guard_refused=guard, writable=tools.result_paths(Path(run.run_dir)))
+        ran = sorted({f["tool"] for f in found if f["outcome"] == "ran"})
+        run_dir = Path(run.run_dir)
+        for finding in found:
+            where = Path(finding["file"])
+            events.append_at(run_fd, {
+                "kind": "blocked", "source": "audit", "rule": f"audit-{finding['outcome']}",
+                "tool": tools.safe_tool(finding["tool"]), "outcome": finding["outcome"],
+                "tool_use_id": finding["tool_use_id"], "detail": finding["detail"],
+                "transcript": str(where.relative_to(run_dir)) if run_dir in where.parents else where.name,
+            }, now=now)
+    except Exception as exc:  # noqa: BLE001 - any failure here means the audit cannot vouch for the run
+        why = str(exc) if isinstance(exc, tools.AuditError) else f"{type(exc).__name__} while writing its events"
+        return ran, f"audit incomplete: {why}"
+    return ran, None
 
 
 def _remove_project_folder(run) -> None:

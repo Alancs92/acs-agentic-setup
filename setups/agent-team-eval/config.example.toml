@@ -9,6 +9,9 @@ data_dir = "~/.local/share/agent-team-eval"
 
 # The real Claude Code binary, by absolute path. Not a wrapper found on PATH.
 claude_bin = "~/.local/bin/claude"
+# The Claude Code version the tool-limit checks (R1 to R4) were run against. A launch
+# refuses any other version. After every update, re-run those checks, then change this.
+claude_version = "2.1.353"
 
 # Every agent in every architecture uses the same model and effort (D5).
 model = "claude-opus-5-5"

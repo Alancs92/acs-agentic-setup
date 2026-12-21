@@ -102,6 +102,15 @@ def disallowed_tool(config: Config, round_id: str, run_id: str, tools: list[str]
     return _send_once(config, round_id, dedupe_key("tool", run_id), title, body, transport)
 
 
+def audit_incomplete(config: Config, round_id: str, run_id: str, *, transport: Transport | None = None) -> Outcome:
+    """Send the incomplete-audit alert once per run: the finish could not read every
+    transcript, so it cannot say no disallowed tool ran, and the run failed (review 5, S2)."""
+    title = f"Agent team eval run {run_id}: the tool audit was incomplete"
+    body = (f"The finish of run {run_id} in round {round_id} could not audit the run's tool calls, so the run "
+            "failed. Check its transcripts by hand before the next round.")
+    return _send_once(config, round_id, dedupe_key("audit", run_id), title, body, transport)
+
+
 def hub_transport(settings: Alerts, *, urlopen=urllib.request.urlopen, timeout: float = 20) -> Transport:
     """POST each alert to `<hub_url>/api/alerts` with the helper's headers and a User-Agent."""
     if not settings.hub_url.startswith("https://"):

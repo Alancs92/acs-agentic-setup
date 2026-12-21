@@ -168,8 +168,8 @@ def world(tmp_path, git_env, monkeypatch, private_tmux):
     teammates = {arch: len(list((ARCHITECTURES_DIR / arch / "agents").glob("*.md"))) for arch in ARCHITECTURE_NAMES}
     assert len(set(teammates.values())) == len(teammates), (
         f"the stub tells architectures apart by their teammate files, but two have the same count: {teammates}")
-    (login_dir / "hooks").mkdir(exist_ok=True)  # the stub's switches: a setup entry the run's config copy links
-    (login_dir / "hooks" / "stub-plan.json").write_text(json.dumps({str(teammates[arch]): PLAN[arch] for arch in PLAN}))
+    (login_dir / "skills" / "pr-code-review").mkdir(parents=True, exist_ok=True)  # the stub's switches: the copied review skill
+    (login_dir / "skills" / "pr-code-review" / "stub-plan.json").write_text(json.dumps({str(teammates[arch]): PLAN[arch] for arch in PLAN}))
 
     class World:
         pass

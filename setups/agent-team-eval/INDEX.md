@@ -89,7 +89,8 @@ work content. `tests/test_docs.py` fails when a module or test file below has no
 | [`tests/test_launch.py`](tests/test_launch.py) | R1: the launch plan, and one run with a stub `claude` in a real tmux. |
 | [`tests/test_sandbox.py`](tests/test_sandbox.py) | R4: the profile text, the input checks, the reaper with a stub, and on macOS the real sandbox and kill. |
 | [`tests/test_tools.py`](tests/test_tools.py) | ADR 0004: the tools per architecture, the permission rules, the agent definition check and the transcript audit. |
-| [`tests/test_tool_limits.py`](tests/test_tool_limits.py) | ADR 0004 against the real claude and a fake API (no model call): no shell for the lead or a subagent, writes to the two result files only, and a planted checkout's settings, MCP config and agents never load. |
+| [`tests/test_tool_limits.py`](tests/test_tool_limits.py) | ADR 0004 against the real claude and a fake API (no model call): no shell for the lead, a subagent or a teammate, writes to the two result files only, the guard's agent and message rules, the owner's setup and a planted checkout never loading (also interactively in tmux), and the review 5 checks R1 to R8, each with its control. |
+| [`tests/test_events.py`](tests/test_events.py) | Review 5, N1: the event log and result reads never follow a link or wait on a FIFO. |
 | [`tests/fake_api.py`](tests/fake_api.py) | A scriptable fake Messages API on 127.0.0.1 for those tests. |
 | [`tests/test_watch.py`](tests/test_watch.py) | R1, R2: the watcher's state transitions. |
 | [`tests/test_metrics.py`](tests/test_metrics.py) | R7: tokens over every session of a run, deduped; teammate messages. |

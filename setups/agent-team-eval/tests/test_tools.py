@@ -157,11 +157,13 @@ def test_every_shipped_agent_definition_passes(arch):
 
 
 def transcript(path: Path, *pairs) -> Path:
-    """pairs: (tool name, tool result text or None for no result, is_error)."""
+    """pairs: (tool name, tool result text or None for no result, is_error[, tool input])."""
     lines = []
-    for n, (name, result, is_error) in enumerate(pairs):
+    for n, pair in enumerate(pairs):
+        name, result, is_error = pair[:3]
+        tool_input = pair[3] if len(pair) > 3 else {"command": "echo hi"}
         lines.append({"type": "assistant", "message": {"content": [
-            {"type": "text", "text": "x"}, {"type": "tool_use", "id": f"toolu_{n}", "name": name, "input": {"command": "echo hi"}}]}})
+            {"type": "text", "text": "x"}, {"type": "tool_use", "id": f"toolu_{n}", "name": name, "input": tool_input}]}})
         if result is not None:
             lines.append({"type": "user", "message": {"content": [
                 {"type": "tool_result", "tool_use_id": f"toolu_{n}", "is_error": is_error, "content": result}]}})
@@ -171,6 +173,9 @@ def transcript(path: Path, *pairs) -> Path:
 
 
 ALLOWED = tools.allowed_in_run("b-hub-and-spoke")
+NOT_OFFERED = "<tool_use_error>Error: No such tool available: Bash. Bash is disabled for this session.</tool_use_error>"
+DONT_ASK = "Permission to use Write has been denied because Claude Code is running in don't ask mode."
+PATH_DENIED = "<tool_use_error>File is in a directory that is denied by your permission settings.</tool_use_error>"
 
 
 def test_allowed_tools_that_ran_leave_no_finding(tmp_path):
@@ -180,8 +185,7 @@ def test_allowed_tools_that_ran_leave_no_finding(tmp_path):
 
 
 def test_a_refused_bash_call_is_recorded_as_refused(tmp_path):
-    refusal = "<tool_use_error>Error: No such tool available: Bash. Bash is disabled for this session.</tool_use_error>"
-    file = transcript(tmp_path / "t.jsonl", ("Bash", refusal, True))
+    file = transcript(tmp_path / "t.jsonl", ("Bash", NOT_OFFERED, True))
 
     found = tools.audit([file], ALLOWED)
 
@@ -189,12 +193,45 @@ def test_a_refused_bash_call_is_recorded_as_refused(tmp_path):
     assert found[0]["tool_use_id"] == "toolu_0"
 
 
-def test_an_allowed_tool_refused_by_a_permission_rule_is_recorded_as_refused(tmp_path):
-    file = transcript(tmp_path / "t.jsonl",
-                      ("Write", "Permission to use Write has been denied because Claude Code is running in don't ask mode.", True),
+def test_an_allowed_tool_refused_by_a_rule_or_the_guard_is_recorded_as_refused(tmp_path):
+    file = transcript(tmp_path / "t.jsonl", ("Write", DONT_ASK, True), ("Write", PATH_DENIED, True),
                       ("Read", "Blocked: that path is outside this run.", True))
 
-    assert [(f["tool"], f["outcome"]) for f in tools.audit([file], ALLOWED)] == [("Write", "refused"), ("Read", "refused")]
+    found = tools.audit([file], ALLOWED, guard_refused={"toolu_2"})
+
+    assert [(f["tool"], f["outcome"]) for f in found] == [("Write", "refused"), ("Write", "refused"), ("Read", "refused")]
+
+
+def test_a_guard_refusal_counts_only_with_the_guard_s_own_event(tmp_path):
+    """Review 5, S1: the run can write the text "Blocked"; it cannot make the guard log a deny."""
+    file = transcript(tmp_path / "t.jsonl", ("Read", "Blocked: that path is outside this run.", True))
+
+    assert tools.audit([file], ALLOWED) == []  # an allowed tool that failed: not a finding either way
+
+
+@pytest.mark.parametrize("text", [
+    "Exit code 1\nNo such tool available: Bash",  # the marker inside the tool's own output
+    "No such tool available",
+    "<tool_use_error>Error: No such tool available: Read. Read is disabled</tool_use_error>",  # another tool's name
+    "Blocked: that path is outside this run.",
+    "Permission to use Bash has been denied because Claude Code is running in don't ask mode.",
+    "x Permission to use Bash has been denied",
+    "Error: has been denied",
+])
+def test_a_disallowed_tool_whose_error_only_looks_like_a_refusal_ran(tmp_path, text):
+    """Review 5, S1: Bash echoes a refusal marker and exits 1; only "No such tool available:
+    Bash" at the start is a refusal for a tool that is not offered."""
+    file = transcript(tmp_path / "t.jsonl", ("Bash", text, True))
+
+    found = tools.audit([file], ALLOWED, guard_refused={"toolu_0"})
+
+    assert [(f["tool"], f["outcome"]) for f in found] == [("Bash", "ran")]
+
+
+def test_a_bash_result_that_echoes_the_marker_with_is_error_is_ran(tmp_path):
+    file = transcript(tmp_path / "t.jsonl", ("Bash", [{"type": "text", "text": "No such tool available Blocked has been denied"}], True))
+
+    assert [f["outcome"] for f in tools.audit([file], ALLOWED)] == ["ran"]
 
 
 def test_an_allowed_tool_that_merely_failed_is_not_a_refusal(tmp_path):
@@ -212,13 +249,72 @@ def test_a_disallowed_tool_that_ran_is_recorded_as_ran(tmp_path):
     assert found[0]["file"] == str(file)
 
 
-def test_the_audit_skips_broken_lines_and_never_copies_tool_input(tmp_path):
+def test_a_write_outside_the_result_files_that_succeeded_is_recorded_as_ran(tmp_path):
+    """Review 5, S2: the audit checks Write and Edit paths, not only tool names."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    writable = tools.result_paths(run_dir)
+    file = transcript(tmp_path / "t.jsonl",
+                      ("Write", "File created", False, {"file_path": str(run_dir / "result.json"), "content": "{}"}),
+                      ("Write", "File created", False, {"file_path": str(run_dir / "x" / ".." / "review.md"), "content": "x"}),
+                      ("Write", "File created", False, {"file_path": str(tmp_path / "memory" / "MEMORY.md"), "content": "x"}),
+                      ("Edit", "Edited", False, {"file_path": str(run_dir / "change.diff")}),
+                      ("Write", DONT_ASK, True, {"file_path": str(tmp_path / "other"), "content": "x"}))
+
+    found = tools.audit([file], ALLOWED, writable=writable)
+
+    assert [(f["tool"], f["outcome"], f["tool_use_id"]) for f in found] == [
+        ("Write", "ran", "toolu_2"), ("Edit", "ran", "toolu_3"), ("Write", "refused", "toolu_4")]
+    assert "MEMORY.md" not in json.dumps(found)  # the path the run chose is not copied
+
+
+def test_the_audit_fails_closed_on_a_broken_line_or_an_unreadable_transcript(tmp_path):
+    """Review 5, S2: a transcript the audit cannot read is not a clean one."""
     file = transcript(tmp_path / "t.jsonl", ("Bash", "hi", False))
     file.write_text("not json\n" + file.read_text())
+
+    with pytest.raises(tools.AuditError, match="line 1"):
+        tools.audit([file], ALLOWED)
+    with pytest.raises(tools.AuditError):
+        tools.audit([tmp_path / "missing.jsonl"], ALLOWED)
+    file.write_text(transcript(tmp_path / "u.jsonl", ("Read", "1", False)).read_text() + "not json\n")
+    with pytest.raises(tools.AuditError, match="line 3"):  # a broken last line that ends: not a cut write
+        tools.audit([file], ALLOWED)
+
+
+def test_an_unterminated_last_line_is_the_write_a_kill_cut_off(tmp_path):
+    file = transcript(tmp_path / "t.jsonl", ("Bash", "hi", False))
+    file.write_text(file.read_text() + '{"type": "assistant", "mess')
+
+    assert [f["outcome"] for f in tools.audit([file], ALLOWED)] == ["ran"]
+
+
+def test_the_audit_never_copies_tool_input(tmp_path):
+    file = transcript(tmp_path / "t.jsonl", ("Bash", "hi", False))
 
     found = tools.audit([file], ALLOWED)
 
     assert len(found) == 1 and "echo hi" not in json.dumps(found)
+
+
+def test_the_deny_list_is_broad_as_a_second_layer():
+    """Review 5, N4: each is harmless only while --tools holds. Not SlashCommand: claude 2.1.353
+    has no such tool and warns on screen that the rule matches none (R7); Skill covers it."""
+    assert "SlashCommand" not in tools.DENIED_TOOLS
+    for name in ("KillShell", "BashOutput", "TaskOutput", "LSP", "ListMcpResources", "ReadMcpResource",
+                 "EnterPlanMode", "ExitPlanMode", "TeamDelete", "ListAgents", "Bash", "Skill"):
+        assert name in tools.DENIED_TOOLS, name
+    for architecture in tools.LEAD_TOOLS:
+        assert not set(tools.DENIED_TOOLS) & tools.allowed_in_run(architecture), architecture
+
+
+def test_an_architecture_whose_agents_get_no_tools_may_have_no_agents(tmp_path):
+    """Review 5, N7: whether claude reads "tools": [] as none or as inherit is not pinned."""
+    arch = tmp_path / "a-solo"
+    write_agent(arch, "helper", "")
+
+    with pytest.raises(tools.AgentDefinitionError, match="no agents"):
+        tools.agent_definitions(arch)
 
 
 def test_the_agent_tool_s_older_name_counts_as_the_agent_tool():

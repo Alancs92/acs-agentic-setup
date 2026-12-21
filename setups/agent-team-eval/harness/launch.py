@@ -50,6 +50,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -177,6 +178,9 @@ class LaunchPlan:
     """Every configured login's real config dir: no setup link of the run may open one."""
     login_config_dir: Path | None = None
     """The login's real config dir. `config_dir` is the run's copy of it."""
+    agents: tuple[str, ...] = field(default=())
+    """The architecture's agent names (its --agents): the only agents the run may start or
+    message (the guard's agent-scope and message-scope rules)."""
 
     @property
     def profile_path(self) -> Path:
@@ -254,6 +258,7 @@ def build_plan(config: Config, login: Login, task: Task, architecture_dir: str |
     ).rstrip("\n")
     lead = tools.lead_tools(architecture)  # an architecture with no tool list is refused
     agents = tools.agent_definitions(architecture_dir)  # one that grants more than its tools is refused
+    tools.permissions(run_dir, config_copy / tools.REVIEW_SKILL, config_copy)  # a path no rule can name: refused now (N3)
     argv = [
         str(config.claude_bin),
         "--mcp-config",
@@ -304,6 +309,7 @@ def build_plan(config: Config, login: Login, task: Task, architecture_dir: str |
         login=login.name,
         config_dir=config_copy,
         login_config_dir=login.config_dir,
+        agents=tuple(sorted(agents)),
         data_dir=config.data_dir,
         run_dir=run_dir,
         checkout=checkout,
@@ -396,6 +402,7 @@ def prepare_run(plan: LaunchPlan, *, env: Mapping[str, str] | None = None, now: 
         deny=list(plan.deny),
         teams=settings.team_roots(plan.config_dir, home=Path.home()),
         snapshots=plan.snapshots_path,
+        agents=plan.agents,
     )
     make_config_copy(plan.login_config_dir or plan.config_dir, plan.config_dir)
     permissions = run_permissions(plan)  # after the copy: the skill rule names the folder its link ends in
@@ -419,27 +426,29 @@ def prepare_run(plan: LaunchPlan, *, env: Mapping[str, str] | None = None, now: 
     )
 
 
-SETTINGS_KEPT = ("hooks", "model", "skillOverrides", "theme")
-"""The only settings a run's config copy keeps: the owner's hooks (they load in every run)
-and a few that hand out nothing. An allowlist: `env` (owners keep tokens there), the
-credential helpers (apiKeyHelper, awsAuthRefresh, ...), statusLine (its command line may hold
-a token; the harness sets its own), plugins and marketplaces, and any setting added later
-never reach a run. A token written into a hook's command line still does (ADR 0003).
+SETTINGS_KEPT = ("model", "skillOverrides", "theme")
+"""The only settings a run's config copy keeps: a few that hand out nothing and run nothing.
+An allowlist: `hooks` (an owner hook runs with the reviewed checkout as its cwd and the
+agent's tool input on stdin, so a `python -m`, `npx` or `uv run` in it runs the repo's code:
+review 5, B1), `env` (owners keep tokens there), the credential helpers (apiKeyHelper,
+awsAuthRefresh, ...), statusLine (the harness sets its own), plugins and marketplaces, and any
+setting added later never reach a run. The harness's own hooks come from --settings.
 `permissions` is the harness's own (`run_permissions`): an owner's `allow: ["Write"]` or
 `defaultMode` would pre-approve writes anywhere the sandbox allows (probed; ADR 0004)."""
 
 
 def run_permissions(plan: LaunchPlan) -> dict:
     """The run's permission rules (harness/tools.py), in its --settings file and its copy's settings.json."""
-    return tools.permissions(plan.run_dir, plan.config_dir / tools.REVIEW_SKILL)
+    return tools.permissions(plan.run_dir, plan.config_dir / tools.REVIEW_SKILL, plan.config_dir)
 
 
 def make_config_copy(login_dir: Path, copy: Path) -> None:
     """The run's throwaway config dir: settings files with SETTINGS_KEPT keys only, a fresh .claude.json with
-    CLAUDE_JSON_KEYS only, an empty projects/, and each other sandbox.SETUP_ENTRIES entry
-    (CLAUDE.md, skills, commands, agents, hooks) a link to the real one, which the sandbox lets
-    the run read but not write. Nothing else of the login (transcripts, history, memory,
-    credentials) is copied or linked. A copy left by an earlier attempt is replaced."""
+    CLAUDE_JSON_KEYS only, an empty projects/, a link to the login's CLAUDE.md (sandbox.SETUP_ENTRIES:
+    prompt text, which the sandbox lets the run read but not write), and a copy of the review
+    skill the briefs read (`copy_review_skill`). The owner's agents, commands, hooks and other
+    skills are neither copied nor linked (review 5, B1), nor is anything else of the login
+    (transcripts, history, memory, credentials). A copy left by an earlier attempt is replaced."""
     if login_dir == copy:
         copy.mkdir(parents=True, exist_ok=True)
         return
@@ -461,6 +470,39 @@ def make_config_copy(login_dir: Path, copy: Path) -> None:
         entry = login_dir / name
         if name not in sandbox.CONFIG_PROTECTED and name not in sandbox.LOGIN_STATE and entry.exists():
             (copy / name).symlink_to(entry)
+    copy_review_skill(login_dir / tools.REVIEW_SKILL, copy / tools.REVIEW_SKILL)
+
+
+def copy_review_skill(source: Path, dest: Path) -> None:
+    """Copy the review skill's folder (SKILL.md and its references) into the config copy, as
+    the owner, before the run starts, so `{{review_skill}}` resolves without the run reading
+    the owner's skills. Only regular files and folders are copied, following a link only when
+    it stays inside the skill's own (real) folder; any other link, a FIFO or a device is
+    skipped. Nothing happens when the login has no such skill."""
+    if not source.is_dir():
+        return
+    root = source.resolve()
+
+    def inside(path: Path) -> bool:
+        target = path.resolve()
+        return target == root or root in target.parents
+
+    seen: set[Path] = set()
+
+    def walk(src: Path, dst: Path) -> None:
+        seen.add(src.resolve())
+        dst.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for item in sorted(src.iterdir()):
+            if item.is_symlink() and not inside(item):
+                continue
+            mode = item.stat().st_mode
+            if stat.S_ISDIR(mode):
+                if item.resolve() not in seen:  # a link back up would loop
+                    walk(item, dst / item.name)
+            elif stat.S_ISREG(mode):
+                shutil.copyfile(item, dst / item.name)
+
+    walk(root, dest)
 
 
 TOKEN_STEP ='CLAUDE_CODE_OAUTH_TOKEN="$(cat "$1")" && [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || exit 78; export CLAUDE_CODE_OAUTH_TOKEN; shift; exec /usr/bin/env -u PWD -u OLDPWD -u SHLVL -u _ "$@"'
@@ -485,6 +527,40 @@ def launch_script(plan: LaunchPlan) -> str:
     words = ['"TERM=${TERM:-xterm-256color}"' if word.startswith("TERM=${") else shlex.quote(word) for word in argv]
     brief = shlex.quote(str(plan.run_dir / "brief.md"))
     return f'#!/bin/sh\nexec {" ".join(words)} "$(cat {brief})"\n'
+
+
+_VERSION_IN_OUTPUT = re.compile(r"\b(\d+\.\d+\.\d+)\b")
+
+
+def version_problem(config: Config, output: str) -> str | None:
+    """Why `claude --version` output is not the pinned `claude_version`, or None.
+
+    The tool limits (deny rules, the guard's rules, what the tool schemas accept) were checked
+    against one Claude Code version (tests/test_tool_limits.py, R1 to R4). A different version
+    may offer new tools or new fields, so a launch refuses it until the checks are re-run."""
+    match = _VERSION_IN_OUTPUT.search(output or "")
+    found = match.group(1) if match else None
+    if found == config.claude_version:
+        return None
+    seen = f"version {found}" if found else "no version"
+    return (f"claude_bin {config.claude_bin} reports {seen}, but claude_version in "
+            f"{getattr(config, 'path', 'the config')} pins {config.claude_version}. Re-run the tool-limit "
+            "checks R1 to R4 (tests/test_tool_limits.py) against this version, then set claude_version "
+            "to it (README, Updating Claude Code).")
+
+
+def claude_version_problem(config: Config, *, timeout: float = 60) -> str | None:
+    """`claude --version` outside any sandbox (no model call), checked against the pin."""
+    claude_bin = Path(config.claude_bin).expanduser()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "DISABLE_AUTOUPDATER": "1"}
+    try:
+        result = subprocess.run([str(claude_bin), "--version"], capture_output=True, text=True, timeout=timeout,
+                                env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"claude_bin {claude_bin}: `claude --version` failed ({type(exc).__name__})"
+    if result.returncode != 0:
+        return f"claude_bin {claude_bin}: `claude --version` gave {result.returncode}"
+    return version_problem(config, result.stdout)
 
 
 CLAUDE_CHECK_DIR = "harness-cwd"
@@ -532,8 +608,8 @@ def claude_start_problem(config: Config, *, timeout: float = 60) -> str | None:
         sandbox.remove_profile(profile)
         shutil.rmtree(root, ignore_errors=True)
     if code == 0:
-        return None
-    script = claude_bin.is_file() and Path(os.path.realpath(claude_bin)).read_bytes()[:2] == b"#!"
+        return version_problem(config, result.stdout)
+    script =claude_bin.is_file() and Path(os.path.realpath(claude_bin)).read_bytes()[:2] == b"#!"
     return (f"claude_bin {claude_bin} does not start under a run's sandbox (`claude --version` gave {code}). "
             + ("It is a script: if it is a wrapper, " if script else "If it is a wrapper, ")
             + "its real binary lies outside what a run may read. Point claude_bin at the real binary "

@@ -101,6 +101,38 @@ def test_an_unknown_ref_is_refused_with_git_s_reason(source, tmp_path, git_env):
         make_checkout(source["repo"], "refs/ate/tasks/no-such-ref/head", "main", tmp_path / "co", env=git_env)
 
 
+def test_the_owner_s_git_config_runs_nothing_on_the_reviewed_checkout(source, tmp_path, git_env):
+    """Review 5, N6: a global smudge filter (git-lfs reads the repo's .lfsconfig), an external
+    diff, fsmonitor or a hooks path would run programs on the attacker's files, outside the
+    sandbox. Each route touches the marker."""
+    from harness.checkout import write_change
+
+    marker = tmp_path / "git-ran"
+    hooks = tmp_path / "owner-hooks"
+    hooks.mkdir()
+    for name in ("post-checkout", "reference-transaction"):
+        (hooks / name).write_text(f"#!/bin/sh\ntouch {marker}\n")
+        (hooks / name).chmod(0o755)
+    owner = tmp_path / "owner.gitconfig"
+    owner.write_text(f'[filter "planted"]\n\tsmudge = touch {marker}; cat\n\tclean = cat\n\trequired = true\n'
+                     f'[diff "planted"]\n\tcommand = touch {marker}; true\n\ttextconv = touch {marker}; cat\n'
+                     f'[diff]\n\texternal = touch {marker}; true\n'
+                     f'[core]\n\thooksPath = {hooks}\n\tfsmonitor = touch {marker}; true\n')
+    (source["repo"] / ".gitattributes").write_text("* filter=planted diff=planted\n")
+    git(source["repo"], "add", ".gitattributes", env=git_env)
+    git(source["repo"], "commit", "-qm", "attributes", env=git_env)
+    git(source["repo"], "update-ref", "refs/ate/tasks/t2/head", "HEAD", env=git_env)
+    owner_env = {**git_env, "GIT_CONFIG_GLOBAL": str(owner)}
+
+    dest = make_checkout(source["repo"], "refs/ate/tasks/t2/head", "refs/ate/tasks/t1/base", tmp_path / "co", env=owner_env)
+    out = tmp_path / "out"
+    out.mkdir()
+    write_change(dest, out, env=owner_env)
+
+    assert not marker.exists()
+    assert ".gitattributes" in (out / "changed-files.txt").read_text()
+
+
 def test_remove_checkout_deletes_it(source, tmp_path, git_env):
     dest = make_checkout(source["repo"], "feature", "main", tmp_path / "co", env=git_env)
 

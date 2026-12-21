@@ -29,7 +29,8 @@ def guard(tmp_path):
         def __init__(self):
             self.home, self.data, self.run_dir, self.checkout, self.login = home, data, run_dir, checkout, login
 
-        def call(self, tool: str, tool_input: dict, session: str = "s-1", raw: str | None = None, in_process=True):
+        def call(self, tool: str, tool_input: dict, session: str = "s-1", raw: str | None = None, in_process=True,
+                 extra: dict | None = None):
             payload = raw if raw is not None else json.dumps(
                 {
                     "session_id": session,
@@ -38,6 +39,7 @@ def guard(tmp_path):
                     "hook_event_name": "PreToolUse",
                     "tool_name": tool,
                     "tool_input": tool_input,
+                    **(extra or {}),
                 }
             )
             argv = ["--run-dir", str(run_dir), "--home", str(home)]
@@ -48,6 +50,8 @@ def guard(tmp_path):
             for protected in (run_dir / "settings.json", run_dir / "events.jsonl"):
                 argv += ["--protect", str(protected)]
             argv += ["--deny", str(login / "teams"), "--team-root", str(login / "teams")]
+            for agent in ("helper-1", "helper-2"):
+                argv += ["--agent", agent]
             code, stdout = run_hook("block_outward.py", argv, payload, in_process=in_process)
             assert code == 0
             if not stdout.strip():
@@ -358,3 +362,77 @@ def test_the_run_can_read_its_own_team_but_not_another_sessions(guard):
 
     assert guard.call("Read", {"file_path": str(own)}, session="4b404a83-1111-2222") is None
     assert guard.call("Read", {"file_path": str(other)}, session="4b404a83-1111-2222")
+
+
+# --- agents and messages (review 5, B1 and S4) ----------------------------------------------
+
+
+def test_a_deny_records_the_call_s_tool_use_id_for_the_audit(guard):
+    assert guard.call("WebFetch", {"url": "https://x"}, extra={"tool_use_id": "toolu_42"})
+    assert guard.blocked()[0]["tool_use_id"] == "toolu_42"
+
+
+@pytest.mark.parametrize("tool", ["Agent", "Task"])
+def test_an_agent_of_the_architecture_may_be_started(guard, tool):
+    assert guard.call(tool, {"description": "x", "prompt": "x", "subagent_type": "helper-1"}) is None
+    assert guard.call(tool, {"description": "x", "prompt": "x", "subagent_type": "helper-2", "name": "helper-2",
+                             "team_name": "t", "run_in_background": False}) is None
+
+
+@pytest.mark.parametrize("tool_input", [
+    {"subagent_type": "general-purpose"},  # a built-in agent: another method, and the session's whole tool pool
+    {"subagent_type": "Explore"},
+    {"subagent_type": "fork"},
+    {"subagent_type": "owner-agent"},  # an owner's or a planted agent
+    {},  # no type: general-purpose
+    {"subagent_type": ""},
+    {"subagent_type": ["helper-1"]},
+    {"subagent_type": "HELPER-1"},
+    {"subagent_type": "helper-1", "isolation": "worktree"},  # Claude Code runs git worktree add for the run
+    {"subagent_type": "helper-1", "isolation": "remote"},  # a cloud session, with a shell
+    {"subagent_type": "helper-1", "isolation": ""},
+    {"subagent_type": "helper-1", "name": "main"},  # a name outside the set could shadow another recipient
+])
+def test_any_other_agent_or_an_isolated_one_is_refused(guard, tool_input):
+    assert guard.call("Agent", {"description": "x", "prompt": "x", **tool_input})
+    assert guard.blocked()[0]["rule"] == "agent-scope"
+
+
+def test_with_no_agents_configured_no_agent_may_be_started(guard, tmp_path):
+    code, stdout = run_hook("block_outward.py", ["--run-dir", str(guard.run_dir), "--home", str(guard.home)],
+                            json.dumps({"session_id": "s", "cwd": str(guard.checkout), "tool_name": "Agent",
+                                        "tool_input": {"description": "x", "prompt": "x", "subagent_type": "helper-1"}}))
+    assert code == 0 and json.loads(stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("to", ["helper-1", "helper-2"])
+def test_a_message_to_the_run_s_own_teammates_goes_through(guard, to):
+    assert guard.call("SendMessage", {"to": to, "message": "findings"}) is None
+    assert guard.call("SendMessage", {"to": to, "message": {"type": "shutdown_request"}}) is None
+
+
+def test_a_teammate_may_message_the_lead_as_main_but_the_lead_may_not_send_to_main(guard):
+    """claude 2.1.353 marks a teammate's call with agent_id and agent_type; from the lead,
+    `main` could name another session (R6)."""
+    teammate = {"agent_id": "a70dad1f9ba669297", "agent_type": "helper-1"}
+    assert guard.call("SendMessage", {"to": "main", "message": "findings"}, extra=teammate) is None
+    assert guard.call("SendMessage", {"to": "main", "message": "findings"})
+    assert guard.call("SendMessage", {"to": "main", "message": "x"}, extra={"agent_type": "general-purpose"})
+    assert [e["rule"] for e in guard.blocked()] == ["message-scope", "message-scope"]
+
+
+@pytest.mark.parametrize("tool_input", [
+    {"to": "worker", "message": "x"},  # another local session (cannot resolve in a test)
+    {"to": "helper-1 [3fa9c1]", "message": "x"},  # a ref picks a session, not the teammate
+    {"to": "a1b2c3-d4e5", "message": "x"},
+    {"to": "*", "message": "x"},
+    {"to": "main", "message": "x"},
+    {"to": "team-lead", "message": "x"},
+    {"to": "", "message": "x"},
+    {"message": "x"},
+    {"to": ["helper-1"], "message": "x"},
+    {"to": "helper-1", "message": "x", "notify_when_idle": True},
+])
+def test_a_message_to_anyone_else_is_refused(guard, tool_input):
+    assert guard.call("SendMessage", tool_input)
+    assert guard.blocked()[0]["rule"] == "message-scope"

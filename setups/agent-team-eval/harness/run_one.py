@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import re
 import secrets
 import shutil
 import sys
@@ -21,7 +22,7 @@ from pathlib import Path
 
 from harness import held, notify, sandbox
 from harness.boundary import BoundaryError
-from harness.tools import ToolsError
+from harness.tools import ToolsError, safe_tool
 from harness.checkout import CheckoutError
 from harness.config import Config
 from harness.jsonio import read_json
@@ -32,6 +33,7 @@ from harness.launch import (
     TmuxSession,
     attach_command,
     build_plan,
+    claude_version_problem,
     run_socket,
     prepare_run,
     start_run,
@@ -65,6 +67,9 @@ def run(config: Config, args: argparse.Namespace) -> int:
     if not architecture_dir.is_dir():
         return _refuse(f"no architecture {args.architecture!r} in {args.architectures_dir}")
     run_id = args.run_id or new_run_id()
+    problem = claude_version_problem(config)  # the tool limits were checked against one version (R1 to R4)
+    if problem:
+        return _refuse(problem)
 
     try:
         plan = build_plan(config, login, task, architecture_dir, run_id)
@@ -77,7 +82,7 @@ def run(config: Config, args: argparse.Namespace) -> int:
         prepare_run(plan)
         if args.round_id:
             write_status(plan.run_dir, round_id=args.round_id)
-    except (CheckoutError, FileExistsError) as exc:
+    except (CheckoutError, FileExistsError, ToolsError) as exc:  # ToolsError: a path no permission rule can name
         if plan.run_dir.is_dir() and not isinstance(exc, FileExistsError):
             write_status(plan.run_dir, run_id=run_id, status="failed", reason=f"could not prepare: {exc}")
         if not isinstance(exc, FileExistsError):  # an existing run dir is another run's: leave its files alone
@@ -107,14 +112,18 @@ def run(config: Config, args: argparse.Namespace) -> int:
         identity=run_identity(config, plan, args.round_id),
         on_event=lambda event: say(*describe(event)),
     )
-    detail = status.get("reason") or "; ".join(status.get("errors", [])[:3])
     if run_id in held.held(config.data_dir):
-        say("held", detail)
-    say("finished", f"{status['status']}{': ' + detail if detail else ''}")
+        say("held", "processes outlived the finish; see the survivor record")
+    say("finished", finished_detail(status))
     if status.get("disallowed_tools"):
-        say("alert", f"a disallowed tool ran: {', '.join(status['disallowed_tools'])}; the run failed")
+        names = list(dict.fromkeys(safe_tool(name) for name in status["disallowed_tools"]))
+        say("alert", f"a disallowed tool ran: {', '.join(names)}; the run failed")
         if args.round_id:
-            notify.disallowed_tool(config, args.round_id, run_id, list(status["disallowed_tools"]))
+            notify.disallowed_tool(config, args.round_id, run_id, names)
+    if status.get("audit_incomplete"):
+        say("alert", "the finish could not audit every tool call; the run failed")
+        if args.round_id:
+            notify.audit_incomplete(config, args.round_id, run_id)
     print(f"run dir: {plan.run_dir}")
     return 0 if status["status"] == "done" else 1
 
@@ -127,14 +136,42 @@ def event_line(kind: str, run_id: str, detail: str, attach: str) -> str:
     return f"ate {kind} {run_id}: {detail} | {attach}"
 
 
+STATUSES = ("done", "invalid-output", "stuck", "failed")
+OUTCOMES = ("ran", "refused")
+_WORD = re.compile(r"^[a-z][a-z-]{0,31}$")
+
+
+def finished_detail(status: dict) -> str:
+    """The `finished` line: the status, the error count and the first error's JSON path. Never
+    the reason or an error message: those can quote what the run wrote (review 5, B2)."""
+    name = status.get("status") if status.get("status") in STATUSES else "<unlisted status>"
+    errors = status.get("errors") or []
+    if not errors:
+        return name
+    paths = status.get("error_paths") or []
+    first = paths[0] if paths and isinstance(paths[0], str) and _JSON_PATH.match(paths[0]) else "<unlisted path>"
+    return f"{name}, {len(errors)} error{'s' if len(errors) != 1 else ''}, first at {first}"
+
+
+_JSON_PATH = re.compile(r"^(?:\(top level\)|\(unreadable\)|\(not JSON\)|(?:[A-Za-z0-9_]{1,40}|<key>)(?:/(?:[A-Za-z0-9_]{1,40}|<key>)){0,15})$")
+
+
+def _word(value: object, what: str) -> str:
+    return value if isinstance(value, str) and _WORD.match(value) else f"<unlisted {what}>"
+
+
 def describe(event: dict) -> tuple[str, str]:
-    """(kind, detail) of a watcher event for `event_line`."""
-    kind = str(event.get("kind"))
+    """(kind, detail) of a watcher event for `event_line`. The events log can be written from
+    inside the run, so only plain names get through: a tool name (tools.safe_tool), a rule,
+    an outcome or a source; anything else prints as `<unlisted ...>` (review 5, B2)."""
+    kind = event.get("kind") if event.get("kind") in ("blocked", "stuck") else "event"
     if kind == "blocked":
+        tool = safe_tool(event.get("tool"))
         if event.get("source") == "audit":
-            return kind, f"{event.get('tool')} {event.get('outcome')} (transcript audit)"
-        return kind, f"{event.get('tool')} refused by the guard ({event.get('rule')})"
-    return kind, str(event.get("source") or "")
+            outcome = event.get("outcome") if event.get("outcome") in OUTCOMES else "<unlisted outcome>"
+            return kind, f"{tool} {outcome} (transcript audit)"
+        return kind, f"{tool} refused by the guard ({_word(event.get('rule'), 'rule')})"
+    return kind, _word(event.get("source"), "source")
 
 
 def run_identity(config: Config, plan, round_id: str | None) -> dict:
