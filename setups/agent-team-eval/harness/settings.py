@@ -33,6 +33,12 @@ from harness.metrics import snapshots_path
 HOOKS_DIR = Path(__file__).resolve().parent / "hooks"
 STATUS_REFRESH_SECONDS = 30
 HOOK_TIMEOUT_SECONDS = 30
+"""Set on every hook. claude 2.1.353 lets a tool call through when its PreToolUse hook times
+out (review 6, R-B), so the audit re-checks the guard's Agent and SendMessage rules."""
+GUARD_FAIL_CLOSED = " || exit 2"
+"""Appended to the guard's command: claude treats exit 2 as a block and any other non-zero
+exit as a non-blocking error that lets the call through (R-B). With this, a Python that
+cannot start or a guard that dies with any other code blocks the call."""
 SESSION_STATE = ("projects", "tasks", "teams", "file-history", "plans", "todos", "history.jsonl")
 """What a config dir keeps about past sessions: transcripts, team and task lists, file
 snapshots, plans, todos and the prompt history. A run may read none of it."""
@@ -116,8 +122,9 @@ def build_settings(
     def command(script: str, *args: str | Path) -> str:
         return shlex.join([python, "-E", "-s", str(HOOKS_DIR / script), "--run-dir", str(run_dir), *map(str, args)])
 
-    def hook(script: str, *args: str | Path) -> list[dict]:
-        return [{"type": "command", "command": command(script, *args), "timeout": HOOK_TIMEOUT_SECONDS}]
+    def hook(script: str, *args: str | Path, fail_closed: bool = False) -> list[dict]:
+        text = command(script, *args) + (GUARD_FAIL_CLOSED if fail_closed else "")
+        return [{"type": "command", "command": text, "timeout": HOOK_TIMEOUT_SECONDS}]
 
     guard_args: list[str | Path] = ["--home", home]
     for root in allow:
@@ -134,7 +141,7 @@ def build_settings(
     return {
         "hooks": {
             "PreToolUse": [
-                {"matcher": "*", "hooks": hook("block_outward.py", *guard_args)},
+                {"matcher": "*", "hooks": hook("block_outward.py", *guard_args, fail_closed=True)},
                 {"matcher": "AskUserQuestion", "hooks": hook("unattended.py")},
             ],
             "Stop": [{"hooks": hook("unattended.py")}],

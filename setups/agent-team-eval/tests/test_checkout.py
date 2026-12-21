@@ -133,6 +133,18 @@ def test_the_owner_s_git_config_runs_nothing_on_the_reviewed_checkout(source, tm
     assert ".gitattributes" in (out / "changed-files.txt").read_text()
 
 
+def test_the_harness_git_drops_every_inherited_git_variable():
+    """Review 6, N3: GIT_CONFIG_PARAMETERS or GIT_CONFIG_COUNT could add config, GIT_DIR or
+    GIT_WORK_TREE point at another repo, GIT_EXEC_PATH swap git's helpers."""
+    from harness.checkout import HARDENED_ENV, git_env
+
+    inherited = {"PATH": "/usr/bin", "GIT_CONFIG_PARAMETERS": "'core.fsmonitor=x'", "GIT_CONFIG_COUNT": "1",
+                 "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "x", "GIT_DIR": "/x", "GIT_WORK_TREE": "/y",
+                 "GIT_EXEC_PATH": "/z", "GIT_ATTR_SOURCE": "HEAD", "GIT_CONFIG_GLOBAL": "/owner/gitconfig"}
+
+    assert git_env(inherited) == {"PATH": "/usr/bin", **HARDENED_ENV}
+
+
 def test_remove_checkout_deletes_it(source, tmp_path, git_env):
     dest = make_checkout(source["repo"], "feature", "main", tmp_path / "co", env=git_env)
 

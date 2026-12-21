@@ -33,7 +33,7 @@ from harness.launch import (
     TmuxSession,
     attach_command,
     build_plan,
-    claude_version_problem,
+    claude_start_problem,
     run_socket,
     prepare_run,
     start_run,
@@ -67,7 +67,9 @@ def run(config: Config, args: argparse.Namespace) -> int:
     if not architecture_dir.is_dir():
         return _refuse(f"no architecture {args.architecture!r} in {args.architectures_dir}")
     run_id = args.run_id or new_run_id()
-    problem = claude_version_problem(config)  # the tool limits were checked against one version (R1 to R4)
+    # `claude --version` under a run-like profile (review 6, N2): claude_bin starts in a run's
+    # sandbox, and is the pinned version the tool limits were checked against (R1 to R4).
+    problem = claude_start_problem(config)
     if problem:
         return _refuse(problem)
 

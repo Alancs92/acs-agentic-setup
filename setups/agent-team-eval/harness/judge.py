@@ -42,6 +42,7 @@ import argparse
 import json
 import random
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -50,7 +51,9 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from harness import held
-from harness.claude_cli import NoLoginError, ReplyError, harness_cwd, headless_env, pick_login, reply_text
+from harness.claude_cli import (
+    SETTINGS_OFF, NoLoginError, PinError, ReplyError, harness_cwd, headless_env, pick_login, pin_check, reply_text,
+)
 from harness.config import Config
 from harness.jsonio import read_json, write_json
 from harness.launch import UNSET_ENV
@@ -306,17 +309,20 @@ def claude_judge(config: Config, *, timeout: int = 900) -> ModelCall:
     tools and no MCP servers. The judge input goes in on standard input; the answer comes
     back in the JSON envelope of `--output-format json` (`claude_cli.reply_text`)."""
 
+    pinned = pin_check(config)
+
     def call(request: JudgeRequest) -> str:
         try:
             login = pick_login(config, request.data_class)
-        except NoLoginError as exc:
+            pinned()
+        except (NoLoginError, PinError) as exc:
             raise JudgeError(f"the judge cannot run: {exc}") from None
         command = [
             str(config.claude_bin), "-p", request.prompt,
             "--model", config.model, "--effort", config.effort,
             "--output-format", "json", "--tools", "",
             "--strict-mcp-config", "--mcp-config", EMPTY_MCP,
-            "--no-session-persistence",
+            "--no-session-persistence", *SETTINGS_OFF,
         ]
         env = headless_env(login, UNSET_ENV)
         with harness_cwd(config.data_dir, "judge-") as cwd:
@@ -409,6 +415,7 @@ def judge_run(
         "status": "judged",
         "attempts": attempts,
         **score(verdicts, task, judge_input=judge_input),
+        "flags": file_flags(verdicts, judge_input, task),
         "verdicts": sorted(
             ({"finding": judge_input.finding_ids[v.finding], "judge_id": v.finding, "verdict": v.verdict,
               "known_id": v.known_id, "reason": v.reason} for v in verdicts),
@@ -421,7 +428,7 @@ def _ask(judge_input: JudgeInput, task: Task, model_call: ModelCall) -> tuple[li
     if not judge_input.finding_ids:
         return [], 0, None
     prompt = PROMPT_PATH.read_text()
-    payload = json.dumps(judge_input.payload, indent=2)
+    payload = delimited(json.dumps(judge_input.payload, indent=2))
     error = None
     for attempt in (1, 2):
         request_prompt = prompt if error is None else (
@@ -432,6 +439,63 @@ def _ask(judge_input: JudgeInput, task: Task, model_call: ModelCall) -> tuple[li
         except (JudgeError, JudgeOutputError) as exc:
             error = str(exc)[:300]
     return None, 2, error
+
+
+DATA_BEGINS = "=== REVIEW DATA {tag} BEGINS ==="
+DATA_ENDS = "=== REVIEW DATA {tag} ENDS ==="
+
+
+def delimited(data: str, tag: str | None = None) -> str:
+    """The judge input between two marker lines with a fresh random tag (prompts/judge.md):
+    the findings are text the system under test wrote, and cannot guess the tag that ends
+    the block (review 6, S5)."""
+    tag = tag or secrets.token_hex(8)
+    if tag in data:  # never in practice; a fresh tag is then drawn
+        return delimited(data)
+    return f"{DATA_BEGINS.format(tag=tag)}\n{data}\n{DATA_ENDS.format(tag=tag)}\n"
+
+
+def undelimited(text: str) -> str:
+    """The data inside a `delimited` block (for tests and for reading a request back)."""
+    first, _, rest = text.partition("\n")
+    match = re.fullmatch(DATA_BEGINS.format(tag="([0-9a-f]+)"), first)
+    if not match:
+        raise ValueError("not a delimited judge input")
+    end = "\n" + DATA_ENDS.format(tag=match.group(1)) + "\n"
+    if not rest.endswith(end):
+        raise ValueError("the judge input's end line is missing")
+    return rest[: -len(end)]
+
+
+FILE_DIFFERS = "matched-file-differs"
+
+
+def file_flags(verdicts: Iterable[Verdict], judge_input: JudgeInput, task: Task) -> list[dict]:
+    """A flag for each `matched` verdict whose finding names another file than the known
+    finding it matched. The verdict and the score stay as the judge gave them: whether that
+    should count is the owner's call, so the scorecard and the summary show the flag for the
+    owner to review (review 6, S5)."""
+    known_files = {k.id: k.file for k in task.known_answer}
+    findings = {f.get("id"): f for f in judge_input.payload["findings"]}
+    flags = []
+    for v in verdicts:
+        if v.verdict != "matched":
+            continue
+        file = findings.get(v.finding, {}).get("file")
+        known = known_files.get(v.known_id)
+        if _plain_path(file) != _plain_path(known):
+            flags.append({"flag": FILE_DIFFERS, "finding": judge_input.finding_ids.get(v.finding, ""),
+                          "judge_id": v.finding, "known_id": v.known_id, "file": file, "known_file": known})
+    return flags
+
+
+def _plain_path(path) -> str | None:
+    if not isinstance(path, str):
+        return None
+    text = path.strip()
+    while text.startswith("./"):
+        text = text[2:]
+    return text
 
 
 def parse_verdicts(text: str, judge_input: JudgeInput) -> list[Verdict]:

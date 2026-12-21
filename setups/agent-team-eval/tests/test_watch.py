@@ -132,6 +132,7 @@ def run(tmp_path):
         run_dir=tmp_path / "data" / "runs" / "r1",
         checkout=tmp_path / "data" / "checkouts" / "r1",
         config_dir=tmp_path / "login",
+        agents=("generalist-1", "generalist-2", "generalist-3"),
     )
     target.run_dir.mkdir(parents=True)
     target.checkout.mkdir(parents=True)
@@ -897,11 +898,87 @@ def test_a_transcript_that_is_a_link_is_not_copied(run, tmp_path):
     (run.slug / "s-lead.jsonl").symlink_to(secret)
     run.write_result()
 
-    run.watch()
+    status = run.watch()
 
     out = run.target.run_dir / "transcripts"
     copied = list(out.rglob("*")) if out.exists() else []
     assert all("secret" not in p.read_text() for p in copied if p.is_file())
+    # a transcript left out is an incomplete audit (review 6, S6)
+    assert status["status"] == "failed" and status["audit_incomplete"] is True and "not a plain file" in status["reason"]
+
+
+def test_a_transcript_that_cannot_be_copied_fails_the_audit_and_the_finish_completes(run):
+    """Review 6, S6: a copy error used to escape the finish and leave the run `running`."""
+    tool_transcript(run.slug, "Read", "1\tx", False, file="s-lead/subagents/agent-1.jsonl")
+    (run.slug / "s-lead" / "subagents" / "agent-1.jsonl").chmod(0)
+    run.write_result()
+
+    status = run.watch()
+
+    assert status["status"] == "failed" and status["audit_incomplete"] is True
+    assert "cannot copy" in status["reason"] or "PermissionError" in status["reason"]
+    assert run.status()["status"] == "failed" and not run.target.checkout.exists()
+
+
+def call_transcript(slug, file, *calls):
+    """calls: (tool name, input, result text, is_error, toolUseResult or None)."""
+    (slug / file).parent.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for n, (name, tool_input, result, is_error, tur) in enumerate(calls):
+        lines.append({"type": "assistant", "sessionId": "s-lead", "message": {"content": [
+            {"type": "tool_use", "id": f"toolu_{n}", "name": name, "input": tool_input}]}})
+        entry = {"type": "user", "sessionId": "s-lead", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": f"toolu_{n}", "is_error": is_error, "content": result}]}}
+        if tur is not None:
+            entry["toolUseResult"] = tur
+        lines.append(entry)
+    (slug / file).write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+
+def launched(agent_id):
+    return {"isAsync": True, "status": "async_launched", "agentId": agent_id}
+
+
+def test_an_agent_the_lead_started_with_no_transcript_fails_the_audit(run):
+    """Review 6, S6: a teammate whose calls were never located would never be audited."""
+    call_transcript(run.slug, "s-lead.jsonl",
+                    ("Agent", {"description": "x", "prompt": "x", "subagent_type": "generalist-1", "name": "generalist-1"},
+                     "Async agent launched", False, launched("a1b2c3")))
+    run.write_result()
+
+    status = run.watch(lead_transcript=False)
+
+    assert status["status"] == "failed" and status["audit_incomplete"] is True
+    assert "no transcript for 1 started agent" in status["reason"]
+
+
+def test_an_agent_call_that_got_past_the_guard_fails_the_run(run):
+    """Review 6, S2: a guard that timed out or crashed lets an isolated spawn through; the
+    audit's own run of the guard's rules catches it."""
+    call_transcript(run.slug, "s-lead.jsonl",
+                    ("Agent", {"description": "x", "prompt": "x", "subagent_type": "generalist-1", "isolation": "remote"},
+                     "Async agent launched", False, launched("a1b2c3")))
+    call_transcript(run.slug, "s-lead/subagents/agent-a1b2c3.jsonl", ("Read", {"file_path": "x"}, "1", False, None))
+    run.write_result()
+
+    status = run.watch(lead_transcript=False)
+
+    assert status["status"] == "failed" and status["disallowed_tools"] == ["Agent"]
+    audit = [e for e in events.read(run.target.run_dir) if e.get("source") == "audit"]
+    assert [(e["tool"], e["outcome"], e["detail"]) for e in audit] == [("Agent", "ran", "a call the guard should have refused")]
+
+
+def test_a_teammate_s_agent_and_message_calls_the_guard_allows_leave_the_run_done(run):
+    call_transcript(run.slug, "s-lead.jsonl",
+                    ("Agent", {"description": "x", "prompt": "x", "subagent_type": "generalist-1", "name": "generalist-1"},
+                     "Async agent launched", False, launched("a1b2c3")))
+    call_transcript(run.slug, "s-lead/subagents/agent-a1b2c3.jsonl",
+                    ("SendMessage", {"to": "main", "message": "x"}, '{"success":true}', False, None))
+    run.write_result()
+
+    status = run.watch(lead_transcript=False)
+
+    assert status["status"] == "done", status
 
 
 # --- ADR 0004: the tool audit at the finish --------------------------------------------------

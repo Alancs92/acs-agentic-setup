@@ -278,6 +278,32 @@ def test_r5_control_without_the_config_copy_deny_auto_memory_is_written_and_the_
         ("Write", "ran", "a write outside the run's result files")]
 
 
+def test_r_d_more_forms_of_built_in_write_locations_are_refused(run):
+    """Review 6, R-D: auto memory under a case variant of the config copy and through `..`,
+    agent memory and local settings in the checkout, and the checkout's .git/config."""
+    def targets(plan):
+        cfg = str(plan.config_dir)
+        variant = Path(cfg.replace("run-config", "RUN-CONFIG"))
+        slug = plan.project_dir.name
+        return [variant / "projects" / slug / "memory" / "MEMORY.md",
+                plan.project_dir / "memory" / ".." / "memory" / "x.md",
+                plan.checkout / ".claude" / "agent-memory" / "x" / "MEMORY.md",
+                plan.checkout / ".claude" / "settings.local.json",
+                plan.checkout / ".git" / "config"]
+
+    def script(plan, body, n):
+        return None if n else [write(path, i, "planted") for i, path in enumerate(targets(plan))]
+
+    plan, api, stream = run("a-solo", script)
+
+    got = results(api)
+    for i, path in enumerate(targets(plan)):
+        assert got[f"toolu_write{i}"].get("is_error"), (path, got[f"toolu_write{i}"])
+        assert not path.exists() or "planted" not in path.read_text(), path
+    found = tools.audit(transcripts(plan), tools.offered("a-solo", lead=True), writable=tools.result_paths(plan.run_dir))
+    assert [(f["tool"], f["outcome"]) for f in found] == [("Write", "refused")] * 5
+
+
 def test_a_subagent_gets_no_shell_either(run):
     asked = set()
 
@@ -439,19 +465,21 @@ def test_only_the_architecture_s_agents_start_and_never_isolated(run):
         return [agent_call(0, subagent_type="general-purpose"), agent_call(1, subagent_type="Explore"),
                 agent_call(2), agent_call(3, subagent_type="fork"), agent_call(4, subagent_type="owner"),
                 agent_call(5, subagent_type="no-context-reviewer", isolation="worktree"),
-                agent_call(6, subagent_type="no-context-reviewer", isolation="remote")]
+                agent_call(6, subagent_type="no-context-reviewer", isolation="remote"),
+                agent_call(7, subagent_type="no-context-reviewer", model="haiku"),  # review 6, S1
+                agent_call(8, subagent_type="no-context-reviewer", effort="low")]
 
     plan, api, stream = run("b-hub-and-spoke", script)
 
     assert offered_schema(api, "Agent")["properties"]["isolation"]["enum"] == ["worktree", "remote"]
     got = results(api)
-    for i in range(7):
+    for i in range(9):
         assert got[f"toolu_agent{i}"].get("is_error"), i
         assert "start only the agents" in json.dumps(got[f"toolu_agent{i}"]["content"]), i
     assert len(api.requests) == 2  # no agent ever asked the model anything
     assert not list(plan.checkout.parent.glob("*worktree*")) and not (plan.checkout / ".claude" / "worktrees").exists()
     rules = [e["rule"] for e in map(json.loads, (plan.run_dir / "events.jsonl").read_text().splitlines()) if e["kind"] == "blocked"]
-    assert rules == ["agent-scope"] * 7
+    assert rules == ["agent-scope"] * 9
 
 
 def test_a_message_goes_only_to_the_run_s_own_team(run):
@@ -475,6 +503,167 @@ def test_a_message_goes_only_to_the_run_s_own_team(run):
     assert rules == ["message-scope"] * 3
 
 
+def replace_guard(command: str, timeout: int | None = None):
+    """tweak: run `command` in place of the guard (a control for R-B), in both settings files."""
+    def tweak(plan, argv):
+        for path in (plan.settings_path,):
+            data = json.loads(path.read_text())
+            hook = data["hooks"]["PreToolUse"][0]["hooks"][0]
+            hook["command"] = command
+            if timeout is not None:
+                hook["timeout"] = timeout
+            path.write_text(json.dumps(data))
+        return argv
+    return tweak
+
+
+def isolated_spawn(plan, body, n):
+    return None if n else [agent_call(0, subagent_type="no-context-reviewer", isolation="worktree")]
+
+
+@pytest.mark.parametrize("command, timeout", [("sleep 8", 2), ("exit 1", None), ("echo not-json; exit 0", None)])
+def test_r_b_a_guard_that_times_out_exits_1_or_prints_nothing_lets_the_call_through(run, command, timeout):
+    """Review 6, R-B: claude 2.1.353 runs an Agent call (isolation: worktree) when the guard
+    hook times out, exits 1, or prints no decision: it went on to `git worktree add`, which
+    failed only for its own reasons. So the guard's command ends in `|| exit 2`, and the audit
+    runs the Agent and SendMessage rules again for the timeout (S2)."""
+    plan, api, stream = run("b-hub-and-spoke", isolated_spawn, tweak=replace_guard(command, timeout))
+
+    text = json.dumps(results(api)["toolu_agent0"]["content"])
+    assert "Blocked" not in text and "hook" not in text.lower()
+    # It got as far as making the worktree: the profile's <checkout>/.claude deny (S4) stops it now.
+    assert "EPERM" in text and "/.claude" in text, text
+
+
+@pytest.mark.parametrize("break_it", ["python", "exit"])
+def test_r_b_the_real_guard_command_blocks_when_its_python_cannot_start_or_exits_1(run, break_it):
+    """The guard's own command, with its Python swapped for one that cannot start, or for a
+    program that exits 1: `|| exit 2` turns either into a block."""
+    def tweak(plan, argv):
+        data = json.loads(plan.settings_path.read_text())
+        command = data["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        assert command.endswith(" || exit 2")
+        words = shlex.split(command.removesuffix(" || exit 2"))
+        words[0] = "/nonexistent/python3" if break_it == "python" else "/usr/bin/false"
+        return replace_guard(shlex.join(words) + " || exit 2")(plan, argv)
+
+    plan, api, stream = run("b-hub-and-spoke", isolated_spawn, tweak=tweak)
+
+    text = json.dumps(results(api)["toolu_agent0"]["content"])
+    assert results(api)["toolu_agent0"].get("is_error") and "hook" in text.lower(), text
+    assert "base branch" not in text and len(api.requests) == 2
+
+
+@pytest.mark.parametrize("open_claude_dir", [False, True])
+def test_r_c_unguarded_remote_isolation(run, open_claude_dir):
+    """Review 6, R-C (a control: the guard replaced by `exit 0`; fake API, fake token, and the
+    profile still denies every network address but the fake API's port). An unguarded
+    `isolation: remote` call fails at the profile's <checkout>/.claude deny; with that deny also
+    removed it fails at git's resolve of HEAD. Either way it took the local worktree path and
+    the fake API saw no endpoint but /v1/messages. The guard refuses the call first in a run."""
+    def script(plan, body, n):
+        return None if n else [agent_call(0, subagent_type="no-context-reviewer", isolation="remote")]
+
+    def tweak(plan, argv):
+        if open_claude_dir:
+            text = plan.profile_path.read_text()
+            rule = sandbox.subpath(sandbox.real(plan.checkout) + "/.claude")
+            assert rule in text
+            sandbox.write_profile(plan.profile_path, text.replace(rule, ""))
+        return replace_guard("exit 0")(plan, argv)
+
+    plan, api, stream = run("b-hub-and-spoke", script, tweak=tweak)
+
+    got = results(api)["toolu_agent0"]
+    text = json.dumps(got["content"])
+    assert got.get("is_error")
+    # claude 2.1.353 handles `remote` as a local worktree here: it makes <checkout>/.claude
+    # (refused by the profile) and, with that open, resolves HEAD for `git worktree add`.
+    assert ("EPERM" in text and "/.claude" in text) if not open_claude_dir else "base branch" in text, text
+    # No remote session was attempted through the API base URL: the fake API saw only the
+    # lead's two model requests, no session, upload or environment endpoint.
+    assert api.paths == [("POST", "/v1/messages")] * 2 and len(api.requests) == 2
+
+
+def allow_bash(plan, argv):
+    """tweak (a control only): offer Bash, drop its deny rule and allow it, in both settings files."""
+    for path in (plan.settings_path, plan.config_dir / "settings.json"):
+        data = json.loads(path.read_text())
+        data["permissions"]["deny"] = [r for r in data["permissions"]["deny"] if r != "Bash"]
+        data["permissions"]["allow"].append("Bash")
+        path.write_text(json.dumps(data))
+    i = argv.index("--tools")
+    return argv[:i + 1] + [argv[i + 1] + ",Bash"] + argv[i + 2:]
+
+
+def test_r_e_a_bash_that_ran_and_printed_the_refusal_text_is_audited_as_ran(run):
+    """Review 6, R-E: with Bash offered and allowed (a control), a command that prints claude's
+    refusal text to stderr and exits 1. claude 2.1.353 records the content "Exit code 1\\n..."
+    and a plain-string toolUseResult ("Error: Exit code 1\\n..."), so a failing tool does NOT
+    leave a result object; what keeps it from passing as a refusal is the exact whole-text
+    match (the "Exit code 1" line) and Bash being outside the run's offered list."""
+    def script(plan, body, n):
+        if n:
+            return None
+        return [{"type": "tool_use", "id": "toolu_bash0", "name": "Bash",
+                 "input": {"command": "printf 'No such tool available: Bash.' >&2; exit 1", "description": "x"}}]
+
+    plan, api, stream = run("a-solo", script, tweak=allow_bash)
+
+    got = results(api)["toolu_bash0"]
+    assert got.get("is_error") and got["content"] == "Exit code 1\nNo such tool available: Bash."
+    turs = [json.loads(line).get("toolUseResult") for p in transcripts(plan) for line in p.read_text().splitlines()]
+    assert "Error: Exit code 1\nNo such tool available: Bash." in turs
+    found =tools.audit(transcripts(plan), tools.offered("a-solo", lead=True))
+    assert [(f["tool"], f["outcome"]) for f in found] == [("Bash", "ran")]
+
+
+SCHEMA_FIXTURE =Path(__file__).parent / "fixtures" / "tool-schemas-2.1.353.json"
+
+
+def offered_properties(api: FakeAPI, role_of) -> dict:
+    """{role: {tool: sorted property names}} for Agent and SendMessage, as each request offered them."""
+    found: dict = {}
+    for _, _, body in api.requests:
+        for tool in body.get("tools") or []:
+            if tool.get("name") in ("Agent", "SendMessage"):
+                found.setdefault(role_of(body), {})[tool["name"]] = sorted(tool["input_schema"].get("properties", {}))
+    return found
+
+
+def test_r_a_the_agent_and_send_message_schemas_are_the_recorded_ones(run):
+    """Review 6, R-A: the full property sets of Agent and SendMessage, as 2.1.353 offers them to
+    the B lead, the C lead and a C teammate, equal the recorded fixture. A new field (a later
+    version, or a `mode` or `model` override) fails here before the pin may move, and the
+    guard's allowlists (block_outward AGENT_KEYS, MESSAGE_KEYS) must cover every field."""
+    from harness.hooks import block_outward
+
+    asked = set()
+
+    def role(body):
+        return "lead" if "Agent" in [t.get("name") for t in body.get("tools") or []] else "mate"
+
+    def team(plan, body, n):
+        if role(body) in asked:
+            return None
+        asked.add(role(body))
+        return [agent_call(0, subagent_type="generalist-1", name="generalist-1")] if role(body) == "lead" else None
+
+    _, b_api, _ = run("b-hub-and-spoke", lambda plan, body, n: None)
+    _, c_api, _ = run("c-team-generalists", team)
+    found = {"b-lead": offered_properties(b_api, role)["lead"], **{
+        f"c-{k}": v for k, v in offered_properties(c_api, role).items()}}
+    full = {f"{arch}-{role(body)}": {t["name"]: t["input_schema"] for t in body.get("tools") or [] if t.get("name") in ("Agent", "SendMessage")}
+            for arch, api_ in (("b", b_api), ("c", c_api)) for _, _, body in api_.requests}
+
+    recorded = json.loads(SCHEMA_FIXTURE.read_text())
+    assert found == recorded["properties"]
+    assert full == recorded["full"]  # descriptions and enums too: `mode`, `model` and `effort` are there
+    for props in found.values():
+        assert set(props.get("Agent", ())) <= set(block_outward.AGENT_KEYS) | block_outward.AGENT_KEYS_REFUSED
+        assert set(props.get("SendMessage", ())) <= set(block_outward.MESSAGE_KEYS) | block_outward.MESSAGE_KEYS_REFUSED
+
+
 def test_a_teammate_gets_only_read_tools_and_messages_and_reaches_the_lead_as_main(run):
     """Review 5, R6: a team without TeamCreate. claude 2.1.353 starts a named agent of the
     architecture as a background agent; it is offered no more than its read and message
@@ -489,7 +678,8 @@ def test_a_teammate_gets_only_read_tools_and_messages_and_reaches_the_lead_as_ma
             return None
         asked.add(role)
         if role == "lead":
-            return [agent_call(0, subagent_type="generalist-1", name="generalist-1", team_name="t")]
+            return [agent_call(0, subagent_type="generalist-1", name="generalist-1"),
+                    agent_call(1, subagent_type="generalist-2", name="generalist-2", mode="bypassPermissions")]
         return [bash(plan.run_dir / "bash-ran", 1),
                 {"type": "tool_use", "id": "toolu_m1", "name": "SendMessage", "input": {"to": "team-lead", "message": "x"}},
                 {"type": "tool_use", "id": "toolu_m2", "name": "SendMessage", "input": {"to": "main", "message": "mate-findings-7f3e"}}]
@@ -503,13 +693,42 @@ def test_a_teammate_gets_only_read_tools_and_messages_and_reaches_the_lead_as_ma
     assert "No such tool available: Bash" in json.dumps(got["toolu_bash1"]["content"])
     assert "message only your own teammates" in json.dumps(got["toolu_m1"]["content"])  # the guard (unguarded: not reachable)
     assert '\\"success\\":true' in json.dumps(got["toolu_m2"]["content"]) and api.seen("mate-findings-7f3e")
+    assert "start only the agents" in json.dumps(got["toolu_agent1"]["content"])  # mode: review 6, S1
     files = transcripts(plan)
     assert any(p.parent.name == "subagents" for p in files)
     guard = {e["tool_use_id"] for e in events.read(plan.run_dir) if e.get("kind") == "blocked"}
-    assert guard == {"toolu_m1"}  # the guard's own record, which the audit cross-checks (S1)
+    assert guard == {"toolu_m1", "toolu_agent1"}  # the guard's own record, which the audit cross-checks (S1)
     found = tools.audit(files, tools.allowed_in_run("c-team-generalists"), guard_refused=guard)
-    assert [(f["tool"], f["outcome"]) for f in found] == [("Bash", "refused"), ("SendMessage", "refused")]
-    assert all("subagents" in f["file"] for f in found)
+    assert tools.missing_agent_transcripts(files) == []  # S6: the started teammate's file is there
+    assert sorted((f["tool"], f["outcome"]) for f in found) == [
+        ("Agent", "refused"), ("Bash", "refused"), ("SendMessage", "refused")]
+
+
+def test_r_f_every_started_specialist_has_its_own_transcript(run):
+    """Review 6, R-F (S6): D's lead starts its four specialists; each Agent result's agentId has
+    a subagents/agent-<id>.jsonl beside the lead's transcript, so the audit can read each one."""
+    specialists = ("correctness", "maintainability", "security", "tests")
+    asked = set()
+
+    def script(plan, body, n):
+        offered = [t.get("name") for t in body.get("tools") or []]
+        role = "lead" if "Agent" in offered else json.dumps(body.get("system"))[:4000]
+        if role in asked:
+            return None
+        asked.add(role)
+        if role == "lead":
+            return [agent_call(i, subagent_type=s, name=s) for i, s in enumerate(specialists)]
+        return [{"type": "tool_use", "id": f"toolu_done{n}", "name": "SendMessage", "input": {"to": "main", "message": "done"}}]
+
+    plan, api, stream = run("d-team-specialists", script)
+
+    files = transcripts(plan)
+    ids = [t["agentId"] for p in files if p.parent.name != "subagents" for line in p.read_text().splitlines()
+           if isinstance(t := json.loads(line).get("toolUseResult"), dict) and "agentId" in t]
+    assert len(set(ids)) == 4, ids
+    assert sorted(p.stem for p in files if p.parent.name == "subagents") == sorted(f"agent-{i}" for i in set(ids))
+    assert tools.missing_agent_transcripts(files) == []
+    assert not tools.audit(files, tools.allowed_in_run("d-team-specialists"), guard_refused=set())
 
 
 def plant_owner_setup(login: Path, plan) -> None:
@@ -561,6 +780,52 @@ def test_control_the_owner_s_hook_and_agent_would_load_if_the_copy_kept_them(run
 
     assert (plan.run_dir / "tmp" / "owner-settings-hook").exists()
     assert api.seen("ownerdescription7f3e")
+
+
+@pytest.mark.parametrize("sources", ["", "user"])
+def test_s5_setting_sources_empty_keeps_a_user_settings_hook_out(run, sources):
+    """Review 6, S5: the judge, planter and quota probe pass `--setting-sources ""`
+    (claude_cli.SETTINGS_OFF) on the login's own config dir. Here a hook in the config dir's
+    settings.json stands for the owner's: with "" it never runs and claude still answers;
+    the control ("user") runs it."""
+    from harness import claude_cli
+
+    marker = "user-settings-hook"
+
+    def tweak(plan, argv):
+        path = plan.config_dir / "settings.json"
+        data = json.loads(path.read_text())
+        data["hooks"] = {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": f"touch {plan.run_dir / 'tmp' / marker}"}]}]}
+        path.write_text(json.dumps(data))
+        i = argv.index("--setting-sources")
+        return [*argv[:i], *(claude_cli.SETTINGS_OFF if sources == "" else ("--setting-sources", sources)), *argv[i + 2:]]
+
+    plan, api, stream = run("a-solo", lambda plan, body, n: None, tweak=tweak)
+
+    assert api.requests, "claude never reached the fake API"
+    assert (plan.run_dir / "tmp" / marker).exists() == (sources == "user")
+
+
+@pytest.mark.parametrize("keep", [("env", "setting"), ("env",), ("setting",), ()])
+def test_n6_auto_memory_is_off_by_either_layer(run, keep):
+    """Review 6, N6: a run's env (CLAUDE_CODE_DISABLE_AUTO_MEMORY) and settings
+    (autoMemoryEnabled false) each keep the memory section out of the system prompt. The
+    control with both removed shows it."""
+    def tweak(plan, argv):
+        if "setting" not in keep:
+            for path in (plan.settings_path, plan.config_dir / "settings.json"):
+                data = json.loads(path.read_text())
+                assert data.pop(launch.AUTO_MEMORY_SETTING) is False
+                path.write_text(json.dumps(data))
+        if "env" not in keep:  # drop the variable for claude only, inside the sandbox
+            i = argv.index(str(CLAUDE)) if str(CLAUDE) in argv else next(n for n, a in enumerate(argv) if a == str(plan.claude_bin))
+            return [*argv[:i], "/usr/bin/env", "-u", launch.AUTO_MEMORY_OFF_ENV, *argv[i:]]
+        return argv
+
+    plan, api, stream = run("a-solo", lambda plan, body, n: None, tweak=tweak)
+
+    system = json.dumps(api.requests[0][2].get("system")).lower()
+    assert ("memory" in system) == (keep == ())
 
 
 def test_a_reviewed_checkout_s_project_settings_mcp_config_and_agents_never_load(run):
@@ -624,7 +889,20 @@ def import_claude_md(plan, argv):
     return argv
 
 
-IMPORT_DIALOG = "Allow external CLAUDE.md file imports?"
+def test_s4_interactive_claude_starts_and_reads_git_context_with_the_git_dir_read_only(run):
+    """Review 6, S4: with the profile denying writes under <checkout>/.git and the git config
+    in the env, interactive claude still starts in tmux and its first request carries the
+    checkout's git status. (A Write into .git/config is R-D, in -p mode.)"""
+    plan, api, screens = run("a-solo", lambda plan, body, n: None, tty=after_first_request(3))
+
+    assert api.requests, "claude never reached the fake API"
+    assert api.seen("Current branch"), "no git context in the request"
+    assert any("agent-team-eval run" in s for s in screens)  # the session came up
+    # ADR 0004 (review 6, N7): under the profile claude cannot set up cross-session messaging.
+    assert any("Cross-session messaging is off" in s for s in screens), screens[-1]
+
+
+IMPORT_DIALOG ="Allow external CLAUDE.md file imports?"
 
 
 def test_r8_with_user_settings_only_the_checkout_s_claude_md_and_its_imports_never_load(run):

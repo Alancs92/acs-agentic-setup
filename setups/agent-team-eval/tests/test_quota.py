@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import stat
+import sys
 from pathlib import Path
 
 import pytest
 
-from harness import quota
-from harness.config import Login, Quota, load_config
+from harness import launch, quota
+from harness.config import VERIFIED_CLAUDE_VERSION, Login, Quota, load_config
 
 CAPS = Quota(weekly_night_cap=0.15, five_hour_cap=0.80)
 LOGIN = Login(name="personal", config_dir=Path("/nonexistent/personal"), classes=("public",),
@@ -104,7 +105,8 @@ def stub_claude(tmp_path, lines, *, exit_code=0):
     script = tmp_path / "claude"
     body = "\n".join(json.dumps(line) for line in lines)
     script.write_text(
-        "#!/usr/bin/env python3\nimport json, os, sys\n"
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        f"if sys.argv[1:] == ['--version']:\n    print('{VERIFIED_CLAUDE_VERSION} (Claude Code)'); sys.exit(0)\n"
         f"json.dump({{'argv': sys.argv[1:], 'config_dir': os.environ.get('CLAUDE_CONFIG_DIR'),"
         f" 'claudecode': os.environ.get('CLAUDECODE'), 'cwd': os.path.realpath(os.getcwd()),"
         f" 'token': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')}}, open({str(seen)!r}, 'w'))\n"
@@ -137,6 +139,22 @@ def test_the_probe_reads_both_windows_from_the_rate_limit_event(write_config, tm
     assert "--verbose" in call["argv"]
     assert call["config_dir"] == str(tmp_path / "cfg-personal")
     assert call["claudecode"] is None
+
+
+def test_the_probe_loads_no_owner_settings_and_checks_the_pin_first(write_config, tmp_path, monkeypatch):
+    """Review 6, S5."""
+    claude, seen = stub_claude(tmp_path, STREAM)
+    config = probe_config(write_config, tmp_path, claude)
+
+    quota.claude_probe(config)(config.logins["personal"])
+    argv = json.loads(seen.read_text())["argv"]
+    assert argv[argv.index("--setting-sources") + 1] == ""
+
+    seen.unlink()
+    monkeypatch.setattr(launch, "claude_version_problem", lambda c: "claude_bin reports 9.9.9")
+    with pytest.raises(quota.QuotaError, match="cannot run: claude_bin reports 9.9.9"):
+        quota.claude_probe(config)(config.logins["personal"])
+    assert not seen.exists()
 
 
 def test_the_probe_works_in_a_harness_only_folder_no_run_can_write(write_config, tmp_path):

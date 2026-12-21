@@ -128,13 +128,30 @@ GH_CONFIG_DIRS = "gh-config"
 """<data_dir>/gh-config/<run-id>: the empty gh config dir each run gets, so gh finds no login."""
 
 
+AUTO_MEMORY_OFF_ENV = "CLAUDE_CODE_DISABLE_AUTO_MEMORY"
+AUTO_MEMORY_SETTING = "autoMemoryEnabled"
+"""Auto memory is off in a run's env and in both settings files (review 6, N6): with either,
+claude 2.1.353 drops the memory section from the system prompt (tests/test_tool_limits.py),
+so the model is never invited to write there. The deny rule on the memory folder
+(tools.permissions) and the audit stay as the second layer."""
+
+
 def credential_env(gh_config_dir: Path) -> dict[str, str]:
     """What a run's session gets so git and gh hold no credentials: no global or system git
-    config (where a credential helper lives), no git password prompt, and an empty gh config."""
+    config (where a credential helper lives), no git password prompt, and an empty gh config.
+    And so Claude Code's own git calls in the checkout run no code (review 6, S4): no
+    fsmonitor, no hooks, no LFS smudge filter, set as command-line config that a repo's
+    .git/config cannot override."""
     return {
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_0": "core.fsmonitor",
+        "GIT_CONFIG_VALUE_0": "false",
+        "GIT_CONFIG_KEY_1": "core.hooksPath",
+        "GIT_CONFIG_VALUE_1": "/dev/null",
+        "GIT_LFS_SKIP_SMUDGE": "1",
         "GH_CONFIG_DIR": str(gh_config_dir),
     }
 
@@ -258,7 +275,7 @@ def build_plan(config: Config, login: Login, task: Task, architecture_dir: str |
     ).rstrip("\n")
     lead = tools.lead_tools(architecture)  # an architecture with no tool list is refused
     agents = tools.agent_definitions(architecture_dir)  # one that grants more than its tools is refused
-    tools.permissions(run_dir, config_copy / tools.REVIEW_SKILL, config_copy)  # a path no rule can name: refused now (N3)
+    tools.permissions(run_dir, config_copy / tools.REVIEW_SKILL, config_copy, checkout)  # a path no rule can name: refused now (N3)
     argv = [
         str(config.claude_bin),
         "--mcp-config",
@@ -286,6 +303,7 @@ def build_plan(config: Config, login: Login, task: Task, architecture_dir: str |
         env[SECURESTORAGE_ENV] = str(login.config_dir)
     env.update(credential_env(config.data_dir / GH_CONFIG_DIRS / run_id))
     env["DISABLE_AUTOUPDATER"] = "1"  # claude_bin is not the run's to replace; the sandbox denies it anyway
+    env[AUTO_MEMORY_OFF_ENV] = "1"  # review 6, N6: with autoMemoryEnabled false in the settings
     env["TMPDIR"] = str(run_dir / RUN_TMP)  # the run's own; the harness's $TMPDIR is not the run's to write
     env[CLAUDE_TMP_ENV] = env["TMPDIR"]
     if team:
@@ -407,10 +425,11 @@ def prepare_run(plan: LaunchPlan, *, env: Mapping[str, str] | None = None, now: 
     make_config_copy(plan.login_config_dir or plan.config_dir, plan.config_dir)
     permissions = run_permissions(plan)  # after the copy: the skill rule names the folder its link ends in
     run_settings["permissions"] = permissions
+    run_settings[AUTO_MEMORY_SETTING] = False
     plan.settings_path.write_text(json.dumps(run_settings, indent=2))
     if plan.login_config_dir is not None and plan.config_dir != plan.login_config_dir:  # never the real dir
         copy_settings = plan.config_dir / "settings.json"
-        write_json(copy_settings, {**read_json(copy_settings), "permissions": permissions})
+        write_json(copy_settings, {**read_json(copy_settings), "permissions": permissions, AUTO_MEMORY_SETTING: False})
     plan.snapshots_path.parent.mkdir(parents=True, exist_ok=True)
     sandbox.write_profile(plan.profile_path, sandbox.profile_text(sandbox_paths(plan)))
     (plan.run_dir / "launch.sh").write_text(launch_script(plan))
@@ -439,7 +458,7 @@ setting added later never reach a run. The harness's own hooks come from --setti
 
 def run_permissions(plan: LaunchPlan) -> dict:
     """The run's permission rules (harness/tools.py), in its --settings file and its copy's settings.json."""
-    return tools.permissions(plan.run_dir, plan.config_dir / tools.REVIEW_SKILL, plan.config_dir)
+    return tools.permissions(plan.run_dir, plan.config_dir / tools.REVIEW_SKILL, plan.config_dir, plan.checkout)
 
 
 def make_config_copy(login_dir: Path, copy: Path) -> None:

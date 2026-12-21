@@ -43,7 +43,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
-from harness.claude_cli import NoLoginError, ReplyError, harness_cwd, headless_env, pick_login, reply_text
+from harness.claude_cli import (
+    SETTINGS_OFF, NoLoginError, PinError, ReplyError, harness_cwd, headless_env, pick_login, pin_check, reply_text,
+)
 from harness.config import Config, Login, Repo
 from harness.launch import UNSET_ENV
 from harness.plant import GitRunner, PlantError, plant, run_git
@@ -206,17 +208,20 @@ def claude_planter(config: Config, *, timeout: int = 1200) -> Planter:
     standard input; the answer comes back as JSON (`--output-format json`, read by
     `claude_cli.reply_text`)."""
 
+    pinned = pin_check(config)
+
     def planter(request: PlantRequest) -> BugPlan:
         try:
             login = pick_login(config, request.data_class)
-        except NoLoginError as exc:
+            pinned()
+        except (NoLoginError, PinError) as exc:
             raise BuildError(f"the planter cannot run: {exc}") from None
         command = [
             str(config.claude_bin), "-p", PLANT_PROMPT,
             "--model", config.model, "--effort", config.effort,
             "--output-format", "json", "--tools", "",
             "--strict-mcp-config", "--mcp-config", EMPTY_MCP,
-            "--no-session-persistence",
+            "--no-session-persistence", *SETTINGS_OFF,
         ]
         with harness_cwd(config.data_dir, "planter-") as cwd:
             try:

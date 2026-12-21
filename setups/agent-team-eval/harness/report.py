@@ -167,7 +167,20 @@ def _run_row(run_dir: Path, judgement_file: Path, identity: dict) -> dict:
         "quota_five_hour": _delta(quota, "five_hour"),
         "quota_seven_day": _delta(quota, "seven_day"),
         "team_degenerate": architecture in TEAM_ARCHITECTURES and metrics.get("team_degenerate") is True,
+        "flags": _flags(judgement) if judged else [],
     }
+
+
+def _flags(judgement: dict) -> list[dict]:
+    """The judge's flags for the owner (judge.file_flags): shown, never scored. A finding's
+    file is run-written text, so each value is one short table-safe line."""
+    flags = judgement.get("flags")
+    keys = ("flag", "finding", "known_id", "file", "known_file")
+
+    def cell(value) -> str:
+        return " ".join(str(value).split()).replace("|", "\\|")[:200] if value is not None else "-"
+
+    return [{k: cell(f.get(k)) for k in keys} for f in flags if isinstance(f, dict)] if isinstance(flags, list) else []
 
 
 def _token_cost(tokens) -> float | None:
@@ -337,6 +350,15 @@ def _scorecard_md(card: dict) -> str:
     for s in card["spread"]:
         lines.append(f"| {s['task_id']} | {s['architecture']} | {', '.join(_num(x, 2) for x in s['scores'])} "
                      f"| {_num(s['spread'], 2)} |")
+    flagged = [(r["run_id"], f) for r in card["runs"] for f in r.get("flags") or []]
+    lines += ["", "## Flags for the owner", "",
+              "A `matched` verdict whose finding names another file than the known finding. The judge's verdict "
+              "and the score are kept as given; review these and record any change as a spot-check verdict.", ""]
+    if flagged:
+        lines += ["| Run | Finding | Known finding | Finding's file | Known file |", "|---|---|---|---|---|"]
+        lines += [f"| {run_id} | {f['finding']} | {f['known_id']} | {f['file']} | {f['known_file']} |" for run_id, f in flagged]
+    else:
+        lines.append("None.")
     picks = card["spot_checks"]["picked"]
     lines += ["", "## Spot-checks", "",
               f"Picked for the owner: {', '.join(picks) or 'none (no judged run)'}.",
@@ -384,6 +406,10 @@ def _summary(card: dict) -> str:
     if card["nights"]:
         lines.append("Quota per night (share of the weekly limit, all logins): "
                      + ", ".join(f"{n['night']} {_pct1(n['weekly_used_total'])}" for n in card["nights"]) + ".")
+    flagged = sum(len(r.get("flags") or []) for r in runs)
+    if flagged:
+        lines.append(f"Flags: {flagged} matched verdicts name another file than the known finding; the scores are "
+                     "unchanged, see the scorecard's flags for the owner.")
     picked, overridden = card["spot_checks"]["picked"], card["spot_checks"]["overridden"]
     lines.append(f"Spot-checks: {len(picked)} runs picked for the owner, {len(overridden)} owner verdicts applied.")
     return "\n".join(lines) + "\n"

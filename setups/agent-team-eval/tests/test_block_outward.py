@@ -372,11 +372,58 @@ def test_a_deny_records_the_call_s_tool_use_id_for_the_audit(guard):
     assert guard.blocked()[0]["tool_use_id"] == "toolu_42"
 
 
+def test_a_guard_whose_events_module_cannot_load_exits_2(tmp_path):
+    """Review 6, S2: an import that failed at the top exited 1, which claude lets through."""
+    import shutil
+    import subprocess
+    import sys
+
+    from harness.hooks import block_outward
+
+    lone = tmp_path / "hooks" / "block_outward.py"  # no events.py beside it
+    lone.parent.mkdir()
+    shutil.copy(block_outward.__file__, lone)
+    payload = json.dumps({"session_id": "s", "cwd": str(tmp_path), "tool_name": "Read", "tool_input": {"file_path": "x"}})
+    proc = subprocess.run([sys.executable, "-E", "-s", str(lone), "--run-dir", str(tmp_path)], input=payload,
+                          capture_output=True, text=True)
+
+    assert proc.returncode == 2, proc.stderr
+
+
+def test_the_guard_s_command_turns_any_other_exit_into_a_block(tmp_path):
+    from harness import settings
+
+    built = settings.build_settings(run_dir=tmp_path, allow=[], deny=[])
+    guard = built["hooks"]["PreToolUse"][0]["hooks"][0]
+    assert guard["command"].endswith(" || exit 2") and guard["timeout"] == settings.HOOK_TIMEOUT_SECONDS
+
+
 @pytest.mark.parametrize("tool", ["Agent", "Task"])
 def test_an_agent_of_the_architecture_may_be_started(guard, tool):
     assert guard.call(tool, {"description": "x", "prompt": "x", "subagent_type": "helper-1"}) is None
     assert guard.call(tool, {"description": "x", "prompt": "x", "subagent_type": "helper-2", "name": "helper-2",
-                             "team_name": "t", "run_in_background": False}) is None
+                             "team_name": "session-s-1", "run_in_background": False}) is None  # the run's own team
+
+
+@pytest.mark.parametrize("tool_input", [
+    {"subagent_type": "helper-1", "mode": "bypassPermissions"},  # a teammate's permission mode (review 6, S1)
+    {"subagent_type": "helper-1", "mode": "default"},
+    {"subagent_type": "helper-1", "model": "haiku"},  # another model for the helpers: not a fair comparison
+    {"subagent_type": "helper-1", "effort": "low"},
+    {"subagent_type": "helper-1", "isolation": "worktree"},
+    {"subagent_type": "helper-1", "cwd": "/"},  # a key 2.1.353 does not offer
+    {"subagent_type": "helper-1", "Isolation": "remote"},
+    {"subagent_type": "helper-1", "team_name": "t"},  # not the run's own team
+    {"subagent_type": "helper-1", "team_name": "session-other0"},
+    {"subagent_type": "helper-1", "name": "helper-2"},  # a name must be its own type (review 6, N5)
+    {"subagent_type": "helper-1", "run_in_background": "yes"},
+    {"subagent_type": "helper-1", "prompt": ["x"]},
+])
+def test_an_agent_call_with_any_key_outside_the_allowlist_is_refused(guard, tool_input):
+    """Review 6, S1: an allowlist of keys (block_outward.AGENT_KEYS); model, effort and mode are
+    offered by claude 2.1.353 and refused explicitly."""
+    assert guard.call("Agent", {"description": "x", "prompt": "x", **tool_input})
+    assert guard.blocked()[0]["rule"] == "agent-scope"
 
 
 @pytest.mark.parametrize("tool_input", [
@@ -409,6 +456,19 @@ def test_with_no_agents_configured_no_agent_may_be_started(guard, tmp_path):
 def test_a_message_to_the_run_s_own_teammates_goes_through(guard, to):
     assert guard.call("SendMessage", {"to": to, "message": "findings"}) is None
     assert guard.call("SendMessage", {"to": to, "message": {"type": "shutdown_request"}}) is None
+    assert guard.call("SendMessage", {"to": to, "message": "x", "summary": "y", "notify_when_idle": True}) is None
+    # the form claude 2.1.353 hands the hook (R-A): derived keys that agree with to and message
+    assert guard.call("SendMessage", {"to": to, "message": "x", "summary": "x", "type": "message", "recipient": to,
+                                      "recipient_kind": "name", "content": "x"}) is None
+
+
+@pytest.mark.parametrize("derived", [
+    {"recipient": "worker"}, {"recipient_kind": "session"}, {"recipient_kind": "main"}, {"content": "other"},
+    {"type": "broadcast"},
+])
+def test_a_derived_message_key_that_disagrees_with_to_or_message_is_refused(guard, derived):
+    assert guard.call("SendMessage", {"to": "helper-1", "message": "x", **derived})
+    assert guard.blocked()[0]["rule"] == "message-scope"
 
 
 def test_a_teammate_may_message_the_lead_as_main_but_the_lead_may_not_send_to_main(guard):
@@ -431,7 +491,14 @@ def test_a_teammate_may_message_the_lead_as_main_but_the_lead_may_not_send_to_ma
     {"to": "", "message": "x"},
     {"message": "x"},
     {"to": ["helper-1"], "message": "x"},
-    {"to": "helper-1", "message": "x", "notify_when_idle": True},
+    {"to": "helper-1", "message": "x", "cc": "worker"},  # any key outside the allowlist (review 6, S1)
+    {"to": "helper-1", "message": "x", "type": "broadcast"},
+    {"to": "helper-1", "message": "x", "recipient": "worker"},
+    {"to": "helper-1", "message": {"type": "plan_approval_response", "request_id": "r", "approve": True}},
+    {"to": "helper-1", "message": {"type": "shutdown_request", "extra": 1}},
+    {"to": "helper-1", "message": 3},
+    {"to": "helper-1", "message": "x", "summary": ["y"]},
+    {"to": "helper-1", "message": "x", "notify_when_idle": "yes"},
 ])
 def test_a_message_to_anyone_else_is_refused(guard, tool_input):
     assert guard.call("SendMessage", tool_input)

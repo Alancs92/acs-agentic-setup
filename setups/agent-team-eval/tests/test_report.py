@@ -113,6 +113,30 @@ def test_the_ranking_follows_pass_rate_then_interruptions_then_time_then_token_c
     assert card["ranking"][2]["mean_token_cost"] == 3000.0
 
 
+def test_a_judge_flag_shows_in_the_scorecard_and_the_summary_and_changes_no_score(config):
+    """Review 6, S5: a matched verdict on another file is flagged for the owner, not rescored."""
+    round_dir = make_round(config)
+    before = write_report(config, "round-1", out=lambda line: None)
+    before_md = (round_dir / "scorecard.md").read_text()
+    path = round_dir / "judgements" / "b2.json"
+    judgement = json.loads(path.read_text())
+    judgement["flags"] = [{"flag": "matched-file-differs", "finding": "F1", "judge_id": "R1", "known_id": "K1",
+                           "file": "src/x|y.py\nmore", "known_file": "src/auth.py"}]
+    path.write_text(json.dumps(judgement))
+
+    card = write_report(config, "round-1", out=lambda line: None)
+
+    b2 = next(r for r in card["runs"] if r["run_id"] == "b2")
+    assert b2["flags"] == [{"flag": "matched-file-differs", "finding": "F1", "known_id": "K1",
+                            "file": "src/x\\|y.py more", "known_file": "src/auth.py"}]
+    assert card["ranking"] == before["ranking"] and (b2["score"], b2["passed"]) == (0.4, False)
+    md = (round_dir / "scorecard.md").read_text()
+    assert "## Flags for the owner" in md and "| b2 | F1 | K1 | src/x\\|y.py more | src/auth.py |" in md
+    summary = (round_dir / "summary.md").read_text()
+    assert "Flags: 1 matched verdicts name another file" in summary and "src/x" not in summary
+    assert "## Flags for the owner" in before_md and "None." in before_md.split("## Flags for the owner")[1]
+
+
 def test_token_cost_is_weighted_like_price(config):
     make_round(config)
 

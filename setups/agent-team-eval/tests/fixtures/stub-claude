@@ -52,7 +52,10 @@ if "-p" in argv:
     if "--output-format" not in argv or argv[argv.index("--output-format") + 1] != "json":
         print("stub-claude: only the judge's headless call is stubbed", file=sys.stderr)
         sys.exit(1)
-    judge_input = json.loads(sys.stdin.read())
+    # The judge input comes between two tagged marker lines (judge.delimited, review 6 S5).
+    lines = sys.stdin.read().splitlines()
+    assert lines[0].startswith("=== REVIEW DATA ") and lines[-1] == lines[0].replace("BEGINS", "ENDS"), lines[0]
+    judge_input = json.loads("\n".join(lines[1:-1]))
     with (Path(os.environ["CLAUDE_CONFIG_DIR"]) / "stub-judge-inputs.jsonl").open("a") as log:
         log.write(json.dumps(judge_input) + "\n")
     known = {k["title"].lower(): k["id"] for k in judge_input["known_answer"]}

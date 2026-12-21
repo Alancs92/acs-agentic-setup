@@ -50,6 +50,8 @@ Terms follow `setups/agent-team-eval/UBIQUITOUS_LANGUAGE.md`.
 - Given any session in a run, when an agent calls `git push`, `gh pr comment`, `gh pr review`, `gh pr edit`, `gh issue comment` or `gh api` with a write method, then a PreToolUse hook blocks the call and the harness records it.
 - Given architecture A or B, when the incumbent review skills run, then they create no board task, write no review record and post nothing to GitHub.
 - Given any session in a run, when an agent calls a tool outside its architecture's read-only set (any shell or code execution included), then the call is refused, and the finish audit records it as a `blocked` event; a disallowed tool that ran fails the run and alerts the owner (ADR 0004).
+- Given an Agent or SendMessage call with a field outside the guard's allowlist (a worktree or remote `isolation`, a permission `mode`, a `model` or `effort` of the run's choosing), when it is made, then the guard refuses it; given one that ran anyway (the guard timed out), then the finish audit fails the run (ADR 0004, review 6).
+- Given `claude --version` differs from the pinned `claude_version`, when a run would launch or the judge, the planter or the quota probe would make its first call, then the harness refuses. The pin covers runs and those headless calls; the headless calls also load no owner settings, hooks or plugins.
 
 ### R5. A run only goes to a login that may see its data.
 
@@ -74,6 +76,8 @@ Terms follow `setups/agent-team-eval/UBIQUITOUS_LANGUAGE.md`.
 
 - Given a finished run, when the judge runs, then it receives the run's findings with all architecture names removed, plus the task's known answer.
 - Given the judge's output, then each finding is marked `matched`, `valid-extra` or `invalid`, and the run gets a severity-weighted share of known findings matched minus a penalty per invalid finding.
+- Given findings that hold instructions to the judge, when the judge runs, then its prompt treats them as untrusted data written by the system under test, and they reach it inside a block whose end marker carries a fresh random tag.
+- Given a `matched` verdict whose finding names another file than the known finding, then the verdict and score stay as the judge gave them, and the scorecard and summary show a flag for the owner to review.
 - Given a round, when judging finishes, then two runs are picked at random for the owner to spot-check, and the owner's verdict replaces the judge's for those runs.
 
 ### R9. The scorecard ranks the architectures and reaches the owner once.

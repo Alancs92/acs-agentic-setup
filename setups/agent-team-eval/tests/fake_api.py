@@ -15,6 +15,7 @@ class FakeAPI:
     def __init__(self, script=None):
         self.script = script or (lambda body, n: None)
         self.requests: list[tuple[str, list[str], dict]] = []
+        self.paths: list[tuple[str, str]] = []  # (method, path) of every request, any endpoint
         self.lock = threading.Lock()
         api = self
 
@@ -31,11 +32,13 @@ class FakeAPI:
                 self.wfile.write(data)
 
             def do_GET(self):
+                api.paths.append(("GET", self.path.split("?")[0]))
                 self._send(404, {"type": "error", "error": {"type": "not_found_error", "message": "fake"}})
 
             def do_POST(self):
                 length = int(self.headers.get("content-length") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}")
+                api.paths.append(("POST", self.path.split("?")[0]))
                 if not self.path.split("?")[0].endswith("/v1/messages"):
                     return self._send(200, {"input_tokens": 1} if "count_tokens" in self.path else {})
                 with api.lock:

@@ -157,7 +157,8 @@ def test_every_shipped_agent_definition_passes(arch):
 
 
 def transcript(path: Path, *pairs) -> Path:
-    """pairs: (tool name, tool result text or None for no result, is_error[, tool input])."""
+    """pairs: (tool name, tool result text or None for no result, is_error[, tool input[,
+    toolUseResult]])."""
     lines = []
     for n, pair in enumerate(pairs):
         name, result, is_error = pair[:3]
@@ -165,8 +166,11 @@ def transcript(path: Path, *pairs) -> Path:
         lines.append({"type": "assistant", "message": {"content": [
             {"type": "text", "text": "x"}, {"type": "tool_use", "id": f"toolu_{n}", "name": name, "input": tool_input}]}})
         if result is not None:
-            lines.append({"type": "user", "message": {"content": [
-                {"type": "tool_result", "tool_use_id": f"toolu_{n}", "is_error": is_error, "content": result}]}})
+            entry = {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": f"toolu_{n}", "is_error": is_error, "content": result}]}}
+            if len(pair) > 4:
+                entry["toolUseResult"] = pair[4]
+            lines.append(entry)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
     return path
@@ -295,6 +299,109 @@ def test_the_audit_never_copies_tool_input(tmp_path):
     found = tools.audit([file], ALLOWED)
 
     assert len(found) == 1 and "echo hi" not in json.dumps(found)
+
+
+LEAD_B = tools.offered("b-hub-and-spoke", lead=True)
+AGENTS_B = tools.offered("b-hub-and-spoke", lead=False)
+
+
+def test_offered_is_judged_per_transcript_from_the_harness_s_own_lists(tmp_path):
+    """Review 6, S3: a helper's Write is not offered (B's agents have Read, Grep, Glob only),
+    though the lead's is; the lead's transcript is judged by the lead's list."""
+    lead = transcript(tmp_path / "s" / "lead.jsonl", ("Write", "File created", False, {"file_path": "/x"}))
+    helper = transcript(tmp_path / "s" / "subagents" / "agent-1.jsonl", ("Write", "File created", False, {"file_path": "/x"}))
+
+    found = tools.audit([lead, helper], LEAD_B, agent_allowed=AGENTS_B)
+
+    assert [(f["tool"], f["outcome"], Path(f["file"]).name) for f in found] == [("Write", "ran", "agent-1.jsonl")]
+
+
+@pytest.mark.parametrize("text", [
+    "<tool_use_error>Error: No such tool available: Monitor</tool_use_error>",  # ends in rstrip's set (review 6, S3)
+    "<tool_use_error>Error: No such tool available: Monitor.</tool_use_error>",
+    "<tool_use_error>Error: No such tool available: Monitor. Monitor is disabled for this session, in subagents as well as here.</tool_use_error>",
+])
+def test_the_exact_not_offered_text_is_a_refusal_whatever_the_tool_name_ends_in(tmp_path, text):
+    file = transcript(tmp_path / "t.jsonl", ("Monitor", text, True, {}, text.removeprefix("<tool_use_error>").removesuffix("</tool_use_error>")))
+
+    assert [(f["tool"], f["outcome"]) for f in tools.audit([file], ALLOWED)] == [("Monitor", "refused")]
+
+
+@pytest.mark.parametrize("text", [
+    "<tool_use_error>Error: No such tool available: Bash.</tool_use_error> and more",
+    "<tool_use_error>Error: No such tool available: Bash. Bash is disabled for this session.\nExit code 1</tool_use_error>",
+    "No such tool available: Bash.\n",
+])
+def test_a_not_offered_text_with_anything_more_is_not_a_refusal(tmp_path, text):
+    file = transcript(tmp_path / "t.jsonl", ("Bash", text, True))
+
+    assert [f["outcome"] for f in tools.audit([file], ALLOWED)] == ["ran"]
+
+
+def test_a_not_offered_text_on_a_result_object_means_the_tool_ran(tmp_path):
+    """Review 6, S3: claude's refusal leaves a plain string as toolUseResult; a result object
+    means the tool ran, whatever its text says (a second check: R-E showed a failing Bash
+    leaves a string too, and the exact text match catches that one)."""
+    ran = {"stdout": "", "stderr": "No such tool available: Bash.", "interrupted": False}
+    file = transcript(tmp_path / "t.jsonl", ("Bash", "No such tool available: Bash.", True, {}, ran))
+
+    assert [f["outcome"] for f in tools.audit([file], ALLOWED)] == ["ran"]
+
+
+def test_the_lead_s_guard_refusal_carries_claude_s_hook_prefix(tmp_path):
+    """claude 2.1.353 shows a lead's guard deny as "PreToolUse:<tool> hook error: Blocked: ..."."""
+    text = "PreToolUse:Agent hook error: Blocked: start only the agents your instructions name"
+    file = transcript(tmp_path / "t.jsonl", ("Agent", text, True, {}), ("Agent", "PreToolUse:Read hook error: Blocked: x", True, {}))
+
+    found = tools.audit([file], ALLOWED, guard_refused={"toolu_0", "toolu_1"})
+
+    assert [(f["tool"], f["outcome"]) for f in found] == [("Agent", "refused")]  # another tool's prefix: no refusal
+
+
+def test_an_agent_or_message_call_the_guard_should_have_refused_but_that_ran_fails(tmp_path):
+    """Review 6, S2: the audit runs the guard's own Agent and SendMessage checks again. A call
+    they deny whose result is not an error went past a guard that timed out or crashed."""
+    check = tools.guard_check(["helper-1"])
+    lead = transcript(tmp_path / "s" / "lead.jsonl",
+                      ("Agent", "Async agent launched", False, {"description": "x", "prompt": "x", "subagent_type": "helper-1"}),
+                      ("Agent", "Async agent launched", False, {"description": "x", "prompt": "x", "subagent_type": "helper-1",
+                                                                "isolation": "remote"}),
+                      ("SendMessage", '{"success":true}', False, {"to": "worker", "message": "x"}),
+                      ("Agent", "Blocked: x", True, {"subagent_type": "general-purpose"}))
+    mate = transcript(tmp_path / "s" / "subagents" / "agent-1.jsonl",
+                      ("SendMessage", '{"success":true}', False, {"to": "main", "message": "x"}))
+
+    found = tools.audit([lead, mate], tools.allowed_in_run("c-team-generalists"), guard_check=check)
+
+    assert [(f["tool"], f["outcome"], f["tool_use_id"], f["detail"]) for f in found] == [
+        ("Agent", "ran", "toolu_1", "a call the guard should have refused"),
+        ("SendMessage", "ran", "toolu_2", "a call the guard should have refused")]  # main from a teammate: allowed
+
+
+def test_a_write_outside_the_result_files_with_no_result_counts_as_ran(tmp_path):
+    """Review 6, N1: a Write the kill cut off may have written."""
+    run_dir = tmp_path / "run"
+    file = transcript(tmp_path / "t.jsonl", ("Write", None, False, {"file_path": str(tmp_path / "x"), "content": "x"}),
+                      ("Write", None, False, {"file_path": str(run_dir / "review.md"), "content": "x"}))
+
+    found = tools.audit([file], ALLOWED, writable=tools.result_paths(run_dir))
+
+    assert [(f["tool"], f["outcome"], f["tool_use_id"]) for f in found] == [("Write", "ran", "toolu_0")]
+
+
+def test_every_agent_the_lead_started_needs_its_own_transcript(tmp_path):
+    """Review 6, S6: claude 2.1.353 records a started agent's id in the Agent result's
+    toolUseResult and writes its calls to subagents/agent-<id>.jsonl."""
+    launched = {"isAsync": True, "status": "async_launched", "agentId": "a7c17e1bb9cdb82ec"}
+    other = {"isAsync": True, "status": "async_launched", "agentId": "a0000000000000001"}
+    lead = transcript(tmp_path / "s" / "lead.jsonl", ("Agent", "Async agent launched", False, {}, launched),
+                      ("Agent", "Async agent launched", False, {}, other), ("Agent", "Blocked", True, {}, "Error: Blocked"))
+    mate = transcript(tmp_path / "s" / "subagents" / "agent-a7c17e1bb9cdb82ec.jsonl", ("Read", "1", False))
+
+    assert tools.missing_agent_transcripts([lead, mate]) == ["a0000000000000001"]
+    odd = {"agentId": "../x"}
+    file = transcript(tmp_path / "t" / "lead.jsonl", ("Agent", "ok", False, {}, odd))
+    assert tools.missing_agent_transcripts([file]) == ["<unlisted agent id>"]
 
 
 def test_the_deny_list_is_broad_as_a_second_layer():

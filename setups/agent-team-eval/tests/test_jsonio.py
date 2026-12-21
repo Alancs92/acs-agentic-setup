@@ -18,6 +18,22 @@ def test_a_missing_broken_or_non_object_file_reads_as_empty(tmp_path):
     assert read_json(tmp_path / "list.json") == {}
 
 
+def test_read_json_neither_follows_a_link_nor_waits_on_a_fifo(tmp_path):
+    """Review 6, N4: result.json, status.json and metrics.json are in the run dir, which the
+    run can write. A link there (to a file outside) or a FIFO reads as empty, at once."""
+    import os
+
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"score": 1}')
+    (tmp_path / "linked.json").symlink_to(outside)
+    os.mkfifo(tmp_path / "fifo.json")
+    (tmp_path / "plain.json").write_text('{"a": 1}')
+
+    assert read_json(tmp_path / "linked.json") == {}
+    assert read_json(tmp_path / "fifo.json") == {}  # would block forever if opened without O_NONBLOCK
+    assert read_json(tmp_path / "plain.json") == {"a": 1}
+
+
 def test_writes_make_the_folder_and_leave_no_temporary_file(tmp_path):
     target = tmp_path / "a" / "b" / "state.json"
 

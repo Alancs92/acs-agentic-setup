@@ -88,6 +88,7 @@ class RunTarget:
     run_dir: Path
     checkout: Path
     config_dir: Path
+    agents: tuple[str, ...] = ()  # the architecture's agent names: the audit's guard re-check
 
 
 class Session(Protocol):
@@ -347,8 +348,7 @@ def _finish(run, session: Session, status: str, *, started_at, ended_at, locator
             write_json_at(run_fd, "result.json", result)
         if screen is not None:
             write_bytes_at(run_fd, "pane.txt", screen.encode())
-        files = _copy_transcripts(run, locate_transcripts(run, locators), run_fd)
-        ran, incomplete = _audit_tools(run, files, run_fd, now=ended_at)
+        files, ran, incomplete = _audit_tools(run, locators, run_fd, now=ended_at)
         if incomplete:  # the audit cannot vouch for the run: it fails (review 5, S2)
             status = "failed"
             fields = {**fields, "audit_incomplete": True,
@@ -357,7 +357,7 @@ def _finish(run, session: Session, status: str, *, started_at, ended_at, locator
             status = "failed"
             ran = list(dict.fromkeys(tools.safe_tool(name) for name in ran))  # the model names tools (review 5, B2)
             fields = {**fields, "disallowed_tools": ran,
-                      "reason": f"a tool outside the run's set ran: {', '.join(ran)} (ADR 0004); check the transcripts"}
+                      "reason": f"a tool call outside the run's limits ran: {', '.join(ran)} (ADR 0004); check the transcripts"}
         _remove_project_folder(run)
         metrics = {
             "run_id": run.run_id,
@@ -507,17 +507,21 @@ def _mtime(path: Path, default: float) -> float:
         return default
 
 
-def _copy_transcripts(run, files: list[Path], run_fd: int) -> list[Path]:
+def _copy_transcripts(run, files: list[Path], run_fd: int, copies: list[Path] | None = None) -> list[Path]:
     """Copy each file under <run dir>/transcripts/, keeping its place under the run's project
-    dir. Written relative to the run dir's fd; returns the copies' paths (for reading)."""
+    dir. Written relative to the run dir's fd; returns the copies' paths (for reading), and
+    appends each to `copies` as it goes. A source that is a link or anything but a plain file
+    is never followed, and raises AuditError: a transcript left out is an audit left
+    incomplete (review 6, S6)."""
     slug_root = (Path(run.config_dir) / "projects" / project_slug(run.checkout)).resolve()
-    copies = []
+    copies = [] if copies is None else copies
     for source in files:
         try:
-            if not stat.S_ISREG(os.lstat(source).st_mode):
-                continue  # a link (or anything but a plain file) the run planted: never followed
-        except OSError:
-            continue
+            plain = stat.S_ISREG(os.lstat(source).st_mode)
+        except OSError as exc:
+            raise tools.AuditError(f"cannot copy transcript {source.name}: {type(exc).__name__}") from None
+        if not plain:
+            raise tools.AuditError(f"transcript {source.name} is not a plain file; it was not followed")
         resolved = source.resolve()
         if slug_root in resolved.parents:
             parts = resolved.relative_to(slug_root).parts
@@ -536,26 +540,37 @@ def _copy_transcripts(run, files: list[Path], run_fd: int) -> list[Path]:
     return copies
 
 
-def _audit_tools(run, files: list[Path], run_fd: int, *, now: float) -> tuple[list[str], str | None]:
-    """Record each tool call of the copied transcripts outside the run's set, refused, or a
-    write outside the result files, as a `blocked` event (harness/tools.py `audit`). Return
-    (the disallowed tools that ran, why the audit is incomplete or None). An architecture
-    with no tool list allows nothing, so every call counts.
+def _audit_tools(run, locators, run_fd: int, *, now: float) -> tuple[list[Path], list[str], str | None]:
+    """Copy the run's transcripts into the run dir, then record each tool call outside what
+    its transcript was offered, refused, a write outside the result files, or an Agent or
+    SendMessage call the guard should have refused, as a `blocked` event (harness/tools.py
+    `audit`). Return (the copies, the disallowed tools that ran, why the audit is incomplete
+    or None). An architecture with no tool list allows nothing, so every call counts.
 
-    It fails closed (review 5, S2): no lead transcript copied, a transcript it cannot read,
-    or any error while it writes its events makes the audit incomplete, and the run fails.
-    A "Blocked" result counts as refused only when the guard's own event names the call."""
+    It fails closed (review 5, S2; review 6, S6): an error while the transcripts are found or
+    copied, a source that is not a plain file, no lead transcript, an agent the lead started
+    with no transcript of its own, a transcript it cannot read, or any error while it writes
+    its events makes the audit incomplete, and the run fails. A "Blocked" result counts as
+    refused only when the guard's own event names the call."""
     try:
-        allowed = tools.allowed_in_run(run.architecture)
+        lead_allowed = tools.offered(run.architecture, lead=True)
+        agent_allowed = tools.offered(run.architecture, lead=False)
     except tools.ToolsError:
-        allowed = frozenset()
+        lead_allowed = agent_allowed = frozenset()
     ran: list[str] = []
+    files: list[Path] = []
     try:
+        _copy_transcripts(run, locate_transcripts(run, locators), run_fd, files)
         if not any(Path(f).parent.name != "subagents" for f in files):
             raise tools.AuditError("no lead transcript was copied")
+        missing = tools.missing_agent_transcripts(files)
+        if missing:
+            raise tools.AuditError(f"no transcript for {len(missing)} started agent(s)")
         guard = {e["tool_use_id"] for e in events.read_at(run_fd)
                  if e.get("kind") == "blocked" and e.get("source") != "audit" and isinstance(e.get("tool_use_id"), str)}
-        found = tools.audit(files, allowed, guard_refused=guard, writable=tools.result_paths(Path(run.run_dir)))
+        found = tools.audit(files, lead_allowed, agent_allowed=agent_allowed, guard_refused=guard,
+                            writable=tools.result_paths(Path(run.run_dir)),
+                            guard_check=tools.guard_check(getattr(run, "agents", ())))
         ran = sorted({f["tool"] for f in found if f["outcome"] == "ran"})
         run_dir = Path(run.run_dir)
         for finding in found:
@@ -567,9 +582,9 @@ def _audit_tools(run, files: list[Path], run_fd: int, *, now: float) -> tuple[li
                 "transcript": str(where.relative_to(run_dir)) if run_dir in where.parents else where.name,
             }, now=now)
     except Exception as exc:  # noqa: BLE001 - any failure here means the audit cannot vouch for the run
-        why = str(exc) if isinstance(exc, tools.AuditError) else f"{type(exc).__name__} while writing its events"
-        return ran, f"audit incomplete: {why}"
-    return ran, None
+        why = str(exc) if isinstance(exc, tools.AuditError) else f"{type(exc).__name__} while copying or auditing"
+        return files, ran, f"audit incomplete: {why}"
+    return files, ran, None
 
 
 def _remove_project_folder(run) -> None:

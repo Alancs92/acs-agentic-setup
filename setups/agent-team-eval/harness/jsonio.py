@@ -16,10 +16,17 @@ import tempfile
 import time
 from pathlib import Path
 
+from harness.hooks.events import open_plain
+
 
 def read_json(path: str | Path) -> dict:
+    """The JSON object in `path`, or {}. Opened with `open_plain`: a link or a FIFO (which a
+    run could leave in its run dir as result.json, status.json or metrics.json) reads as
+    empty, never followed or waited on (review 6, N4)."""
     try:
-        data = json.loads(Path(path).read_text())
+        fd = open_plain(path, os.O_RDONLY)
+        with os.fdopen(fd, "rb") as handle:
+            data = json.loads(handle.read().decode())
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
     return data if isinstance(data, dict) else {}

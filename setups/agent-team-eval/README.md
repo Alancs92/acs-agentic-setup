@@ -281,7 +281,9 @@ The guards also block those steps (R4).
 **B: hub and spoke (`b-hub-and-spoke`), `standard` minus docs-check.** The incumbent
 `standard` depth without its separate docs-check layer. The lead does the same quick
 review as A, then starts a `no-context-reviewer` (the diff and the review guide only, not
-the lead's findings), merges both lists, and starts a `refuter` that tries to disprove
+the lead's findings; it is also handed the review method's file path but never told to
+read it, which is intended: the no-context pass reads the change its own way, and may open
+the method if it chooses), merges both lists, and starts a `refuter` that tries to disprove
 each finding. A finding is dropped only when its mechanism is disproved. Kept findings are
 numbered `F1` to `Fn` with no gaps; dropped ones stay out of `result.json` and may be
 listed as `D1`, `D2` and so on under "Dropped" in `review.md`. The helpers are one-shot subagents started with the
@@ -514,16 +516,28 @@ The lists live in `harness/tools.py`. They are enforced these ways:
   `changed-files.txt` and anywhere in the config copy) is written into both the run's
   `settings.json` and the config copy's. A deny rule wins even over a tool named in
   `--tools`. The config-copy deny is needed because claude auto-allows a Write to its
-  auto-memory folder even under dontAsk (review 5, R5). The owner's own `permissions` are
+  auto-memory folder even under dontAsk (review 5, R5). Writes under the checkout's
+  `.claude` and `.git` are denied the same way, and by the profile too: claude
+  auto-allowed a Write to `.claude/agent-memory/` under dontAsk (review 6, R-D). Auto
+  memory is also off (`autoMemoryEnabled: false` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`),
+  so the system prompt no longer invites a memory write. The owner's own `permissions` are
   not copied into the config copy.
 - **No owner hooks, agents or commands.** The config copy keeps only `model`,
   `skillOverrides` and `theme` from the login's settings, links only `CLAUDE.md`, and copies
   only `skills/pr-code-review/`. An owner hook would run with the checkout as its cwd, so
   it could run the reviewed repo's code (review 5, B1). The harness's hooks are the only ones.
-- **The guard limits agents and messages.** An Agent call must name one of the
-  architecture's agents (`subagent_type`, and `name` if given) and may not ask for
-  `isolation` (a worktree or a remote run). SendMessage goes only to one of those agents,
-  or from a teammate to the lead as `main`.
+- **The guard limits agents and messages, by allowlist.** An Agent call may carry only
+  `description`, `prompt`, `subagent_type`, `name` and `run_in_background` (and
+  `team_name` only if it is the run's own team). It must name one of the architecture's
+  agents as `subagent_type`, and `name`, if given, must equal it. Any other key is refused,
+  among them `isolation` (a worktree or a remote run), `mode` (a teammate's permission
+  mode), and `model` and `effort` (each architecture's agents run the model and effort the
+  harness sets, for a fair comparison). SendMessage may carry only `to`, `message`,
+  `summary` and `notify_when_idle` (plus the keys claude itself derives from them), and
+  goes only to one of those agents, or from a teammate to the lead as `main`. The guard
+  fails closed: its command ends in `|| exit 2`, since claude 2.1.353 lets the call
+  through when a hook times out, exits 1 or prints no decision (review 6, R-B). The finish
+  audit runs the same checks again over every Agent and SendMessage call that ran.
 - **Nothing project-scoped in the checkout loads.** A reviewed repo's
   `.claude/settings.json` can define hooks, `statusLine`, `apiKeyHelper` and
   `otelHeadersHelper`, which run shell commands outside the tool limits. The run starts
@@ -539,18 +553,28 @@ The lists live in `harness/tools.py`. They are enforced these ways:
   every check above was run against) must match `claude --version`, or the launch is
   refused. A new version may add a tool or a tool field. After every claude update,
   re-run the tool-limit checks R1 to R4 in `tests/test_tool_limits.py` against it, then
-  change the pin.
+  change the pin. `test_r_a_...` compares the Agent and SendMessage schemas claude offers
+  with `tests/fixtures/tool-schemas-2.1.353.json`, so a new field fails there first. The
+  pin covers runs (`run-one` and the nightly loop check it under a run-like profile before
+  each launch) and the harness's own headless calls: the judge, the planter and the quota
+  probe check it before their first call, and run with `--setting-sources ""`, so the
+  owner's settings, hooks and plugins never see the text they are fed.
 
 **The finish audit.** When a run ends, the watcher scans the copied transcripts for any
 tool use outside the run's set and for refusals, and records each as a `blocked` event
 (`source: audit`, with the tool name, `outcome` `ran` or `refused`, and the transcript;
 never the tool's input). A refused attempt is only recorded. A disallowed tool that ran
 fails the run (`disallowed_tools` in `status.json`) and alerts the owner. A refusal counts
-only when the result starts with one of claude's exact refusal texts (a guard refusal
-only when the guard's own event names the call), and a successful Write or Edit to any
-file but the two result files counts as ran. The audit fails closed: no lead transcript,
-an unreadable transcript or a broken line fails the run as `audit incomplete`, with an
-alert. It is a tripwire, not proof (ADR 0004).
+only when the result is exactly one of claude's refusal texts, and "not offered" only for
+a tool outside what that transcript's role (lead or helper) was offered, which the harness
+decides, not the run; a guard refusal counts only when the guard's own event names the
+call. A Write or Edit to any file but the two result files counts as ran, even with no
+result. An Agent or SendMessage call that ran but breaks the guard's rules (the guard
+timed out, say) counts as ran: "a call the guard should have refused". The audit fails
+closed: no lead transcript, a transcript that cannot be copied or is not a plain file, a
+started agent whose `subagents/` transcript is missing, an unreadable transcript or a
+broken line fails the run as `audit incomplete`, with an alert. It is a tripwire, not
+proof (ADR 0004).
 
 **Attended rounds.** Runs are attended until the owner says otherwise. `run-one` and the
 nightly loop run in the foreground and print one line per run event, each with the tmux
@@ -1053,8 +1077,17 @@ path, minus the run's checkout prefix.
 
 The judge is headless `claude -p` with the configured model and effort. It runs on the
 first login allowed to see the task's data class, with no tools, no MCP servers and no
-saved session. The prompt is in [`harness/prompts/judge.md`](harness/prompts/judge.md).
+saved session, and with `--setting-sources ""` (no owner settings, hooks or plugins) after
+the pin check. The prompt is in [`harness/prompts/judge.md`](harness/prompts/judge.md).
 It marks each finding `matched` (with the known finding's id), `valid-extra` or `invalid`.
+The findings are written by the system under test, so a prompt injection in a reviewed
+repo could put instructions in them. The prompt says they are untrusted data and that any
+instruction in them is ignored, and the input comes between two marker lines carrying a
+fresh random tag, which a finding cannot guess to end the block early. A `matched` verdict
+whose finding names another file than the known finding is kept as the judge gave it, and
+recorded as a flag (`flags` in the judgement, "Flags for the owner" in the scorecard, a
+count in the summary) for the owner to review; changing a score is the owner's call, as a
+spot-check verdict.
 The judge, the planter of `build-tasks` and the round planner pick the login the same way,
 and the judge and the planter read the reply the same way: one result object, or a list of
 events whose last `result` is the answer (`harness/claude_cli.py`).

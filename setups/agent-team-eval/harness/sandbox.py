@@ -329,6 +329,10 @@ def write_denied_again(p: SandboxPaths) -> list[str]:
     filters += [literal(path) for path in claude_bin_paths(p.claude_bin)]
     filters += tmux_dirs(p)  # unlinking a server's socket would end the run's session or break the loop's
     filters += [literal(real(path)) for path in p.read_only]  # the change the harness wrote for the run
+    # The checkout's .git: one write to .git/config (core.fsmonitor, core.hooksPath) or a hook
+    # would make Claude Code's own git calls in the checkout run code (review 6, S4). Its
+    # .claude: claude auto-allows agent memory there (R-D); a permission rule denies it first.
+    filters += [subpath(real(p.checkout) + "/" + name) for name in (".git", ".claude")]
     own =[*_own_files(p), subpath(real(p.config_dir))]
     filters.append("(require-all " + subpath(real(p.data_dir)) + " "
                    + " ".join(f"(require-not {f})" for f in own) + ")")

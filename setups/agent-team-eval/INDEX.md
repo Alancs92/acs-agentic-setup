@@ -33,7 +33,7 @@ work content. `tests/test_docs.py` fails when a module or test file below has no
 | [`harness/config.py`](harness/config.py) | The config loader. Refuses a data directory or notes directory inside any worktree of this repo. |
 | [`harness/boundary.py`](harness/boundary.py) | Which data classes a login may see now, and the refusal that names the missing class. |
 | [`harness/jsonio.py`](harness/jsonio.py) | JSON and JSON-lines reads that never raise (and one strict read), atomic writes, and writes relative to a folder fd opened without following a link. |
-| [`harness/claude_cli.py`](harness/claude_cli.py) | Shared by the headless `claude -p` callers: `pick_login` (the first login allowed for a class) and `reply_text` (the answer in either JSON reply shape). |
+| [`harness/claude_cli.py`](harness/claude_cli.py) | Shared by the headless `claude -p` callers: `pick_login` (the first login allowed for a class), `reply_text` (the answer in either JSON reply shape), `SETTINGS_OFF` (no owner settings) and `pin_check` (the pinned version, before the first call). |
 | [`harness/tasks.py`](harness/tasks.py) | Tasks and task sets in the data dir; `approve` and `list-sets`. Only approved sets are runnable. |
 | [`harness/build_tasks.py`](harness/build_tasks.py) | `build-tasks`: 4 real tasks from past review records, 2 planted ones, saved as `pending-approval`. |
 | [`harness/plant.py`](harness/plant.py) | Plants a bug as one squashed commit on a local `eval/<task-id>` branch with no upstream. |
@@ -71,6 +71,7 @@ work content. `tests/test_docs.py` fails when a module or test file below has no
 | [`tests/fixture_repo.py`](tests/fixture_repo.py) | Synthetic work repositories with pull request refs, for the task-set tests. |
 | [`tests/round_fixture.py`](tests/round_fixture.py) | A synthetic round in a temp data dir: tasks, round state, finished runs, judgements. |
 | [`tests/hook_runner.py`](tests/hook_runner.py) | Runs a hook script the way Claude Code does, in process or as a real process. |
+| [`tests/fixtures/tool-schemas-2.1.353.json`](tests/fixtures/tool-schemas-2.1.353.json) | The Agent and SendMessage schemas claude 2.1.353 offers the B lead, the C lead and a C teammate (review 6, R-A); `test_tool_limits.py` compares against it. |
 | [`tests/fixtures/stub-claude`](tests/fixtures/stub-claude) | The stub `claude`: fires the hooks, writes transcripts and a result, shows the trust dialog, and plays the judge model. |
 | [`tests/test_config.py`](tests/test_config.py) | R3: the data and notes directory guard, `check-config`, every config default and refusal. |
 | [`tests/test_precommit.py`](tests/test_precommit.py) | R3: the pre-commit hook in a temporary repository. |

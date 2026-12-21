@@ -247,11 +247,13 @@ def test_the_run_settings_and_the_copy_s_settings_hold_only_the_harness_s_permis
 
     prepare_run(plan, env=world.git_env)
 
-    expected = tools.permissions(plan.run_dir, plan.config_dir / tools.REVIEW_SKILL, plan.config_dir)
+    expected = tools.permissions(plan.run_dir, plan.config_dir / tools.REVIEW_SKILL, plan.config_dir, plan.checkout)
     assert set(tools._rules("Edit", plan.config_dir, "/**")) <= set(expected["deny"])  # the config copy (R5)
+    for name in (".claude", ".git"):  # review 6, R-D and S4
+        assert set(tools._rules("Edit", plan.checkout / name, "/**")) <= set(expected["deny"])
     assert json.loads(plan.settings_path.read_text())["permissions"] == expected
     copied = json.loads((plan.config_dir / "settings.json").read_text())
-    assert copied == {"model": "x", "permissions": expected}  # the owner's allow rules pre-approve nothing
+    assert copied == {"model": "x", "permissions": expected, "autoMemoryEnabled": False}  # the owner's allow rules pre-approve nothing
     assert "permissions" not in launch.SETTINGS_KEPT
 
 
@@ -353,7 +355,10 @@ def test_the_session_starts_from_an_empty_environment_plus_an_allowlist(world, m
 
     assert set(plan.env) <= set(ENV_ALLOWLIST) | {"LC_ALL", "CLAUDE_CONFIG_DIR", "ATE_RUN_DIR", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
                                                   "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GH_CONFIG_DIR",
-                                                  "DISABLE_AUTOUPDATER", "CLAUDE_CODE_TMPDIR"}
+                                                  "DISABLE_AUTOUPDATER", "CLAUDE_CODE_TMPDIR", "GIT_CONFIG_COUNT",
+                                                  "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_KEY_1",
+                                                  "GIT_CONFIG_VALUE_1", "GIT_LFS_SKIP_SMUDGE",
+                                                  "CLAUDE_CODE_DISABLE_AUTO_MEMORY"}
     assert plan.env["LC_ALL"] == "C" and plan.env["LOGNAME"] == "someone"
     assert plan.env["TMPDIR"] == str(plan.run_dir / "tmp")  # the run's own, never the harness's
     assert not set(LEAKY) & set(plan.env)
@@ -367,6 +372,17 @@ def test_the_session_starts_from_an_empty_environment_plus_an_allowlist(world, m
 GH_TOKENS = {"GH_TOKEN": "gh-secret", "GITHUB_TOKEN": "github-secret", "GH_ENTERPRISE_TOKEN": "ghe-secret"}
 
 
+def test_auto_memory_is_off_in_the_run_s_env_and_settings(world):
+    """Review 6, N6: off in the env and in both settings files, so the system prompt never
+    invites a memory write (the deny rule stays as the second layer)."""
+    plan = world.plan("a-solo")
+    prepare_run(plan, env=world.git_env)
+
+    assert plan.env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+    assert json.loads(plan.settings_path.read_text())["autoMemoryEnabled"] is False
+    assert json.loads((plan.config_dir / "settings.json").read_text())["autoMemoryEnabled"] is False
+
+
 def test_the_run_environment_holds_no_git_or_gh_credentials(world, monkeypatch):
     for name, value in GH_TOKENS.items():
         monkeypatch.setenv(name, value)
@@ -377,6 +393,12 @@ def test_the_run_environment_holds_no_git_or_gh_credentials(world, monkeypatch):
     assert plan.env["GIT_TERMINAL_PROMPT"] == "0"
     assert plan.env["GH_CONFIG_DIR"] == str(plan.gh_config_dir)
     assert not set(GH_TOKENS) & set(plan.env)
+    # review 6, S4: Claude Code's own git in the checkout runs no fsmonitor, hook or LFS filter
+    assert plan.env["GIT_CONFIG_COUNT"] == "2"
+    assert {(plan.env["GIT_CONFIG_KEY_0"], plan.env["GIT_CONFIG_VALUE_0"]),
+            (plan.env["GIT_CONFIG_KEY_1"], plan.env["GIT_CONFIG_VALUE_1"])} == {
+        ("core.fsmonitor", "false"), ("core.hooksPath", "/dev/null")}
+    assert plan.env["GIT_LFS_SKIP_SMUDGE"] == "1"
     for secret in GH_TOKENS.values():
         assert secret not in launch_script(plan)
 
@@ -825,6 +847,19 @@ def test_run_one_refuses_a_task_from_a_set_that_is_not_approved(world, tmux, cap
     assert not (world.data / "runs" / "cli-3").exists()
 
 
+def test_run_one_refuses_a_claude_that_does_not_start_in_a_run_s_sandbox(world, tmux, monkeypatch, capsys):
+    """Review 6, N2: run-one makes the nightly loop's sandboxed start check, not only the version check."""
+    from harness import run_one
+    from harness.cli import main
+
+    asked = []
+    monkeypatch.setattr(run_one, "claude_start_problem", lambda cfg: asked.append(cfg) or "claude_bin does not start (a wrapper?)")
+
+    assert main(run_one_args(world, tmux, "--run-id", "cli-9")) == 2
+    assert asked and "does not start" in capsys.readouterr().err
+    assert not (world.data / "runs" / "cli-9").exists()
+
+
 def test_run_one_refuses_an_unknown_login(world, tmux, capsys):
     from harness.cli import main
 
@@ -930,7 +965,7 @@ def test_each_run_gets_a_throwaway_copy_of_the_login_s_config_dir(world):
     assert plan.env["CLAUDE_CONFIG_DIR"] == str(copy)
     assert oct(copy.stat().st_mode & 0o777) == "0o700"
     copied = json.loads((copy / "settings.json").read_text())
-    assert copied == {"model": "x", "permissions": launch.run_permissions(plan)} and not (copy / "settings.json").is_symlink()
+    assert copied == {"model": "x", "permissions": launch.run_permissions(plan), "autoMemoryEnabled": False} and not (copy / "settings.json").is_symlink()
     assert (copy / "CLAUDE.md").read_text() == "owner notes\n"  # prompt text only
     skill = copy / "skills" / "pr-code-review"  # the review method the briefs read: a copy, not a link
     assert (skill / "SKILL.md").read_text() == "method\n" and (skill / "references" / "guide.md").read_text() == "guide\n"
@@ -961,6 +996,7 @@ def test_the_copy_s_settings_drop_env_credential_helpers_and_the_owner_s_hooks(w
 
     copied = json.loads((plan.config_dir / name).read_text())
     copied.pop("permissions", None)  # the harness's own (ADR 0004)
+    copied.pop("autoMemoryEnabled", None)  # the harness's own (review 6, N6)
     assert copied == {"model": "x"}
     assert not (plan.config_dir / name).is_symlink()
 
@@ -979,8 +1015,9 @@ def test_the_copy_s_settings_keep_only_an_allowlist_of_keys(world):
     prepare_run(plan, env=world.git_env)
 
     copied = json.loads((plan.config_dir / "settings.json").read_text())
-    assert copied == {"model": "x",
-                      "permissions": tools.permissions(plan.run_dir, plan.config_dir / tools.REVIEW_SKILL, plan.config_dir)}
+    assert copied == {"model": "x", "autoMemoryEnabled": False,
+                      "permissions": tools.permissions(plan.run_dir, plan.config_dir / tools.REVIEW_SKILL, plan.config_dir,
+                                                       plan.checkout)}
     assert "hooks" not in launch.SETTINGS_KEPT
 
 

@@ -99,11 +99,18 @@ HARDENED_CONFIG = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false
 """The harness's own git on the reviewed checkout runs outside the sandbox, on files the
 reviewed repo controls, so the owner's global and system git config are left out: no smudge
 filter (git-lfs would read the repo's .lfsconfig), external diff, textconv, fsmonitor or
-hooks path of theirs runs (review 5, N6). The run itself gets the same variables."""
+hooks path of theirs runs (review 5, N6). The run's own session gets the same protections
+in its environment (launch.credential_env: GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM,
+GIT_TERMINAL_PROMPT, GIT_LFS_SKIP_SMUDGE, and fsmonitor and hooksPath through
+GIT_CONFIG_COUNT), and its profile denies writes to the checkout's .git (review 6, S4)."""
 
 
 def git_env(env: Mapping[str, str] | None) -> dict[str, str]:
-    return {**(os.environ if env is None else env), **HARDENED_ENV}
+    """The environment for the harness's git: the caller's, without any GIT_* variable (one
+    could add config, point at another repo, exec path or attribute source: review 6, N3),
+    plus HARDENED_ENV."""
+    base = os.environ if env is None else env
+    return {**{k: v for k, v in base.items() if not k.startswith("GIT_")}, **HARDENED_ENV}
 
 
 def _git(cwd: Path, env: Mapping[str, str] | None, *args: str) -> None:

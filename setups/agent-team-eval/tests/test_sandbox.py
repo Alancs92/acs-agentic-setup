@@ -886,6 +886,30 @@ def test_writes_land_only_in_the_allowed_paths(box, boxed):
         (Path("/private/tmp") / f"ate-test-{os.getpid()}.txt").unlink(missing_ok=True)
 
 
+def test_the_second_write_deny_names_the_checkout_s_git_dir(box):
+    """Review 6, S4: one write into .git/config (core.fsmonitor, core.hooksPath) would turn
+    Claude Code's own next git call in the checkout into code execution."""
+    deny = block(profile_text(box()), "(deny file-write*\n")
+
+    assert f'(subpath "{real(box.checkout)}/.git")' in deny
+    assert f'(subpath "{real(box.checkout)}/.claude")' in deny  # agent memory (R-D)
+
+
+@darwin
+def test_the_run_cannot_write_the_checkout_s_git_or_claude_dir(box, boxed):
+    git = box.checkout / ".git"
+    (git / "hooks").mkdir(parents=True, exist_ok=True)
+    (git / "config").write_text("[core]\n")
+    for path in (git / "config", git / "hooks" / "pre-commit", git / "info" / "attributes", git / "index.lock",
+                 box.checkout / ".claude" / "agent-memory" / "x" / "MEMORY.md"):
+        before = path.read_text() if path.exists() else None
+        result = run_boxed(boxed, "/bin/sh", "-c", 'mkdir -p "$(dirname "$1")"; echo forged > "$1"', "sh", str(path))
+        assert result.returncode != 0, path
+        assert (path.read_text() if path.exists() else None) == before, path
+    result = run_boxed(boxed, "/bin/sh", "-c", 'echo x > "$1"', "sh", str(box.checkout / "b.txt"))
+    assert result.returncode == 0  # the rest of the checkout stays writable
+
+
 def _osxkeychain_helper() -> Path | None:
     try:
         exec_path = subprocess.run(["git", "--exec-path"], capture_output=True, text=True, timeout=10).stdout.strip()

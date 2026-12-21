@@ -35,7 +35,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
 
-from harness.claude_cli import harness_cwd, headless_env
+from harness.claude_cli import SETTINGS_OFF, PinError, harness_cwd, headless_env, pin_check
 from harness.config import Config, Login, Quota
 from harness.jsonio import parse_jsonl
 from harness.launch import UNSET_ENV
@@ -80,12 +80,18 @@ def claude_probe(config: Config, *, timeout: float = 120) -> Probe:
     """The default probe: `claude -p ok --model haiku --output-format stream-json --verbose`
     on the login's CLAUDE_CONFIG_DIR, with no tools, no MCP servers and no saved session."""
 
+    pinned = pin_check(config)
+
     def probe(login: Login) -> Reading:
+        try:
+            pinned()
+        except PinError as exc:
+            raise QuotaError(f"the quota probe cannot run: {exc}") from None
         command = [
             str(config.claude_bin), "-p", PROBE_PROMPT, "--model", PROBE_MODEL,
             "--output-format", "stream-json", "--verbose",
             "--tools", "", "--strict-mcp-config", "--mcp-config", EMPTY_MCP,
-            "--no-session-persistence",
+            "--no-session-persistence", *SETTINGS_OFF,
         ]
         env = headless_env(login, UNSET_ENV)
         with harness_cwd(config.data_dir, "quota-") as cwd:
