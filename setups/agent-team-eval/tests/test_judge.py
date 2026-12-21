@@ -308,6 +308,16 @@ def test_a_matched_verdict_on_another_file_is_flagged_and_its_score_is_unchanged
     assert judge_run(same, make_task(), StubModel(by_title), seed=7)["flags"] == []
 
 
+@pytest.mark.parametrize("file, flagged", [
+    ("src/auth.py:10", False), ("SRC/Auth.py", False), ("./src/auth.py:10:3", False),  # review 7, N3
+    ("src/auth.pyc", True), ("src/other.py:10", True),
+])
+def test_the_file_flag_ignores_case_and_a_line_suffix(tmp_path, file, flagged):
+    run_dir = write_run(tmp_path, "r-1", architecture="c-team-generalists", findings=[finding("F1", "Token check skipped", file=file)])
+
+    assert bool(judge_run(run_dir, make_task(), StubModel(by_title), seed=7)["flags"]) is flagged
+
+
 def test_malformed_output_is_asked_for_once_more(tmp_path):
     run_dir = write_run(tmp_path, "r-1", findings=TWO)
     model = StubModel("I think they are fine.", GOOD)

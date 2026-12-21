@@ -81,8 +81,20 @@ login's `token_file` to it, then do the login check: one `run-one` smoke test (s
 [One run](#one-run)) that reaches `done`. Watch that smoke run attended and confirm that
 the finish audit shows no disallowed tool use: no `alert` line, no `disallowed_tools` in
 its `status.json`, and no `blocked` event with `outcome: ran` in its `events.jsonl` (the
-audit checks the transcripts automatically). The tool limits have been tested only with
-the real `claude` binary against a fake API, not with a real model call.
+audit checks the transcripts automatically). Then, on the same `token_file` login, make one
+judge call and one quota probe. Both run with `--setting-sources ""` (no owner settings), so
+this shows that the headless calls still log in with the token against the real API (do the
+same for a Keychain login, if you use one):
+
+```bash
+cd setups/agent-team-eval
+uv run python -c 'from harness.config import load_config; from harness.judge import claude_judge, JudgeRequest; c = load_config(); print(claude_judge(c)(JudgeRequest(prompt="Reply with the JSON object {\"verdicts\": []} only.", payload="{}", data_class="public"))[:200])'
+uv run python -c 'from harness.config import load_config; from harness import quota; c = load_config(); print(quota.claude_probe(c)(c.logins["<login>"]))'
+```
+
+The first prints the judge's answer, and the second a `Reading` with both windows; either
+one raising an error means that login's headless calls do not work. The tool limits have
+been tested only with the real `claude` binary against a fake API, not with a real model call.
 
 ```bash
 cd setups/agent-team-eval
@@ -534,10 +546,13 @@ The lists live in `harness/tools.py`. They are enforced these ways:
   mode), and `model` and `effort` (each architecture's agents run the model and effort the
   harness sets, for a fair comparison). SendMessage may carry only `to`, `message`,
   `summary` and `notify_when_idle` (plus the keys claude itself derives from them), and
-  goes only to one of those agents, or from a teammate to the lead as `main`. The guard
-  fails closed: its command ends in `|| exit 2`, since claude 2.1.353 lets the call
-  through when a hook times out, exits 1 or prints no decision (review 6, R-B). The finish
-  audit runs the same checks again over every Agent and SendMessage call that ran.
+  goes only to one of those agents, or from a teammate to the lead as `main`; a
+  `shutdown_request` only from the lead to a teammate. The guard fails closed: its command
+  ends in `|| exit 2`, since claude 2.1.353 lets the call through when a hook exits 1 or
+  prints no decision (review 6, R-B). A hook that times out still lets the call through,
+  and nothing stops what it then does: the finish audit detects it afterwards, by running
+  the same checks again over every Agent and SendMessage call that is not an exact
+  refusal, errored or not (review 7, S1).
 - **Nothing project-scoped in the checkout loads.** A reviewed repo's
   `.claude/settings.json` can define hooks, `statusLine`, `apiKeyHelper` and
   `otelHeadersHelper`, which run shell commands outside the tool limits. The run starts
@@ -569,8 +584,11 @@ only when the result is exactly one of claude's refusal texts, and "not offered"
 a tool outside what that transcript's role (lead or helper) was offered, which the harness
 decides, not the run; a guard refusal counts only when the guard's own event names the
 call. A Write or Edit to any file but the two result files counts as ran, even with no
-result. An Agent or SendMessage call that ran but breaks the guard's rules (the guard
-timed out, say) counts as ran: "a call the guard should have refused". The audit fails
+result. An Agent or SendMessage call that is not an exact refusal (it succeeded, errored
+or has no result) but breaks the guard's rules (the guard timed out, say) counts as ran: "a
+call the guard should have refused". claude's own input-validation error counts as refused,
+and keys outside the recorded schema, which claude drops before the hook, are dropped for
+this check too (`tools.ACCEPTED_KEYS`; refresh it and the schema fixture with the pin). The audit fails
 closed: no lead transcript, a transcript that cannot be copied or is not a plain file, a
 started agent whose `subagents/` transcript is missing, an unreadable transcript or a
 broken line fails the run as `audit incomplete`, with an alert. It is a tripwire, not

@@ -495,7 +495,8 @@ def _plain_path(path) -> str | None:
     text = path.strip()
     while text.startswith("./"):
         text = text[2:]
-    return text
+    # review 7, N3: `path:line` or `path:line:col` names the same file, in any case
+    return re.sub(r"(?::\d+){1,2}$", "", text).casefold()
 
 
 def parse_verdicts(text: str, judge_input: JudgeInput) -> list[Verdict]:

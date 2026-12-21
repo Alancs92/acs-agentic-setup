@@ -462,6 +462,29 @@ def test_a_message_to_the_run_s_own_teammates_goes_through(guard, to):
                                       "recipient_kind": "name", "content": "x"}) is None
 
 
+def test_the_lead_s_shutdown_request_in_the_form_claude_hands_the_hook_goes_through(guard):
+    """Review 7, R-H: claude 2.1.353 derives `content` from a shutdown_request's `reason`, and
+    leaves it out when there is no reason. The C and D briefs end the team this way."""
+    derived = {"type": "shutdown_request", "recipient": "helper-1", "recipient_kind": "name"}
+    request = {"type": "shutdown_request", "reason": "done"}
+    assert guard.call("SendMessage", {"to": "helper-1", "message": request, **derived, "content": "done"}) is None
+    assert guard.call("SendMessage", {"to": "helper-1", "message": {"type": "shutdown_request"}, **derived}) is None
+    assert guard.blocked() == []
+
+
+@pytest.mark.parametrize("tool_input, extra", [
+    ({"to": "helper-1", "message": {"type": "shutdown_request", "reason": "done"}, "content": "other"}, None),
+    ({"to": "helper-1", "message": {"type": "shutdown_request"}, "content": "x"}, None),
+    ({"to": "helper-1", "message": {"type": "shutdown_request", "reason": ["done"]}}, None),
+    ({"to": "helper-2", "message": {"type": "shutdown_request", "reason": "done"}},  # only the lead ends the team
+     {"agent_type": "helper-1"}),
+    ({"to": "main", "message": {"type": "shutdown_request"}}, {"agent_type": "helper-1"}),
+])
+def test_a_shutdown_request_in_any_other_form_or_from_a_teammate_is_refused(guard, tool_input, extra):
+    assert guard.call("SendMessage", tool_input, extra=extra)
+    assert guard.blocked()[0]["rule"] == "message-scope"
+
+
 @pytest.mark.parametrize("derived", [
     {"recipient": "worker"}, {"recipient_kind": "session"}, {"recipient_kind": "main"}, {"content": "other"},
     {"type": "broadcast"},

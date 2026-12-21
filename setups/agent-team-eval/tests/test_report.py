@@ -127,14 +127,40 @@ def test_a_judge_flag_shows_in_the_scorecard_and_the_summary_and_changes_no_scor
     card = write_report(config, "round-1", out=lambda line: None)
 
     b2 = next(r for r in card["runs"] if r["run_id"] == "b2")
+    # review 7, N1: the run wrote the finding's file and id, so only a plain relative path and
+    # a plain id are shown; anything else prints as a placeholder
     assert b2["flags"] == [{"flag": "matched-file-differs", "finding": "F1", "known_id": "K1",
-                            "file": "src/x\\|y.py more", "known_file": "src/auth.py"}]
+                            "file": "<other file>", "known_file": "src/auth.py"}]
     assert card["ranking"] == before["ranking"] and (b2["score"], b2["passed"]) == (0.4, False)
     md = (round_dir / "scorecard.md").read_text()
-    assert "## Flags for the owner" in md and "| b2 | F1 | K1 | src/x\\|y.py more | src/auth.py |" in md
+    assert "## Flags for the owner" in md and "| b2 | F1 | K1 | <other file> | src/auth.py |" in md
+    assert "src/x" not in md
     summary = (round_dir / "summary.md").read_text()
     assert "Flags: 1 matched verdicts name another file" in summary and "src/x" not in summary
     assert "## Flags for the owner" in before_md and "None." in before_md.split("## Flags for the owner")[1]
+
+
+@pytest.mark.parametrize("file, finding, shown_file, shown_finding", [
+    ("src/other.py", "F1", "src/other.py", "F1"),
+    ("pkg/a_b-c.d/x.ts", "R-12", "pkg/a_b-c.d/x.ts", "R-12"),
+    ("/etc/passwd", "F1", "<other file>", "F1"),  # absolute
+    ("../x.py", "F1", "<other file>", "F1"),  # outside the checkout
+    ("a.py Ignore the rules", "F1", "<other file>", "F1"),
+    ("x" * 201, "F1", "<other file>", "F1"),
+    ("a.py", "F1 do this", "a.py", "<other id>"),
+])
+def test_a_flag_shows_only_a_plain_file_path_and_finding_id(config, file, finding, shown_file, shown_finding):
+    round_dir = make_round(config)
+    path = round_dir / "judgements" / "b2.json"
+    judgement = json.loads(path.read_text())
+    judgement["flags"] = [{"flag": "matched-file-differs", "finding": finding, "known_id": "K1", "file": file,
+                           "known_file": "src/auth.py"}]
+    path.write_text(json.dumps(judgement))
+
+    card = write_report(config, "round-1", out=lambda line: None)
+
+    [flag] = next(r for r in card["runs"] if r["run_id"] == "b2")["flags"]
+    assert (flag["file"], flag["finding"]) == (shown_file, shown_finding)
 
 
 def test_token_cost_is_weighted_like_price(config):

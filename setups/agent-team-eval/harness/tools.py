@@ -256,6 +256,8 @@ def refusal(text: str, name: str, *, offered: bool, guard: bool, result_object: 
         return "not-offered"
     if not offered:
         return None
+    if not result_object and _INVALID_INPUT(name).fullmatch(text):
+        return "invalid-input"  # claude rejected the input before any hook ran (review 7, S1)
     if head.startswith(f"Permission to use {name} has been denied"):
         return "permission"
     if head.startswith(PATH_DENIED):
@@ -269,6 +271,25 @@ def _NOT_OFFERED(name: str) -> re.Pattern:
     n = re.escape(name)
     return re.compile(rf"No such tool available: {n}(?:\.(?: {n} is disabled for this session"
                       rf"(?:, in subagents as well as here)?\.)?)?")
+
+
+def _INVALID_INPUT(name: str) -> re.Pattern:
+    """claude 2.1.353's own input-validation error, as the whole result text (recorded in
+    tests/test_tool_limits.py): no hook runs and nothing is done."""
+    return re.compile(rf"<tool_use_error>InputValidationError: {re.escape(name)} failed due to the following "
+                      rf"issues?:\n.+</tool_use_error>", re.S)
+
+
+ACCEPTED_KEYS: dict[str, frozenset[str]] = {
+    "Agent": frozenset({"description", "prompt", "subagent_type", "name", "run_in_background", "team_name",
+                        "isolation", "model", "effort", "mode"}),
+    "SendMessage": frozenset({"to", "message", "summary", "notify_when_idle"}),
+}
+ACCEPTED_KEYS["Task"] = ACCEPTED_KEYS["Agent"]
+"""Every input key claude 2.1.353 offers for Agent and SendMessage, to any role: the union of
+tests/fixtures/tool-schemas-2.1.353.json, which R-A keeps equal to this. claude drops any other
+key before the hook runs (an Agent call with `cwd` launched, and the guard saw no `cwd`:
+review 7), so the audit's re-check drops them too. Refresh both with the pin."""
 
 
 def offered(architecture: str, *, lead: bool) -> frozenset[str]:
@@ -292,8 +313,10 @@ def guard_check(agents: Iterable[str]):
     agents = list(agents)
 
     def check(name: str, tool_input: object, teammate: bool, session_id: object) -> str | None:
-        if name not in ("Agent", "Task", "SendMessage"):
+        if name not in ACCEPTED_KEYS:
             return None
+        if isinstance(tool_input, dict):  # as claude does before the hook: keys outside its schema dropped
+            tool_input = {k: v for k, v in tool_input.items() if k in ACCEPTED_KEYS[name]}
         payload = {"tool_name": name, "tool_input": tool_input, "session_id": session_id,
                    "cwd": "/", **({"agent_type": agents[0]} if teammate and agents else {})}
         verdict = block_outward.check(payload, allow=[], deny=[], home="/nonexistent", agents=agents)
@@ -361,8 +384,10 @@ def audit(files: Iterable[Path], allowed: Iterable[str], *, guard_refused: Itera
     `allowed` is what the lead's transcript was offered; `agent_allowed`, if given, what a
     `subagents/` transcript was (review 6, S3; else `allowed` for both). `guard_refused` are
     the tool_use_ids the guard's own events denied. `guard_check` (from `guard_check`) runs
-    the guard's Agent and SendMessage rules again: a call they deny that did not fail is
-    `ran` (review 6, S2). Raises AuditError for a transcript it cannot read or a line that
+    the guard's Agent and SendMessage rules again (on the input as claude handed it to the
+    hook, keys outside ACCEPTED_KEYS dropped): a call they deny that is not an exact refusal
+    is `ran`, errored or not (review 6, S2; review 7, S1). claude's own whole-text
+    input-validation error is a refusal (`invalid-input`): no hook ran and nothing was done. Raises AuditError for a transcript it cannot read or a line that
     is not JSON (review 5, S2), except an unterminated last line: the write a kill cut off.
     The tool's input is never copied."""
     lead_allowed, guard_refused = set(allowed), set(guard_refused)
@@ -415,8 +440,10 @@ def audit(files: Iterable[Path], allowed: Iterable[str], *, guard_refused: Itera
                 outcome = "ran"
             elif (writable is not None and name in WRITE_TOOLS and not is_error and _outside(tool_input, writable)):
                 outcome, detail = "ran", "a write outside the run's result files"  # it went through, or may have
-            elif guard_check is not None and not is_error and guard_check(name, tool_input, teammate, session_id):
-                outcome, detail = "ran", GUARD_REFUSED  # past a guard that timed out or crashed
+            elif guard_check is not None and guard_check(name, tool_input, teammate, session_id):
+                # Past a guard that timed out or crashed, errored or not (review 7, S1): the guard
+                # wrote no event for it, and the error is not one of the exact refusals above.
+                outcome, detail = "ran", GUARD_REFUSED
             else:
                 continue
             found.append({"tool": name, "outcome": outcome, "tool_use_id": call_id, "file": str(path), "detail": detail})

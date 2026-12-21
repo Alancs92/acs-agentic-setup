@@ -42,8 +42,10 @@ anything is logged; if logging fails, the import of `events` fails, or the guard
 fails, it exits 2, which blocks the call even when stdout is not read. Its command in the
 run's settings ends in `|| exit 2` (settings.GUARD_FAIL_CLOSED), so a Python that cannot
 start, or any other exit but 0, blocks too. claude 2.1.353 lets a call through when a hook
-exits 1, prints no decision, or times out (R-B); a timeout cannot be turned into a block, so
-the finish audit runs the Agent and SendMessage rules again (tools.guard_check).
+exits 1, prints no decision, or times out (R-B). A timeout cannot be turned into a block, and
+nothing stops what the call then does; the finish audit only detects it afterwards, by running
+the Agent and SendMessage rules again (tools.guard_check) over every such call that is not an
+exact refusal, errored or not (review 7, S1).
 
 This is a best-effort guard built on text matching, not a sandbox: a determined agent can
 get around it. Its job is to stop the usual ways a review run reaches outside its checkout.
@@ -234,7 +236,13 @@ def _message_problem(tool_input: dict, agents, agent_type) -> str | None:
     if not isinstance(to, str) or not (to in agents or (teammate and to == LEAD)):
         return f"to {_short(to)}"
     message = tool_input.get("message", "")
-    derived = {"recipient": to, "recipient_kind": "main" if to == LEAD else "name", "content": message,
+    shutdown_request = isinstance(message, dict) and message.get("type") == "shutdown_request"
+    if shutdown_request and (teammate or to == LEAD or not isinstance(message.get("reason", ""), str)):
+        return "shutdown_request only from the lead to a teammate"  # review 7, R-H
+    # claude 2.1.353 derives a shutdown_request's `content` from its `reason`, and leaves it
+    # out when there is none (R-H); for other messages it is the message itself.
+    content = message.get("reason") if shutdown_request else message
+    derived = {"recipient": to, "recipient_kind": "main" if to == LEAD else "name", "content": content,
                "type": message.get("type") if isinstance(message, dict) else "message"}
     for key, expected in derived.items():
         if key in tool_input and tool_input[key] != expected:

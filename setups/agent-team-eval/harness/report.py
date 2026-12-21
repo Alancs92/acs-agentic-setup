@@ -172,15 +172,27 @@ def _run_row(run_dir: Path, judgement_file: Path, identity: dict) -> dict:
 
 
 def _flags(judgement: dict) -> list[dict]:
-    """The judge's flags for the owner (judge.file_flags): shown, never scored. A finding's
-    file is run-written text, so each value is one short table-safe line."""
+    """The judge's flags for the owner (judge.file_flags): shown, never scored. The finding's
+    `file` and id are run-written (result.json), and the supervising session reads the
+    scorecard, so they show only as a plain relative path and a plain id; anything else is a
+    placeholder (review 7, N1). The rest is harness data, still made one table-safe line."""
     flags = judgement.get("flags")
-    keys = ("flag", "finding", "known_id", "file", "known_file")
+    keys = ("flag", "known_id", "known_file")
 
     def cell(value) -> str:
         return " ".join(str(value).split()).replace("|", "\\|")[:200] if value is not None else "-"
 
-    return [{k: cell(f.get(k)) for k in keys} for f in flags if isinstance(f, dict)] if isinstance(flags, list) else []
+    def plain(value, pattern: re.Pattern, other: str) -> str:
+        return value if isinstance(value, str) and pattern.fullmatch(value) else other
+
+    return [{**{k: cell(f.get(k)) for k in keys},
+             "finding": plain(f.get("finding"), _PLAIN_ID, "<other id>"),
+             "file": plain(f.get("file"), _PLAIN_FILE, "<other file>")}
+            for f in flags if isinstance(f, dict)] if isinstance(flags, list) else []
+
+
+_PLAIN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}")
+_PLAIN_FILE = re.compile(r"(?!.*(?:^|/)\.\.(?:/|$))[A-Za-z0-9_.-][A-Za-z0-9_./-]{0,199}")
 
 
 def _token_cost(tokens) -> float | None:

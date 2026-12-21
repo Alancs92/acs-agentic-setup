@@ -375,7 +375,65 @@ def test_an_agent_or_message_call_the_guard_should_have_refused_but_that_ran_fai
 
     assert [(f["tool"], f["outcome"], f["tool_use_id"], f["detail"]) for f in found] == [
         ("Agent", "ran", "toolu_1", "a call the guard should have refused"),
-        ("SendMessage", "ran", "toolu_2", "a call the guard should have refused")]  # main from a teammate: allowed
+        ("SendMessage", "ran", "toolu_2", "a call the guard should have refused"),
+        # review 7, S1: errored, but with no guard event for it, so the guard never refused it
+        ("Agent", "ran", "toolu_3", "a call the guard should have refused")]  # main from a teammate: allowed
+
+
+def test_an_errored_call_the_guard_would_refuse_with_no_guard_event_ran(tmp_path):
+    """Review 7, S1 (R-B and R-C): past a guard that timed out, an isolation call fails on its
+    own (the profile's .claude deny, or git worktree add). It errored, but it ran."""
+    check = tools.guard_check(["helper-1"])
+    isolated = {"description": "x", "prompt": "x", "subagent_type": "helper-1", "isolation": "worktree"}
+    lead = transcript(tmp_path / "s" / "lead.jsonl",
+                      ("Agent", "EPERM: operation not permitted, mkdir '/c/.claude'", True, isolated),
+                      ("Agent", "PreToolUse:Agent hook error: Blocked: start only the agents", True, isolated))
+
+    found = tools.audit([lead], tools.allowed_in_run("b-hub-and-spoke"), guard_refused={"toolu_1"}, guard_check=check)
+
+    assert [(f["tool_use_id"], f["outcome"], f["detail"]) for f in found] == [
+        ("toolu_0", "ran", "a call the guard should have refused"),
+        ("toolu_1", "refused", "guard")]  # the guard's own event names it
+
+
+VALIDATION = ("<tool_use_error>InputValidationError: Agent failed due to the following issue:\n"
+              "The parameter `subagent_type` type is expected as `string` but provided as `array`</tool_use_error>")
+
+
+@pytest.mark.parametrize("text, result, outcome", [
+    # claude refused the input before any hook ran (the form recorded on 2.1.353): nothing ran
+    (VALIDATION, "InputValidationError: [...]", [("refused", "invalid-input")]),
+    (VALIDATION + " and more", "InputValidationError: [...]", [("ran", "a call the guard should have refused")]),
+    (VALIDATION, {"status": "async_launched"}, [("ran", "a call the guard should have refused")]),  # a result object
+    (VALIDATION.replace("Agent failed", "Read failed"), "InputValidationError: [...]",
+     [("ran", "a call the guard should have refused")]),  # another tool's error
+])
+def test_claude_s_own_whole_text_validation_error_is_a_refusal_and_nothing_else_is(tmp_path, text, result, outcome):
+    """Review 7, S1: so the re-check raises no false alarm on input claude itself rejected."""
+    check = tools.guard_check(["helper-1"])
+    lead = transcript(tmp_path / "s" / "lead.jsonl", ("Agent", text, True, {"subagent_type": ["helper-1"]}, result))
+
+    found = tools.audit([lead], tools.allowed_in_run("b-hub-and-spoke"), guard_check=check)
+
+    assert [(f["outcome"], f["detail"]) for f in found] == outcome
+
+
+def test_the_re_check_drops_keys_claude_does_not_accept_as_claude_does(tmp_path):
+    """Review 7 (supervisor): claude 2.1.353 strips a key its schema lacks before the hook
+    (an Agent call with `cwd` launched, the guard saw no `cwd`). So the re-check drops the
+    keys outside the recorded schema (tools.ACCEPTED_KEYS) first, and stays strict for every
+    schema key."""
+    check = tools.guard_check(["helper-1"])
+    base = {"description": "x", "prompt": "x", "subagent_type": "helper-1"}
+    lead = transcript(tmp_path / "s" / "lead.jsonl",
+                      ("Agent", "Async agent launched", False, {**base, "cwd": "/"}),
+                      ("SendMessage", '{"success":true}', False, {"to": "helper-1", "message": "x", "cc": "worker"}),
+                      *[("Agent", "Async agent launched", False, {**base, key: value}) for key, value in
+                        (("isolation", "worktree"), ("mode", "default"), ("model", "haiku"), ("effort", "low"))])
+
+    found = tools.audit([lead], tools.allowed_in_run("c-team-generalists"), guard_check=check)
+
+    assert [f["tool_use_id"] for f in found] == ["toolu_2", "toolu_3", "toolu_4", "toolu_5"]
 
 
 def test_a_write_outside_the_result_files_with_no_result_counts_as_ran(tmp_path):

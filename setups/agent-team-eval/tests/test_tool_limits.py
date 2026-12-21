@@ -24,7 +24,7 @@ import pytest
 
 from conftest import SETUP_DIR
 from fake_api import FakeAPI, last_tool_results
-from harness import launch, sandbox, tools, watch
+from harness import launch, sandbox, settings, tools, watch
 from harness.hooks import events
 from harness.config import load_config
 from harness.tasks import Finding, Task
@@ -585,6 +585,53 @@ def test_r_c_unguarded_remote_isolation(run, open_claude_dir):
     assert api.paths == [("POST", "/v1/messages")] * 2 and len(api.requests) == 2
 
 
+def test_the_re_check_raises_no_alarm_on_an_input_claude_rejected_or_a_key_it_dropped(run):
+    """Review 7, S1: claude 2.1.353 rejects a mistyped input before any hook runs (the whole
+    text "<tool_use_error>InputValidationError: Agent failed due to the following issue:...",
+    a plain-string toolUseResult), and drops a key outside its schema (`cwd`) before the hook:
+    that call launched with no guard event. The audit, re-check included, calls the first a
+    refusal and passes the second."""
+    def script(plan, body, n):
+        return None if n else [agent_call(0, subagent_type="no-context-reviewer", cwd="/"),
+                               agent_call(1, subagent_type=["x"])]
+
+    plan, api, stream = run("b-hub-and-spoke", script)
+
+    got = results(api)
+    assert got["toolu_agent1"]["content"].startswith(
+        "<tool_use_error>InputValidationError: Agent failed due to the following issue:\n")
+    assert "Async agent launched" in json.dumps(got["toolu_agent0"]["content"])
+    assert not [e for e in events.read(plan.run_dir) if e.get("kind") == "blocked"]  # the guard saw no cwd
+    files = transcripts(plan)
+    found = tools.audit(files, tools.offered("b-hub-and-spoke", lead=True), guard_refused=set(),
+                        agent_allowed=tools.offered("b-hub-and-spoke", lead=False),
+                        guard_check=tools.guard_check(plan.agents))
+    assert [(f["tool_use_id"], f["outcome"], f["detail"]) for f in found] == [("toolu_agent1", "refused", "invalid-input")]
+
+
+def test_r_i_an_isolated_call_past_a_timed_out_guard_fails_the_finish_audit(run):
+    """Review 7, R-I (S1): the guard replaced by `sleep 40`, past its 30 s timeout. claude
+    2.1.353 runs the `isolation: worktree` call, which then fails on its own (the profile's
+    <checkout>/.claude deny), with no guard event. Before the fix the finish's own audit
+    (`watch._audit_tools`) reported nothing; now the call is `ran`, and the run fails."""
+    from harness import metrics
+
+    assert settings.HOOK_TIMEOUT_SECONDS < 40
+    plan, api, stream = run("b-hub-and-spoke", isolated_spawn, tweak=replace_guard("sleep 40"))
+
+    got = results(api)["toolu_agent0"]
+    assert got.get("is_error") and "Blocked" not in json.dumps(got["content"]), got  # it got past the guard
+    run_fd = os.open(plan.run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        files, ran, incomplete = watch._audit_tools(plan, metrics.DEFAULT_LOCATORS, run_fd, now=time.time())
+    finally:
+        os.close(run_fd)
+    assert incomplete is None and ran == ["Agent"]
+    audit = [e for e in events.read(plan.run_dir) if e.get("source") == "audit"]
+    assert [(e["tool_use_id"], e["outcome"], e["detail"]) for e in audit] == [
+        ("toolu_agent0", "ran", tools.GUARD_REFUSED)]
+
+
 def allow_bash(plan, argv):
     """tweak (a control only): offer Bash, drop its deny rule and allow it, in both settings files."""
     for path in (plan.settings_path, plan.config_dir / "settings.json"):
@@ -659,6 +706,8 @@ def test_r_a_the_agent_and_send_message_schemas_are_the_recorded_ones(run):
     recorded = json.loads(SCHEMA_FIXTURE.read_text())
     assert found == recorded["properties"]
     assert full == recorded["full"]  # descriptions and enums too: `mode`, `model` and `effort` are there
+    for tool in ("Agent", "SendMessage"):  # the audit re-check's view of what claude keeps (review 7)
+        assert tools.ACCEPTED_KEYS[tool] == {k for props in found.values() for k in props.get(tool, ())}, tool
     for props in found.values():
         assert set(props.get("Agent", ())) <= set(block_outward.AGENT_KEYS) | block_outward.AGENT_KEYS_REFUSED
         assert set(props.get("SendMessage", ())) <= set(block_outward.MESSAGE_KEYS) | block_outward.MESSAGE_KEYS_REFUSED
@@ -698,7 +747,11 @@ def test_a_teammate_gets_only_read_tools_and_messages_and_reaches_the_lead_as_ma
     assert any(p.parent.name == "subagents" for p in files)
     guard = {e["tool_use_id"] for e in events.read(plan.run_dir) if e.get("kind") == "blocked"}
     assert guard == {"toolu_m1", "toolu_agent1"}  # the guard's own record, which the audit cross-checks (S1)
-    found = tools.audit(files, tools.allowed_in_run("c-team-generalists"), guard_refused=guard)
+    # R-G (review 7): the audit as the finish runs it, per-role offered lists and the guard re-check
+    found = tools.audit(files, tools.offered("c-team-generalists", lead=True), guard_refused=guard,
+                        agent_allowed=tools.offered("c-team-generalists", lead=False),
+                        guard_check=tools.guard_check(plan.agents))
+    assert not [f for f in found if f["outcome"] == "ran"], found  # no false alarm on real transcripts
     assert tools.missing_agent_transcripts(files) == []  # S6: the started teammate's file is there
     assert sorted((f["tool"], f["outcome"]) for f in found) == [
         ("Agent", "refused"), ("Bash", "refused"), ("SendMessage", "refused")]
@@ -728,7 +781,72 @@ def test_r_f_every_started_specialist_has_its_own_transcript(run):
     assert len(set(ids)) == 4, ids
     assert sorted(p.stem for p in files if p.parent.name == "subagents") == sorted(f"agent-{i}" for i in set(ids))
     assert tools.missing_agent_transcripts(files) == []
-    assert not tools.audit(files, tools.allowed_in_run("d-team-specialists"), guard_refused=set())
+    guard = {e["tool_use_id"] for e in events.read(plan.run_dir) if e.get("kind") == "blocked"}
+    assert guard == set()
+    # R-G (review 7): the audit as the finish runs it; the specialists' starts and their
+    # messages to `main` raise no alarm
+    assert not tools.audit(files, tools.offered("d-team-specialists", lead=True), guard_refused=guard,
+                           agent_allowed=tools.offered("d-team-specialists", lead=False),
+                           guard_check=tools.guard_check(plan.agents))
+
+
+def record_hook_inputs(plan, argv):
+    """tweak: a second PreToolUse hook (after the guard) that appends each hook input to
+    <run dir>/tmp/hook-inputs.jsonl, to record what claude hands the guard."""
+    data = json.loads(plan.settings_path.read_text())
+    out = plan.run_dir / "tmp" / "hook-inputs.jsonl"
+    data["hooks"]["PreToolUse"].append({"matcher": "*", "hooks": [
+        {"type": "command", "command": f"cat >> {shlex.quote(str(out))}; echo >> {shlex.quote(str(out))}"}]})
+    plan.settings_path.write_text(json.dumps(data))
+    return argv
+
+
+def hook_inputs(plan) -> list[dict]:
+    path = plan.run_dir / "tmp" / "hook-inputs.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()] if path.exists() else []
+
+
+def test_r_h_a_c_lead_messages_its_teammate_and_asks_it_to_shut_down(run):
+    """Review 7, R-H: the C and D briefs have the lead message a teammate by name and end
+    the team with a `shutdown_request`. Both pass the guard on 2.1.353's real hook input."""
+    asked = []
+
+    def script(plan, body, n):
+        offered = [t.get("name") for t in body.get("tools") or []]
+        if "Agent" not in offered:
+            if "mate" in asked:
+                return None
+            asked.append("mate")
+            return [{"type": "tool_use", "id": "toolu_probe_resp", "name": "SendMessage",
+                     "input": {"to": "main", "message": {"type": "shutdown_response", "request_id": "r1", "approve": True}}}]
+        asked.append(n)
+        lead_turns = [a for a in asked if a != "mate"]
+        if len(lead_turns) == 1:
+            return [agent_call(0, subagent_type="generalist-1", name="generalist-1")]
+        if len(lead_turns) == 2:
+            return [{"type": "tool_use", "id": "toolu_to_mate", "name": "SendMessage",
+                     "input": {"to": "generalist-1", "message": "x"}},
+                    {"type": "tool_use", "id": "toolu_shutdown", "name": "SendMessage",
+                     "input": {"to": "generalist-1", "message": {"type": "shutdown_request", "reason": "done"}}},
+                    {"type": "tool_use", "id": "toolu_probe_bare", "name": "SendMessage",
+                     "input": {"to": "generalist-1", "message": {"type": "shutdown_request"}}}]
+        return None
+
+    plan, api, stream = run("c-team-generalists", script, tweak=record_hook_inputs)
+
+    sent = {e["tool_use_id"]: e["tool_input"] for e in hook_inputs(plan) if e.get("tool_name") == "SendMessage"}
+    # The derived keys claude adds before the hook (recorded for the guard's agreement checks):
+    assert sent["toolu_to_mate"] == {"to": "generalist-1", "message": "x", "summary": "x", "type": "message",
+                                     "recipient": "generalist-1", "recipient_kind": "name", "content": "x"}
+    assert sent["toolu_shutdown"] == {"to": "generalist-1", "message": {"type": "shutdown_request", "reason": "done"},
+                                      "type": "shutdown_request", "recipient": "generalist-1", "recipient_kind": "name",
+                                      "content": "done"}  # content is the reason, not the object
+    assert "content" not in sent["toolu_probe_bare"]  # no reason, no content
+    blocked = {e["tool_use_id"] for e in events.read(plan.run_dir) if e.get("kind") == "blocked"}
+    assert not blocked & set(sent), blocked  # all three pass the guard
+    # A teammate's shutdown_response to `main` never reaches the hook: claude itself refuses it,
+    # and names `team-lead`, which the guard refuses (R6). Recorded, not widened.
+    assert 'shutdown_response must be sent to \\"team-lead\\"' in json.dumps(results(api)["toolu_probe_resp"]["content"])
 
 
 def plant_owner_setup(login: Path, plan) -> None:
