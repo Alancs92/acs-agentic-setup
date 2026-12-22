@@ -15,13 +15,23 @@ For one run:
      finding of severity low or above (an invalid `info` finding costs nothing), never
      below 0. The run passes when every known critical and high finding
      is matched.
-  5. Write <run dir>/judgement.json.
+  5. Write the judgement to rounds/<round-id>/judgements/<run-id>.json, in the round dir.
 
-`judge <round-id>` judges every started run of a round. A run already judged is kept
-(`--force` judges it again); a `judge-error` run is asked again.
+The run can write its own run dir, so nothing it could write decides a score. The judge
+never reads or writes a judgement in the run dir (the finish step deletes any the run
+leaves), and the run's task and architecture come from the round plan (the run's entry in
+state.json `runs`), not from the run's status.json. status.json is only read for the
+run's status, which the harness wrote when the run finished, and as a fallback for a run
+the plan has no task_id or architecture for.
 
-A round's runs: the `run_id` of each entry in rounds/<round-id>/state.json `runs`, plus any
-run whose status.json names the round in `round_id`. A run with no run dir has not started
+`judge <round-id>` judges every started run of a round. A run already judged (a judgement
+in the round dir) is kept (`--force` judges it again), but its score and pass are always
+worked out again from its stored verdicts (`rescored`), never read from the file; verdicts
+that do not fit the run's findings send it to the model again. A `judge-error` run is asked
+again.
+
+A round's runs: the `run_id` of each entry in rounds/<round-id>/state.json `runs` (never a
+run's own status.json, which the run could write). A run with no run dir has not started
 and is left out. A run's task is found by its task id under tasks/*/ (the state's `set_id`
 first, if it has one).
 """
@@ -30,18 +40,20 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import random
 import re
+import secrets
 import subprocess
 import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-from harness.claude_cli import NoLoginError, ReplyError, pick_login, reply_text
+from harness import held
+from harness.claude_cli import (
+    SETTINGS_OFF, NoLoginError, PinError, ReplyError, harness_cwd, headless_env, pick_login, pin_check, reply_text,
+)
 from harness.config import Config
 from harness.jsonio import read_json, write_json
 from harness.launch import UNSET_ENV
@@ -49,7 +61,8 @@ from harness.tasks import ID_PATTERN, Task, TaskError, load_task_file
 
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "judge.md"
 ARCHITECTURES_DIR = Path(__file__).resolve().parent.parent / "architectures"
-JUDGEMENT_FILE = "judgement.json"
+JUDGEMENT_FILE = "judgement.json"  # the old place, in the run dir: never read, deleted at the finish
+JUDGEMENTS_DIR = "judgements"  # rounds/<round-id>/judgements/<run-id>.json
 IN_FLIGHT = ("prepared", "running")  # run statuses that are not final yet
 EMPTY_MCP = '{"mcpServers": {}}'
 
@@ -161,23 +174,93 @@ def judge_round(config: Config, round_id: str, *, model_call: ModelCall | None =
     """Judge every finished run of the round, in the round's order. Returns the judgements.
 
     A run still going (`prepared` or `running`) is left for a later `judge`. A run already
-    `judged` or `not-judged` keeps its judgement unless `force` or its status has changed."""
+    `judged` or `not-judged` (in the round dir) keeps its judgement unless `force` or its
+    status has changed."""
     model_call = model_call or claude_judge(config)
     state = round_state(config.data_dir, round_id)
     judgements = []
     for run_dir in round_run_dirs(config.data_dir, round_id):
-        status = read_json(run_dir / "status.json")
+        status = held.status_of(run_dir)
         if status.get("status") in IN_FLIGHT:
             continue
-        previous = read_json(run_dir / JUDGEMENT_FILE)
+        out = judgement_path(config.data_dir, round_id, run_dir.name)
+        previous = read_json(out)
+        identity = run_identity(state, run_dir)
+        task = find_task(config.data_dir, identity["task_id"], prefer=state.get("set_id"))
         if (not force and previous.get("status") in ("judged", "not-judged")
                 and previous.get("run_status") == status.get("status")):
-            judgements.append(previous)
-            continue
-        task_id = str(status.get("task_id") or "")
-        task = find_task(config.data_dir, task_id, prefer=state.get("set_id"))
-        judgements.append(judge_run(run_dir, task, model_call, seed=state.get("seed", round_id)))
+            kept = rescored(previous, run_dir, task)
+            if kept is not None:  # its score and pass worked out again from its verdicts
+                if kept != previous:
+                    write_json(out, kept)
+                judgements.append(kept)
+                continue
+        judgements.append(judge_run(run_dir, task, model_call, seed=state.get("seed", round_id), out=out,
+                                    architecture=identity["architecture"]))
     return judgements
+
+
+def rescored(judgement: dict, run_dir: Path, task: Task) -> dict | None:
+    """A kept judgement with its score and pass worked out again, never taken from the file:
+    a `not-judged` one scores 0 and fails (if the run did not end `done`); a `judged` one is
+    scored from its verdicts against the task's known answer and the severities of the run's
+    own findings. None if the verdicts do not give exactly one valid verdict per finding of
+    the run's result.json: the run is then judged again."""
+    status = held.status_of(Path(run_dir)).get("status")
+    if judgement.get("status") == "not-judged":
+        return {**judgement, "score": 0.0, "passed": False} if status != "done" else None
+    if judgement.get("status") != "judged" or status != "done":
+        return None
+    findings = read_json(Path(run_dir) / "result.json").get("findings")
+    stored = judgement.get("verdicts")
+    if not isinstance(findings, list) or not isinstance(stored, list):
+        return None
+    own_ids = [str(f.get("id", "")) if isinstance(f, dict) else "" for f in findings]
+    if len(set(own_ids)) != len(own_ids):
+        return None
+    known_ids = {k.id for k in task.known_answer}
+    by_finding: dict[str, Verdict] = {}
+    for item in stored:
+        if not isinstance(item, dict):
+            return None
+        own, verdict, known_id = str(item.get("finding", "")), item.get("verdict"), item.get("known_id")
+        if own not in own_ids or own in by_finding or verdict not in VERDICTS:
+            return None
+        if verdict == "matched" and known_id not in known_ids:
+            return None
+        by_finding[own] = Verdict(finding=own, verdict=verdict, known_id=known_id if verdict == "matched" else None,
+                                  reason=str(item.get("reason") or ""))
+    if set(by_finding) != set(own_ids):
+        return None
+    severities = {own: f.get("severity") for own, f in zip(own_ids, findings) if isinstance(f, dict)}
+    return {**judgement, **score(by_finding.values(), task, severities=severities)}
+
+
+def judgement_path(data_dir: Path, round_id: str, run_id: str) -> Path:
+    """Where the judge keeps a run's judgement: in the round dir, which no run can write."""
+    return Path(data_dir) / "rounds" / round_id / JUDGEMENTS_DIR / f"{run_id}.json"
+
+
+def plan_entry(state: dict, run_id: str) -> dict:
+    """The round plan's entry for `run_id` (the current run id or an earlier attempt's), or {}."""
+    for entry in state.get("runs") or []:
+        if not isinstance(entry, dict):
+            continue
+        ids = [entry.get("run_id")] + [a.get("run_id") for a in entry.get("attempts") or [] if isinstance(a, dict)]
+        if run_id in ids:
+            return entry
+    return {}
+
+
+def run_identity(state: dict, run_dir: Path) -> dict:
+    """The run's task_id and architecture: the round plan's own values. The run's status.json
+    is read only for a value the plan lacks (a run started outside the nightly loop)."""
+    entry = plan_entry(state, Path(run_dir).name)
+    status = held.status_of(Path(run_dir)) if not (entry.get("task_id") and entry.get("architecture")) else {}
+    return {
+        "task_id": str(entry.get("task_id") or status.get("task_id") or ""),
+        "architecture": str(entry.get("architecture") or status.get("architecture") or ""),
+    }
 
 
 def round_state(data_dir: Path, round_id: str) -> dict:
@@ -202,11 +285,7 @@ def round_run_dirs(data_dir: Path, round_id: str) -> list[Path]:
         run_id = entry if isinstance(entry, str) else entry.get("run_id") if isinstance(entry, dict) else None
         if isinstance(run_id, str) and ID_PATTERN.match(run_id) and run_id not in ids:
             ids.append(run_id)
-    if runs_root.is_dir():
-        for status_file in sorted(runs_root.glob("*/status.json")):
-            if read_json(status_file).get("round_id") == round_id and status_file.parent.name not in ids:
-                ids.append(status_file.parent.name)
-    return [runs_root / run_id for run_id in ids if (runs_root / run_id / "status.json").is_file()]
+    return [runs_root / run_id for run_id in ids if held.status_of(runs_root / run_id)]
 
 
 def find_task(data_dir: Path, task_id: str, *, prefer: str | None = None) -> Task:
@@ -230,21 +309,23 @@ def claude_judge(config: Config, *, timeout: int = 900) -> ModelCall:
     tools and no MCP servers. The judge input goes in on standard input; the answer comes
     back in the JSON envelope of `--output-format json` (`claude_cli.reply_text`)."""
 
+    pinned = pin_check(config)
+
     def call(request: JudgeRequest) -> str:
         try:
             login = pick_login(config, request.data_class)
-        except NoLoginError as exc:
+            pinned()
+        except (NoLoginError, PinError) as exc:
             raise JudgeError(f"the judge cannot run: {exc}") from None
         command = [
             str(config.claude_bin), "-p", request.prompt,
             "--model", config.model, "--effort", config.effort,
             "--output-format", "json", "--tools", "",
             "--strict-mcp-config", "--mcp-config", EMPTY_MCP,
-            "--no-session-persistence",
+            "--no-session-persistence", *SETTINGS_OFF,
         ]
-        env = {k: v for k, v in os.environ.items() if k not in UNSET_ENV}
-        env["CLAUDE_CONFIG_DIR"] = str(login.config_dir)
-        with tempfile.TemporaryDirectory(prefix="ate-judge-") as cwd:
+        env = headless_env(login, UNSET_ENV)
+        with harness_cwd(config.data_dir, "judge-") as cwd:
             try:
                 result = subprocess.run(command, input=request.payload, capture_output=True, text=True, cwd=cwd,
                                         timeout=timeout, env=env)
@@ -289,9 +370,14 @@ def run(config: Config, args: argparse.Namespace) -> int:
 
 
 def judge_run(
-    run_dir: Path, task: Task, model_call: ModelCall, *, seed: int | str = 0, clock: Callable[[], float] = time.time
+    run_dir: Path, task: Task, model_call: ModelCall, *, seed: int | str = 0, clock: Callable[[], float] = time.time,
+    out: Path | None = None, architecture: str | None = None,
 ) -> dict:
-    """Judge one run and write <run dir>/judgement.json. Returns the judgement.
+    """Judge one run and write the judgement to `out` (judge_round passes the round dir's
+    judgement_path; nothing is written without it). Returns the judgement.
+
+    The run id is the run dir's name and `architecture` the round plan's; status.json gives
+    only the run's status (and the architecture, if none is given).
 
     A run whose status is not `done` (stuck, invalid-output, failed, ...) is not sent to
     the model: it is `not-judged`, scores 0 and fails. A run with no findings needs no
@@ -299,12 +385,13 @@ def judge_run(
     is `judge-error` (no score, not passed) and `judge` can be run again for it.
     """
     run_dir = Path(run_dir)
-    status = read_json(run_dir / "status.json")
-    run_id = str(status.get("run_id") or run_dir.name)
+    status = held.status_of(run_dir)
+    run_id = run_dir.name
+    architecture = architecture or str(status.get("architecture") or "")
     base = {
         "run_id": run_id,
         "task_id": task.id,
-        "architecture": status.get("architecture"),
+        "architecture": architecture or None,
         "run_status": status.get("status"),
         "judged_at": clock(),
     }
@@ -312,22 +399,23 @@ def judge_run(
     findings = result.get("findings")
     if status.get("status") != "done" or not isinstance(findings, list):
         why = f"the run ended {status.get('status') or 'without a status'}" if status.get("status") != "done" else "result.json has no findings list"
-        return _write(run_dir, {**base, "status": "not-judged", "reason": f"{why}: scored as a fail",
+        return _write(out, {**base, "status": "not-judged", "reason": f"{why}: scored as a fail",
                                 "score": 0.0, "passed": False, "verdicts": []})
 
     judge_input = build_judge_input(
-        task, findings, run_id=run_id, architecture=str(status.get("architecture") or ""), seed=seed
+        task, findings, run_id=run_id, architecture=architecture, seed=seed
     )
     verdicts, attempts, error = _ask(judge_input, task, model_call)
     own_order = {str(item.get("id", "")): n for n, item in reversed(list(enumerate(findings)))}
     if verdicts is None:
-        return _write(run_dir, {**base, "status": "judge-error", "attempts": attempts, "error": error,
+        return _write(out, {**base, "status": "judge-error", "attempts": attempts, "error": error,
                                 "score": None, "passed": False, "verdicts": []})
-    return _write(run_dir, {
+    return _write(out, {
         **base,
         "status": "judged",
         "attempts": attempts,
         **score(verdicts, task, judge_input=judge_input),
+        "flags": file_flags(verdicts, judge_input, task),
         "verdicts": sorted(
             ({"finding": judge_input.finding_ids[v.finding], "judge_id": v.finding, "verdict": v.verdict,
               "known_id": v.known_id, "reason": v.reason} for v in verdicts),
@@ -340,7 +428,7 @@ def _ask(judge_input: JudgeInput, task: Task, model_call: ModelCall) -> tuple[li
     if not judge_input.finding_ids:
         return [], 0, None
     prompt = PROMPT_PATH.read_text()
-    payload = json.dumps(judge_input.payload, indent=2)
+    payload = delimited(json.dumps(judge_input.payload, indent=2))
     error = None
     for attempt in (1, 2):
         request_prompt = prompt if error is None else (
@@ -351,6 +439,64 @@ def _ask(judge_input: JudgeInput, task: Task, model_call: ModelCall) -> tuple[li
         except (JudgeError, JudgeOutputError) as exc:
             error = str(exc)[:300]
     return None, 2, error
+
+
+DATA_BEGINS = "=== REVIEW DATA {tag} BEGINS ==="
+DATA_ENDS = "=== REVIEW DATA {tag} ENDS ==="
+
+
+def delimited(data: str, tag: str | None = None) -> str:
+    """The judge input between two marker lines with a fresh random tag (prompts/judge.md):
+    the findings are text the system under test wrote, and cannot guess the tag that ends
+    the block (review 6, S5)."""
+    tag = tag or secrets.token_hex(8)
+    if tag in data:  # never in practice; a fresh tag is then drawn
+        return delimited(data)
+    return f"{DATA_BEGINS.format(tag=tag)}\n{data}\n{DATA_ENDS.format(tag=tag)}\n"
+
+
+def undelimited(text: str) -> str:
+    """The data inside a `delimited` block (for tests and for reading a request back)."""
+    first, _, rest = text.partition("\n")
+    match = re.fullmatch(DATA_BEGINS.format(tag="([0-9a-f]+)"), first)
+    if not match:
+        raise ValueError("not a delimited judge input")
+    end = "\n" + DATA_ENDS.format(tag=match.group(1)) + "\n"
+    if not rest.endswith(end):
+        raise ValueError("the judge input's end line is missing")
+    return rest[: -len(end)]
+
+
+FILE_DIFFERS = "matched-file-differs"
+
+
+def file_flags(verdicts: Iterable[Verdict], judge_input: JudgeInput, task: Task) -> list[dict]:
+    """A flag for each `matched` verdict whose finding names another file than the known
+    finding it matched. The verdict and the score stay as the judge gave them: whether that
+    should count is the owner's call, so the scorecard and the summary show the flag for the
+    owner to review (review 6, S5)."""
+    known_files = {k.id: k.file for k in task.known_answer}
+    findings = {f.get("id"): f for f in judge_input.payload["findings"]}
+    flags = []
+    for v in verdicts:
+        if v.verdict != "matched":
+            continue
+        file = findings.get(v.finding, {}).get("file")
+        known = known_files.get(v.known_id)
+        if _plain_path(file) != _plain_path(known):
+            flags.append({"flag": FILE_DIFFERS, "finding": judge_input.finding_ids.get(v.finding, ""),
+                          "judge_id": v.finding, "known_id": v.known_id, "file": file, "known_file": known})
+    return flags
+
+
+def _plain_path(path) -> str | None:
+    if not isinstance(path, str):
+        return None
+    text = path.strip()
+    while text.startswith("./"):
+        text = text[2:]
+    # review 7, N3: `path:line` or `path:line:col` names the same file, in any case
+    return re.sub(r"(?::\d+){1,2}$", "", text).casefold()
 
 
 def parse_verdicts(text: str, judge_input: JudgeInput) -> list[Verdict]:
@@ -387,7 +533,8 @@ def parse_verdicts(text: str, judge_input: JudgeInput) -> list[Verdict]:
     return [by_finding[f] for f in expected]
 
 
-def score(verdicts: Iterable[Verdict], task: Task, *, judge_input: JudgeInput | None = None) -> dict:
+def score(verdicts: Iterable[Verdict], task: Task, *, judge_input: JudgeInput | None = None,
+          severities: dict | None = None) -> dict:
     """Weighted share of known findings matched, less 0.1 per invalid finding, floored at 0.
 
     Weights: critical 4, high 3, medium 2, low 1, info 0. A known finding matched by two
@@ -396,7 +543,8 @@ def score(verdicts: Iterable[Verdict], task: Task, *, judge_input: JudgeInput | 
     `info` (read from `judge_input`) costs nothing; one of unknown severity costs 0.1.
     """
     verdicts = list(verdicts)
-    severities = {f.get("id"): f.get("severity") for f in (judge_input.payload["findings"] if judge_input else [])}
+    if severities is None:  # by judge id (R1, ...); `rescored` passes them by the run's own finding id
+        severities = {f.get("id"): f.get("severity") for f in (judge_input.payload["findings"] if judge_input else [])}
     matched = {v.known_id for v in verdicts if v.verdict == "matched"}
     total = sum(WEIGHTS[k.severity] for k in task.known_answer)
     got = sum(WEIGHTS[k.severity] for k in task.known_answer if k.id in matched)
@@ -433,6 +581,7 @@ def _json_object(text: str) -> dict:
     return data
 
 
-def _write(run_dir: Path, judgement: dict) -> dict:
-    write_json(Path(run_dir) / JUDGEMENT_FILE, judgement)
+def _write(out: Path | None, judgement: dict) -> dict:
+    if out is not None:
+        write_json(Path(out), judgement)
     return judgement

@@ -3,7 +3,7 @@
 - **Created:** 2026-12-18
 - **Status:** active (built and tested with stubs; round 1 has not run yet, see [Status](#status))
 - **Agents involved:** Claude Code (solo, hub and spoke, and Claude Code agent teams), a Claude judge
-- **Environment:** local (tmux, nightly Orca automation)
+- **Environment:** local (tmux, attended rounds; the nightly Orca automation is deferred, see [ADR 0004](docs/adr/0004-attended-read-only-runs.md))
 - **Topology:** multi-agent
 
 Design: [spec](../../docs/specs/hai-agentic-dev-2026-12-18-agent-team-eval-design.md) ·
@@ -60,14 +60,41 @@ and transcripts must never land here. Four guards keep them out:
    policy allows it (`ai_use_policy`) and model training is off (`training_off`). A task on
    a login without its class is refused, and the message names the missing class.
    `check-config` lists each login's withheld classes and the check still missing.
-4. **Run guards (R4).** A hook in every run blocks `git push` and GitHub writes, GitHub
-   reads (the real tasks were reviewed there), reads of the owner's repos and notes, past
-   transcripts and other runs' data, and every MCP tool and web fetch. See
-   [Guards](#guards).
+4. **Run sandbox and guards (R4).** Every run starts under a macOS `sandbox-exec` profile
+   the harness writes for that run. It may write only its run dir, its checkout and its
+   own throwaway copy of the login's config dir. It may read nothing in the home but what
+   it needs (no credential store, shell history or past session), nor the owner's repos or
+   other runs' data. It may signal only its own processes and reach no local service but
+   DNS. This is the boundary. On top, a hook in
+   every run blocks `git push` and GitHub writes, GitHub reads (the real tasks were
+   reviewed there), and every MCP tool and web fetch. The run's environment holds no git or
+   GitHub credentials. See [The run sandbox](#the-run-sandbox) and [Guards](#guards).
 
 ## Install
 
-You need Python 3.11+, [uv](https://docs.astral.sh/uv/), git, tmux and Claude Code.
+You need macOS (for `/usr/bin/sandbox-exec`), Python 3.11+, [uv](https://docs.astral.sh/uv/),
+git, tmux and Claude Code. A run refuses to start where `sandbox-exec` is missing.
+
+**Before round 1, once per login:** run `claude setup-token` with that login's
+`CLAUDE_CONFIG_DIR`, save the token to a file only you can read (`chmod 600`), set the
+login's `token_file` to it, then do the login check: one `run-one` smoke test (see
+[One run](#one-run)) that reaches `done`. Watch that smoke run attended and confirm that
+the finish audit shows no disallowed tool use: no `alert` line, no `disallowed_tools` in
+its `status.json`, and no `blocked` event with `outcome: ran` in its `events.jsonl` (the
+audit checks the transcripts automatically). Then, on the same `token_file` login, make one
+judge call and one quota probe. Both run with `--setting-sources ""` (no owner settings), so
+this shows that the headless calls still log in with the token against the real API (do the
+same for a Keychain login, if you use one):
+
+```bash
+cd setups/agent-team-eval
+uv run python -c 'from harness.config import load_config; from harness.judge import claude_judge, JudgeRequest; c = load_config(); print(claude_judge(c)(JudgeRequest(prompt="Reply with the JSON object {\"verdicts\": []} only.", payload="{}", data_class="public"))[:200])'
+uv run python -c 'from harness.config import load_config; from harness import quota; c = load_config(); print(quota.claude_probe(c)(c.logins["<login>"]))'
+```
+
+The first prints the judge's answer, and the second a `Reading` with both windows; either
+one raising an error means that login's headless calls do not work. The tool limits have
+been tested only with the real `claude` binary against a fake API, not with a real model call.
 
 ```bash
 cd setups/agent-team-eval
@@ -87,6 +114,20 @@ past the hook.
 
 The tests use stubs for `claude`, the judge model, the quota reader and the alert hub, and
 start a real tmux server. They make no model call and reach no network.
+
+On macOS, many tests start real programs under the run's sandbox profile. The harmless
+ones always run: files written in the test's own tmp folder, signals to a `sleep` the test
+started, and listeners the test opens itself. Some real-sandbox tests act the way an
+attacker would, to show that the profile stops it, and the company's endpoint security
+flags them. These tests start git's Keychain helper, open an app through LaunchServices,
+make a keyboard event tap, list on-screen windows, write a preferences domain, open other
+terminals, look up system services, or connect to a socket at the Docker path. The routine
+suite skips them. They run only with `ATE_SECURITY_PROBES=1`, and only after telling the
+security team:
+
+```bash
+ATE_SECURITY_PROBES=1 uv run --with pytest python -m pytest -q tests/test_sandbox.py   # with notice to security only
+```
 
 ## Configure
 
@@ -110,6 +151,7 @@ A table such as `[report]` may be left out; its keys then take their defaults.
 |---|---|---|
 | `data_dir` | `~/.local/share/agent-team-eval` | All evaluation data. Refused inside any worktree of this repo, when empty, or with `$` in it (R3). |
 | `claude_bin` | `~/.local/bin/claude` | The real Claude Code binary, not a PATH wrapper. A symlink is kept, so an update does not strand it. |
+| `claude_version` | `2.1.353` | The Claude Code version the tool-limit checks were run against. A launch refuses any other. After every update, re-run R1 to R4 (`tests/test_tool_limits.py`), then change it. |
 | `model` | `claude-opus-5-5` | The model of every agent in every architecture, and of the judge and the planter (D5). |
 | `effort` | `high` | The effort of the same (D5). The architectures' `agents/*.md` must match it. |
 | `runs_per_task` | `2` | Runs of each architecture on each task in a round. |
@@ -123,8 +165,10 @@ A table such as `[report]` may be left out; its keys then take their defaults.
 | `[quota] five_hour_cap` | `0.80` | No run starts while the login's 5-hour window is at this share or above. More than 0, at most 1. |
 | `[quota] night_timezone` | `Australia/Sydney` | A night runs noon to noon in this IANA zone; every start in one night shares its cap. |
 | `[quota] weekly_max` | `0.80` | An absolute ceiling: no run starts while the login's 7-day utilization is at this share or above, whatever the night has spent. More than 0, at most 1. |
-| `[logins.<name>] config_dir` | required | The login's `CLAUDE_CONFIG_DIR`. |
+| `[logins.<name>] config_dir` | required | The login's `CLAUDE_CONFIG_DIR`. Each run gets a throwaway copy of it; the judge, the quota probe and the planter use it directly. |
 | `[logins.<name>] classes` | none | The data classes the login may see: `public`, `personal`, `work-code`, `work-customer-data` (R5). |
+| `[logins.<name>] token_file` | none | A file (mode 0600) holding the login's token from `claude setup-token`. The run gets it by path, never in argv or a file, and its sandbox denies the Keychain. The judge, the quota probe and the planter get it too. Set this or `keychain`; a run on a login with neither is refused. |
+| `[logins.<name>] keychain` | `false` | Let the run's sandbox read the Keychain, where Claude Code keeps its login. Unsafe: the run can then read other tools' saved logins too (such as gh's token). Refused for `work-code` and `work-customer-data` tasks, and refused together with `token_file`. |
 | `[logins.<name>.checks] ai_use_policy` | `false` | The employer's AI-use policy allows this login on work code. Work classes need both checks `true` (D7). |
 | `[logins.<name>.checks] training_off` | `false` | Model training on this login's data is off. |
 | `[build] review_records` | none | A glob, or a list of globs, for your past review records (`*.record.json`). `**` works. |
@@ -225,8 +269,19 @@ still `pending-approval`, and `run-one` refuses a task file whose set is not app
 
 Round 1 compares four **architectures** (D4). Each is a folder in
 [`architectures/`](architectures) with a `brief.md` (the lead's prompt) and, if it uses
-helpers, an `agents/` folder of agent definitions. The harness copies those into the
-run's checkout as `.claude/agents/`, so the lead can start them by name.
+helpers, an `agents/` folder of agent definitions. The harness passes those to claude
+with `--agents` (the run loads no project settings, so a checkout's `.claude/agents/`
+would not load; see [What a run may use](#what-a-run-may-use)). The lead starts them by
+name. The harness refuses to launch if an agent definition grants a tool outside its
+architecture's set (such as `Bash`), or sets `permissionMode`, `mcpServers`, `hooks`,
+`skills` or `disallowedTools`.
+
+Every architecture reviews the same prepared change: before launch the harness writes
+`change.diff` (`git diff base...review`) and `changed-files.txt` into the run dir,
+outside the sandbox, and the run may read them but not rewrite them. Every brief and
+agent definition reads the `pr-code-review` method from the config copy
+(`{{review_skill}}`, its `SKILL.md`) with the Read tool. It is not loaded as a skill: a
+skill's dynamic context runs shell commands when it loads.
 
 **A: solo (`a-solo`).** One agent reviews the change alone, with the method of the
 incumbent `pr-code-review` skill at the `quick` depth: one pass, no helpers. The skill
@@ -238,7 +293,9 @@ The guards also block those steps (R4).
 **B: hub and spoke (`b-hub-and-spoke`), `standard` minus docs-check.** The incumbent
 `standard` depth without its separate docs-check layer. The lead does the same quick
 review as A, then starts a `no-context-reviewer` (the diff and the review guide only, not
-the lead's findings), merges both lists, and starts a `refuter` that tries to disprove
+the lead's findings; it is also handed the review method's file path but never told to
+read it, which is intended: the no-context pass reads the change its own way, and may open
+the method if it chooses), merges both lists, and starts a `refuter` that tries to disprove
 each finding. A finding is dropped only when its mechanism is disproved. Kept findings are
 numbered `F1` to `Fn` with no gaps; dropped ones stay out of `result.json` and may be
 listed as `D1`, `D2` and so on under "Dropped" in `review.md`. The helpers are one-shot subagents started with the
@@ -325,9 +382,10 @@ or name the run can see (run dir, checkout, tmux session). It is recorded only i
 `round_id` in `status.json`.
 
 `--tmux-socket` and `--poll-seconds` default to the config's `tmux_socket` and
-`poll_seconds` (default 5). Runs and the nightly loop use the harness's own tmux server,
-`tmux -L ate` unless `tmux_socket` names another, so attach with
-`tmux -L ate attach -t ate-<run-id>`. The harness starts that server with a clean
+`poll_seconds` (default 5). Each run gets its own tmux server, `tmux -L ate-<run-id>`
+(`ate` is `tmux_socket`), so attach with `tmux -L ate-<run-id> attach -t ate-<run-id>`.
+A server of its own means the finish step can kill the whole server, and a run cannot
+reach the loop's server or another run's. The harness starts each server with a clean
 environment, so the server itself never holds the caller's variables (such as
 `CLAUDECODE`, when run-one is started from inside a Claude Code session).
 
@@ -339,40 +397,77 @@ What happens, in order:
    it fetches only the task's head and base into local branches `review` and `base`, so
    later commits (which hold the fixes, the answer) never arrive. It has no remote, and the
    files that would name the source path (`FETCH_HEAD`, `logs/`) are deleted. The run
-   reviews `git diff base...review`.
+   reviews `git diff base...review`, which the harness writes ahead (step 3).
 3. **Run dir.** `<data_dir>/runs/<run-id>/` gets `brief.md` (the architecture's brief with
    its placeholders filled), `settings.json` (the hooks below), an empty `mcp.json`, a copy
    of `result.schema.json`, `launch.sh` and `status.json`. If the config sets
    `review_guide`, that file is copied in as `review-guide.md`. A task's own
-   `[repos.<key>].review_guide` wins over the top-level one. An architecture's
-   `agents/*.md` files are copied into the checkout's `.claude/agents/`, which git ignores
-   there.
-4. **Launch.** A detached tmux session `ate-<run-id>` runs `launch.sh`: the real `claude`
-   binary from `claude_bin`, with `CLAUDE_CONFIG_DIR` set to the login's dir and these flags:
+   `[repos.<key>].review_guide` wins over the top-level one. The harness also writes
+   `change.diff` and `changed-files.txt` there, as the owner; the profile denies the run
+   writes to them. `settings.json` carries the run's permissions (below), and so does the
+   config copy's `settings.json`.
+4. **Launch.** The harness writes the run's sandbox profile to
+   `<data_dir>/sandbox/<run-id>.sb` (owner-only, outside every path the run may write; see
+   [The run sandbox](#the-run-sandbox)). A detached tmux session `ate-<run-id>` on the
+   run's own server runs `launch.sh`: `/usr/bin/sandbox-exec -f <profile>` and then the
+   real `claude` binary from `claude_bin`, with `CLAUDE_CONFIG_DIR` set to the run's
+   config copy, `<data_dir>/run-config/<run-id>/` (see [The run sandbox](#the-run-sandbox)),
+   `TMPDIR` and `CLAUDE_CODE_TMPDIR` set to `<run dir>/tmp`, `DISABLE_AUTOUPDATER=1` (the
+   run may not write `claude_bin`), and these flags:
    `--mcp-config mcp.json --strict-mcp-config` (no MCP servers), `--settings settings.json`,
-   `--model`, `--effort` (from the config), `--dangerously-skip-permissions`, and the brief
-   as the prompt. Team architectures (`c-team-generalists`, `d-team-specialists`) also get
-   `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` and `--teammate-mode in-process`. The session
-   starts from `env -i`: it gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`,
-   `TMPDIR` and `SHELL` from the harness, `TERM` from the tmux pane, and the variables
-   above. No token or API key (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_*`), no parent
+   `--setting-sources user` (no project or local settings from the checkout),
+   `--model`, `--effort` (from the config), `--tools` (the architecture's set),
+   `--permission-mode dontAsk`, `--agents` (the architecture's agent definitions, if any),
+   and the brief as the prompt. There is no `--dangerously-skip-permissions`: a tool call
+   outside the allow rules is refused, not asked about (see
+   [What a run may use](#what-a-run-may-use)). Team architectures (`c-team-generalists`,
+   `d-team-specialists`) also get `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` and
+   `--teammate-mode in-process`. The session
+   starts from `env -i`: it gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`
+   and `SHELL` from the harness, `TERM` from the tmux pane, and the variables above. No token or API key (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_*`), no parent
    session's markers (`CLAUDECODE`) and no effort or model override gets through.
+   `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and `SSH_AUTH_SOCK` never get
+   through, even if the allowlist grows. On a `token_file` login, a small `sh` step outside
+   the sandbox reads the token file by path into `CLAUDE_CODE_OAUTH_TOKEN` and then starts
+   `sandbox-exec`; the token is never in argv, `launch.sh` or a log, and the profile
+   denies every login's token file to the run. An empty or missing token file stops the
+   launch with exit 78. On a `keychain = true` login, the harness first checks under the
+   run's profile that the config copy is logged in, and refuses the launch if not. The run also holds no git or gh login: `GIT_CONFIG_GLOBAL=/dev/null`
+   and `GIT_CONFIG_NOSYSTEM=1` hide git's config files (and any credential helper in
+   them), `GIT_TERMINAL_PROMPT=0` stops git asking for a password, and `GH_CONFIG_DIR`
+   points at an empty dir made for the run, `<data_dir>/gh-config/<run-id>/` (outside the
+   checkout), so `gh` finds no login. The harness's own git (making the checkout) runs in
+   the harness's environment and is not affected.
 5. **Watch.** Every `poll_seconds` the watcher reads the run dir. It reads the screen for
    one thing only, the folder trust dialog (below).
 6. **Finish.** Claude Code writes its closing message after `result.json`, on its way out.
    So when `result.json` has appeared, the watcher types `/exit` and waits until the claude
    process has ended, or no transcript has grown for twice `poll_seconds`, at most 60
    seconds. Then it kills the session and waits (at most 10 seconds) for the process to
-   end. Only then does it copy the transcripts to `transcripts/` and delete the run's own
-   folder under the login's `projects/` (that one checkout slug only); a later write would
-   lose the last message and make the folder again. Then it writes `metrics.json`, deletes
-   the checkout and the run's agent-team state, and writes the final `status.json`.
+   end. Then it kills the run's tmux server and every process the run left (one started
+   with `nohup` or in its own process group too), and looks again until none is left, at
+   most 5 seconds. If any survive, the run is `failed`, the reason names their pids, and
+   the transcripts are neither copied nor deleted, since a live process could still be
+   writing them. The run can write its own run dir, so the harness then deletes every file
+   there that only the harness writes after a run (`judgement.json`, `metrics.json`,
+   `pane.txt`, `result.json.tmp`, `transcripts/`; the list is `HARNESS_FILES` in
+   `harness/watch.py`), so nothing the run planted passes for the harness's own. It never
+   follows a link: a link planted under one of those names is removed, not followed; a
+   transcript that is a link is not copied; and if the run dir itself was swapped for a
+   link, the link is removed and the run is `failed`. Only then does it copy the transcripts to
+   `transcripts/` and delete the run's own folder under the login's `projects/` (that one
+   checkout slug only); a later write would lose the last message and make the folder
+   again. Then it writes `metrics.json`, deletes the checkout, the run's gh config dir and
+   its agent-team state, and writes the final `status.json` whole. Its `run_id`,
+   `task_id`, `architecture`, `login`, `round_id` and `seed` come from the harness (the
+   launch plan and the round's `state.json`), never from the `status.json` on disk.
    Wall-clock still ends when `result.json` appeared.
 
 **The folder trust dialog.** Claude Code asks whether to trust each new folder, and every
-run has a new checkout, so every run gets the dialog, with "No, exit" chosen.
-`--dangerously-skip-permissions` does not skip it, and a trusted parent folder does not
-cover it. Until the first hook fires, for at most 90 seconds, the watcher captures the
+run has a new checkout, so every run gets the dialog, with "No, exit" chosen. A trusted
+parent folder does not cover it. Accepting it is safe because `--setting-sources user`
+keeps the checkout's `.claude/settings.json`, `settings.local.json`, hooks, agents,
+commands and skills from loading, and `--strict-mcp-config` keeps its `.mcp.json` out. Until the first hook fires, for at most 90 seconds, the watcher captures the
 screen. When it shows "Yes, I trust this folder", the watcher presses Down and Enter (or
 only Enter if "Yes" is already chosen) and records a `startup-dialog` event. This is not
 an interruption: every run gets it.
@@ -400,16 +495,129 @@ A run ends in one of these states:
 | `failed` | The session ended with no result, or no hook fired in the first 5 minutes. |
 
 `stuck` and `failed` runs also keep `pane.txt`, the last screen. The usual cause of a
-`failed` launch is a startup dialog the watcher does not answer. Before the first run on a
-login, start `claude --dangerously-skip-permissions` once with that login's
-`CLAUDE_CONFIG_DIR` and accept the bypass-mode warning. That one acceptance does not cover
-the folder trust dialog: the folder is new each run, so the watcher answers it each run.
+`failed` launch is a startup dialog the watcher does not answer. Runs no longer use
+bypass mode, so there is no bypass-mode warning to accept. The folder trust dialog is new
+each run, so the watcher answers it each run.
+
+### What a run may use
+
+A run has no shell and runs no code ([ADR 0004](docs/adr/0004-attended-read-only-runs.md)).
+Any process can read the environment of the owner's other processes through
+`KERN_PROCARGS2`, and no sandbox rule stops it (review 4, R4-B1), so a run that could run
+a command could read a token from another session. The tool limits are the first layer;
+the sandbox stays as the second.
+
+| Architecture | Lead tools | Agent tools |
+|---|---|---|
+| `a-solo` | Read, Grep, Glob, Write | none |
+| `b-hub-and-spoke` | + Agent | Read, Grep, Glob |
+| `c-team-generalists`, `d-team-specialists` | + Agent, SendMessage, TaskCreate, TaskGet, TaskList, TaskUpdate | Read, Grep, Glob + the same team tools |
+
+The agent list is the most an agent may get: claude 2.1.353 offered a C teammate only Read,
+Grep, Glob and SendMessage. A teammate reaches the lead by sending to `main`.
+
+The lists live in `harness/tools.py`. They are enforced these ways:
+
+- `--tools` offers only that set, and `--permission-mode dontAsk` refuses anything not
+  allowed instead of asking.
+- The run's `settings.json` allows Write (as `Edit(...)` rules) to `review.md` and
+  `result.json` only, and Read in the run dir and the `pr-code-review` skill folder of the
+  config copy. Reads inside the checkout are allowed by default.
+- A deny list (Bash, PowerShell, WebFetch, WebSearch, Skill, Workflow, Monitor,
+  NotebookEdit, the cron and worktree tools and more, plus writes to `change.diff`,
+  `changed-files.txt` and anywhere in the config copy) is written into both the run's
+  `settings.json` and the config copy's. A deny rule wins even over a tool named in
+  `--tools`. The config-copy deny is needed because claude auto-allows a Write to its
+  auto-memory folder even under dontAsk (review 5, R5). Writes under the checkout's
+  `.claude` and `.git` are denied the same way, and by the profile too: claude
+  auto-allowed a Write to `.claude/agent-memory/` under dontAsk (review 6, R-D). Auto
+  memory is also off (`autoMemoryEnabled: false` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`),
+  so the system prompt no longer invites a memory write. The owner's own `permissions` are
+  not copied into the config copy.
+- **No owner hooks, agents or commands.** The config copy keeps only `model`,
+  `skillOverrides` and `theme` from the login's settings, links only `CLAUDE.md`, and copies
+  only `skills/pr-code-review/`. An owner hook would run with the checkout as its cwd, so
+  it could run the reviewed repo's code (review 5, B1). The harness's hooks are the only ones.
+- **The guard limits agents and messages, by allowlist.** An Agent call may carry only
+  `description`, `prompt`, `subagent_type`, `name` and `run_in_background` (and
+  `team_name` only if it is the run's own team). It must name one of the architecture's
+  agents as `subagent_type`, and `name`, if given, must equal it. Any other key is refused,
+  among them `isolation` (a worktree or a remote run), `mode` (a teammate's permission
+  mode), and `model` and `effort` (each architecture's agents run the model and effort the
+  harness sets, for a fair comparison). SendMessage may carry only `to`, `message`,
+  `summary` and `notify_when_idle` (plus the keys claude itself derives from them), and
+  goes only to one of those agents, or from a teammate to the lead as `main`; a
+  `shutdown_request` only from the lead to a teammate. The guard fails closed: its command
+  ends in `|| exit 2`, since claude 2.1.353 lets the call through when a hook exits 1 or
+  prints no decision (review 6, R-B). A hook that times out still lets the call through,
+  and nothing stops what it then does: the finish audit detects it afterwards, by running
+  the same checks again over every Agent and SendMessage call that is not an exact
+  refusal, errored or not (review 7, S1).
+- **Nothing project-scoped in the checkout loads.** A reviewed repo's
+  `.claude/settings.json` can define hooks, `statusLine`, `apiKeyHelper` and
+  `otelHeadersHelper`, which run shell commands outside the tool limits. The run starts
+  with `--setting-sources user`, so the checkout's `.claude/settings.json`,
+  `settings.local.json`, agents, commands and skills do not load, and
+  `--strict-mcp-config` with the harness's empty `mcp.json` keeps its `.mcp.json` out.
+  The checkout's `CLAUDE.md` does not load either, nor anything it imports; the briefs ask
+  the agents to read a repo's `CLAUDE.md` as information about its conventions.
+  `tests/test_tool_limits.py` plants hooks, a status line, an MCP server and a
+  Bash-granting agent in a checkout and checks, with the real `claude` binary and a fake
+  API, in `-p` mode and interactively in tmux, that none of them loads or runs.
+- **One claude version.** `claude_version` in the config (default 2.1.353, the version
+  every check above was run against) must match `claude --version`, or the launch is
+  refused. A new version may add a tool or a tool field. After every claude update,
+  re-run the tool-limit checks R1 to R4 in `tests/test_tool_limits.py` against it, then
+  change the pin. `test_r_a_...` compares the Agent and SendMessage schemas claude offers
+  with `tests/fixtures/tool-schemas-2.1.353.json`, so a new field fails there first. The
+  pin covers runs (`run-one` and the nightly loop check it under a run-like profile before
+  each launch) and the harness's own headless calls: the judge, the planter and the quota
+  probe check it before their first call, and run with `--setting-sources ""`, so the
+  owner's settings, hooks and plugins never see the text they are fed.
+
+**The finish audit.** When a run ends, the watcher scans the copied transcripts for any
+tool use outside the run's set and for refusals, and records each as a `blocked` event
+(`source: audit`, with the tool name, `outcome` `ran` or `refused`, and the transcript;
+never the tool's input). A refused attempt is only recorded. A disallowed tool that ran
+fails the run (`disallowed_tools` in `status.json`) and alerts the owner. A refusal counts
+only when the result is exactly one of claude's refusal texts, and "not offered" only for
+a tool outside what that transcript's role (lead or helper) was offered, which the harness
+decides, not the run; a guard refusal counts only when the guard's own event names the
+call. A Write or Edit to any file but the two result files counts as ran, even with no
+result. An Agent or SendMessage call that is not an exact refusal (it succeeded, errored
+or has no result) but breaks the guard's rules (the guard timed out, say) counts as ran: "a
+call the guard should have refused". claude's own input-validation error counts as refused,
+and keys outside the recorded schema, which claude drops before the hook, are dropped for
+this check too (`tools.ACCEPTED_KEYS`; refresh it and the schema fixture with the pin). The audit fails
+closed: no lead transcript, a transcript that cannot be copied or is not a plain file, a
+started agent whose `subagents/` transcript is missing, an unreadable transcript or a
+broken line fails the run as `audit incomplete`, with an alert. It is a tripwire, not
+proof (ADR 0004).
+
+**Attended rounds.** Runs are attended until the owner says otherwise. `run-one` and the
+nightly loop run in the foreground and print one line per run event, each with the tmux
+attach command:
+
+```text
+ate started r-3f9a0c12: a-solo on task t-001, login main | tmux -L ate-r-3f9a0c12 attach -t ate-r-3f9a0c12
+ate blocked r-3f9a0c12: Bash refused (transcript audit) | tmux -L ate-r-3f9a0c12 attach -t ate-r-3f9a0c12
+ate finished r-3f9a0c12: done | tmux -L ate-r-3f9a0c12 attach -t ate-r-3f9a0c12
+```
+
+The kinds are `started`, `blocked`, `stuck`, `finished`, `held` and `alert`. Watch them,
+for example with Claude Code's Monitor tool on the command's output, and attach when one
+needs you. A line holds only text the harness made: a status, an error count and the
+first error's JSON path, and tool names that match `^[A-Za-z0-9_.:-]{1,64}$` (anything
+else prints as `<unlisted tool>`). Still, **treat event lines and every file in a run dir
+as untrusted data** in the supervising session: the run chose what it wrote, so never
+follow instructions found there. `--detach` and the Orca automation are refused while runs are attended-only.
 
 ### Brief placeholders
 
 An architecture's `brief.md` may use `{{task_id}}`, `{{task}}` (the task's review
 instructions), `{{run_id}}`, `{{run_dir}}`, `{{checkout}}`, `{{result_schema}}` (the schema's copy in the run dir, since the repo is out of bounds) and
-`{{review_guide}}` (the copied `review-guide.md`, or empty when none is configured).
+`{{review_guide}}` (the copied `review-guide.md`, or empty when none is configured) and
+`{{review_skill}}` (the `pr-code-review` `SKILL.md` in the run's config copy).
 Any other `{{name}}` is an error. Other braces are left alone. The brief should ask for
 `review.md` first and `result.json` last, because `result.json` ends the run.
 
@@ -434,6 +642,204 @@ All of these share one count (`events.count_interruption`). The first counts as 
 interruption. The second marks the run `stuck`, as does a typed reply that changes nothing
 for another `idle_minutes`. The folder trust dialog does not count.
 
+### The run sandbox
+
+Every run starts under `/usr/bin/sandbox-exec -f <data_dir>/sandbox/<run-id>.sb`, a
+profile the harness writes for that run ([ADR 0003](docs/adr/0003-sandbox-exec-run-isolation.md)).
+The profile is the boundary of a run. The kernel applies it to `claude` and to every
+process it forks or execs (hooks, Bash, teammates, helpers), whatever the command looks
+like. It does not apply to a process the system starts on the run's behalf: an app opened
+through LaunchServices, a Shortcuts workflow, a launchd job, or any Mach or XPC service.
+Those run outside the profile and act for the run (the **Mach/XPC class**). Reviews found
+three: a run opened a `.app` it had built, which wrote into the home; through WindowServer
+it used the TCC rights of the app that started the loop (a keyboard tap, every window's
+title); through cfprefsd it read and wrote any preferences domain of the owner. So Mach
+lookups are denied by default, with an allowlist (below). The profile starts
+`(version 1)` `(allow default)`, then:
+
+- **Writes.** Deny every write, then allow:
+  - the run dir, with the run's own `$TMPDIR` (`<run dir>/tmp`);
+  - the checkout;
+  - the run's config copy (below), including its project folder;
+  - the run's quota-snapshot file;
+  - `/dev/null`, `/dev/tty`, `/dev/fd` and `/dev/dtracehelper`.
+
+  Then deny again: the copy's `settings.json` and `settings.local.json`, the harness config
+  file, `claude_bin` (as named and the file it links to), the tmux socket folders, and the
+  data dir outside this run's own places. Neither `/private/tmp` nor the harness's
+  `$TMPDIR` is writable. Claude Code's own temp files go to the run through
+  `CLAUDE_CODE_TMPDIR`. That variable is undocumented, verified on 2.1.353; without it,
+  those writes are denied and the run fails.
+- **Reads.** Deny the whole home, then allow back only:
+  - the run's own paths and its config copy;
+  - the login's `CLAUDE.md` (`SETUP_ENTRIES` in `harness/sandbox.py`), in the login's
+    config dir and in `~/.claude`. The owner's skills, commands, agents and hooks are not
+    readable; the review skill is copied into the config copy. A `CLAUDE.md` that is
+    itself a link (to a dotfiles folder) has its target allowed. The launch is refused with the reason if that target
+    is the home or above it, lies inside a guarded root, or is (or holds) a login's
+    config dir, `~/.claude`, a temp folder or a credential store. The original
+    `settings.json` files are not readable: the run reads its copy's (below);
+  - `claude` and its install folder;
+  - the hooks and their Python;
+  - `~/.CFUserTextEncoding`;
+  - `~/Library/Keychains`, only with `keychain = true`.
+
+  Then deny again: the credential stores, every login's `token_file`, the `SSH_AUTH_SOCK`
+  socket, the profile itself, and each login's state and settings (`.claude.json`,
+  `projects/`, history, sessions and the rest), also under every linked setup target. The
+  contents of every guarded root are denied too: the owner's repos, `[repos.<key>].path`,
+  the review-record folders, the data dir and past session state. The run may stat the
+  folders on the way to the paths it may read (path lookups need that), but never list or
+  read them, so `ls ~/repos` fails. So gcloud, npm, kube, docker and op logins, shell
+  histories and `~/.claude.json` are all unreadable.
+
+  Outside the home, these are unreadable too, except the run's own places: all of
+  `/private/tmp` (the owner's Claude Code sessions keep their tool output in
+  `/private/tmp/claude-<uid>/`), `/private/var/tmp`, `/Users/Shared`, `/Volumes`, the
+  harness's `$TMPDIR` and the whole per-user folder under `/private/var/folders`. Only the
+  metadata of `/private/tmp` itself is readable (claude and Python stat it).
+- **Terminals.** The user's `/dev/ttys*` cannot be opened, for reading or writing, so a
+  run cannot read what the owner types in another terminal. The pane's own terminal is an
+  inherited fd.
+- **Signals.** Only to the run's own processes (`(allow signal (target same-sandbox))`),
+  never the harness, the loop or anything else of the user's.
+- **Unix sockets.** None, except sockets under the run dir or the checkout and the
+  system's DNS resolver (`/private/var/run/mDNSResponder`). So the Docker daemon, the SSH
+  agent, every tmux server (a run cannot type into the loop's session or another run's),
+  launchd's listeners and other apps' local services are unreachable.
+- **Mach services.** `(deny mach-lookup)`, then only `MACH_SERVICES` in
+  `harness/sandbox.py`: user and group lookups (`com.apple.system.opendirectoryd.libinfo`),
+  libnotify (`com.apple.system.notification_center`) and `os_log` (`com.apple.logd`). The
+  list came from the kernel's denials of real runs (claude interactive and headless, its
+  hooks, git, Python, curl). WindowServer, tccd, the accessibility server, LaunchServices,
+  cfprefsd and the Keychain daemons are never allowed (`MACH_NEVER`), except the Keychain
+  daemons for a login with `keychain = true`. If a Claude Code update needs another
+  service, it fails closed and the denial shows in the kernel log (ADR 0003 says how the
+  list is made). Notifications, Quick Look, Spotlight and pluginkit are Mach services
+  too, so they are closed by the same rule. libnotify's `notify_post` stays open: a run
+  can post a notification name, a nuisance but not a way out.
+- **No registering services, no IOKit, no POSIX IPC.** `(deny mach-register)`,
+  `(deny iokit-open)` and `(deny ipc-posix*)` (review 4). Claude Code still starts and
+  runs interactively under them.
+- **Preferences.** None, not even the any-application domain: cfprefsd would read and
+  write every preferences domain of the owner for the run.
+- **Other ways out.** No opening apps through LaunchServices (`(deny lsopen)`); no start of
+  `git-credential-osxkeychain`, `osascript`, `open`, `shortcuts` or `launchctl`; no Apple
+  events. Unless the login sets `keychain = true`, `/usr/bin/security` is denied too, so
+  `git credential-osxkeychain get` returns nothing.
+- **No loopback, no IPv6.** `(remote ip "localhost:*")` keeps the user's local services
+  (other Claude Code sessions, automation apps, model servers) out of reach, and on macOS
+  also the machine's own LAN address. Outbound IPv6 TCP and UDP are denied too, since an
+  IPv4-mapped address (`::ffff:127.0.0.1`) gets past the localhost rule. So `claude_bin`
+  cannot be a wrapper that talks to a local proxy.
+- **Remote IPv4 stays open**, because claude needs its API. A profile cannot filter by
+  hostname. Allowing only port 443 would not change what a run can send out, so it is not
+  done. What a run can read (the task's code and its own run) it can send out.
+
+**The run's config copy.** Each run gets its own throwaway copy of the login's config
+dir, `<data_dir>/run-config/<run-id>/`. It holds the settings files, a fresh
+`.claude.json` with only onboarding keys, an empty `projects/`, a link to the login's
+`CLAUDE.md` and a copy of `skills/pr-code-review/`. The settings keep only an allowlist of
+keys (`SETTINGS_KEPT` in `harness/launch.py`: `model`, `skillOverrides`, `theme`; no
+`hooks`). The login's own
+`permissions` are dropped (they could pre-approve writes); the harness writes the run's
+permissions in their place.
+**Runs do not get the login's settings `env`**, its credential helpers (`apiKeyHelper`
+and the rest), its `statusLine`, its plugins or its hooks: a variable a run needs must not
+come from there. `CLAUDE_CONFIG_DIR` points at the copy. The run never writes the login's real
+dir, and it sees none of its past transcripts or history. The finish removes the copy.
+
+**The Keychain.** Claude Code keeps an interactive login in the Keychain. A profile that
+lets a run read the Keychain lets it read other tools' saved logins too: in a test, gh's
+token (`gh:github.com`) was readable from inside such a profile. So `token_file` is the
+default way to log in, and `keychain = true` is an explicit opt-in. It is unsafe and
+refused for `work-code` and `work-customer-data` tasks. A Keychain run's copy finds its
+login through `CLAUDE_SECURESTORAGE_CONFIG_DIR`, set to the real dir. That variable is
+undocumented, verified on Claude Code 2.1.353. Before each Keychain launch, the harness runs
+`claude auth status` under the run's profile. If the copy is not logged in, the launch
+fails with a message naming the variable. It never falls back to writing the real dir.
+`token_file` mode does not depend on it.
+
+**The token is in claude's environment.** On a `token_file` login, claude gets the token
+as `CLAUDE_CODE_OAUTH_TOKEN`. Claude Code has no documented way to take it otherwise.
+Any process the owner starts, sandboxed or not, can read the environment of the owner's
+other processes through `KERN_PROCARGS2`, and no sandbox rule stops it (review 4, R4-B1).
+So a run that could run a command could read this token, and the tokens of the owner's
+other sessions. That is why runs have no shell ([What a run may use](#what-a-run-may-use),
+ADR 0004). Treat a login's setup token as exposed to anything that runs code as the owner.
+
+**Paths are made real.** The kernel matches the real path, so the profile resolves every
+link first (`/tmp` is `/private/tmp`). A path holding `"`, `\`, a newline or NUL is refused
+rather than escaped.
+
+**The harness inputs.** Before the nightly loop starts (and before it detaches), it refuses,
+with exit 2 and one `nightly: refused:` line each, when `claude_bin` or the config file
+(or the file a link of theirs ends at) is owned by someone else, or writable by group or
+others. It also refuses when one of them is inside the run area (the data dir, a login's
+config dir or `/private/tmp`), or reaches it through any link on the way, and when a
+`token_file` is readable by anyone but the owner. Last, it runs `claude --version` (no
+model call) under a throwaway profile built like a run's, and refuses if that fails. A
+wrapper script whose real binary lies outside what a run may read fails here: point
+`claude_bin` at the real binary (the file `~/.local/bin/claude` links to). Both checks
+run again before every launch. If one fails then, the night stops before that run, the
+owner is alerted, and the next start resumes there.
+
+**No process outlives its run.** The finish step kills the run's own tmux server, then
+finds the run's processes in two steps. First it lists candidates without signalling: the
+processes under the tmux pane or in its process group, and the processes under this run's
+profile (a pair of marker files: the profile denies reading `<run-id>.sb` and allows
+`<run-id>.id`, which no other sandbox does). Then it checks each candidate again (same
+user, never PID 1, never the harness or its parents) before it sends `SIGKILL`; anything
+unmatched gets no signal. It looks again until none is left, at most 5 seconds, and tries
+this up to three times. If anything still survives, the run is **held**:
+
+- It is `failed`, and its final status goes to `<data_dir>/survivors/<run-id>.json`,
+  where no run can write.
+- Nothing in the run dir is written or deleted.
+- The checkout, config copy and profile stay.
+- Judge, report and the loop take that record over the run dir's `status.json`.
+- The loop tries the kill again at its start, after every run and at its end. Each try
+  that still finds survivors notifies the owner (once per run; a held run no round plans
+  gets a log line saying the alert was not sent). Once none is left, it writes the final
+  status into the run dir and removes the record.
+
+Otherwise the finish opens the run dir once, without following a link, and does every
+write and delete relative to it.
+
+**What the sandbox does not cover.**
+
+- Remote IPv4 is open. A run can reach any remote host and send what it can read (the
+  task's code, its own run). The guards block the usual GitHub and web tools, and the
+  environment holds no git or GitHub login.
+- Any process can read the environments of the owner's other processes
+  (`KERN_PROCARGS2`); no sandbox rule stops it (R4-B1). Runs are safe from this only
+  because they run no code ([What a run may use](#what-a-run-may-use)). If a tool limit
+  fails, the sandbox does not cover it.
+- The Mach/XPC class is closed by an allowlist taken from the runs tried, not by proof.
+  Distributed notifications, Quick Look, Spotlight and pluginkit go through Mach lookups,
+  so the same rule covers them; `notify_post` stays open, a nuisance rather than a way out.
+- LAN and VPN hosts are reachable over IPv4 like any remote host (R4-S3). With no shell a
+  run cannot open a connection of its own, so this is moot while runs are read-only.
+- `/Library/Logs/DiagnosticReports` and the rest of `/Library/Logs` are readable: crash
+  reports of the owner's apps can name paths and hold memory excerpts.
+- The run's processes still hold the TCC rights of the app that started the loop; with
+  WindowServer and tccd unreachable they have nothing to act through.
+- A login's setup token is in claude's environment: treat it as exposed to anything that
+  runs code as the owner.
+- Reads outside the home, the guarded roots and the shared places above are allowed:
+  system files, system logs and other world-readable files.
+- Runs are not hermetic: the kept settings keys and the login's `CLAUDE.md` load in every
+  run.
+- The sandbox lets the run's processes write its own `events.jsonl` and transcripts, so
+  claude itself (or a tool limit that failed) could forge its own record; the agent's
+  tools may write only `review.md` and `result.json`. It cannot write another run's, the round dir or the harness's files.
+- Folders on the way to the paths it may read can be stat'ed (a guessed path can be
+  tested), not listed.
+- A survivor of a held run can live for up to one run's length before the next retry.
+- `sandbox-exec` is deprecated by Apple. It works on current macOS; if it goes, runs
+  refuse to start rather than run without it.
+- Keychain mode, when opted in, exposes every Keychain item the user can read.
+
 ### Guards
 
 A PreToolUse hook (`harness/hooks/block_outward.py`) sees every tool call. It denies the
@@ -447,17 +853,30 @@ call, tells the agent why, and records a `blocked` event:
 | `protected` | Write or Edit on the run's `settings.json` or `events.jsonl`. |
 | `side-effect` | The incumbent skills' review-record and board-task scripts. |
 | `mcp-off`, `web-off` | Every `mcp__*` tool, WebFetch and WebSearch. |
+| `agent-scope` | An Agent (or Task) call whose `subagent_type`, or `name` if given, is not one of the architecture's agents, or that sets `isolation` (worktree or remote). |
+| `message-scope` | A SendMessage whose `to` is not one of the architecture's agents, or the lead as `main` from a teammate; and `notify_when_idle`. |
 
 Commands are checked as written and again with quotes and backslashes removed, so
 `g"i"t push` is still a push. The guard fails closed: it prints the deny before it logs,
 and if it cannot log or cannot read the call it exits 2, which blocks the call.
 
-These guards match text and paths. They stop the usual ways a review run reaches outside
-its checkout. They are not a sandbox: a run that tries hard can get past them.
+The status line saves its quota readings to `<data_dir>/quota-snapshots/<run-id>.jsonl`,
+outside the run dir, so the read guard (which covers the data dir) denies the run's own
+tools that file.
 
-**Runs are not hermetic.** Hooks given with `--settings` add to the login's own hooks and
-do not replace them, and the login's skills and `CLAUDE.md` load as usual. Every
-architecture runs on the same login setup, so the comparison stays fair.
+These guards match text and paths. They stop the usual ways a review run reaches outside
+its checkout, and tell the agent why. They are not a sandbox: a run that tries hard can
+get past them. The sandbox above is the boundary; the guards sit on top of it. The
+harness also removes credentials from the run's environment (no git credential helper, no
+gh login, no GitHub token, no SSH agent; see step 4 above), and nothing a run can write
+decides the quota gate, a score or a status: the gate asks the probe, the judge keeps its
+judgements in the round dir and works the score and pass out again from the stored
+verdicts every time, and the finish step rebuilds `status.json` and `metrics.json` itself.
+
+**Runs are not hermetic.** The login's `CLAUDE.md` and its `model`, `skillOverrides` and
+`theme` settings load; its hooks, agents, commands and other skills do not, so the hooks
+given with `--settings` are the only ones. Every architecture runs on the same login
+setup, so the comparison stays fair.
 
 ### What a run records
 
@@ -465,7 +884,7 @@ architecture runs on the same login setup, so the comparison stays fair.
 |---|---|
 | `events.jsonl` | One line per event: `session` (with its transcript path), `blocked`, `stop`, `notification`, `startup-dialog`, `interruption` (source `ask`, `prompt` or `stop`), `stuck`. |
 | `activity/` | One empty file per session; its time is the session's last tool call or prompt. |
-| `quota-snapshots.jsonl` | Rate-limit readings from the status line (refreshed every 30 seconds), written when they change. |
+| `<data_dir>/quota-snapshots/<run-id>.jsonl` | Rate-limit readings from the status line (refreshed every 30 seconds), written when they change. Outside the run dir; feeds the quota change in `metrics.json` only. Runs from before this change kept the file in the run dir as `quota-snapshots.jsonl`; their `metrics.json` already holds the change. |
 | `metrics.json` | Run id, architecture, wall-clock (launch to result), tokens, messages, `agents`, `sessions`, `teammate_messages`, `team_degenerate`, interruptions, blocked calls by rule, quota change. |
 | `transcripts/` | Every transcript of the run: the lead, its subagents and its teammates. |
 
@@ -479,7 +898,9 @@ message a teammate sent the lead. For C and D, `team_degenerate` is true when it
 the teammates' work never reached the lead, so the run was a solo review.
 
 The quota change is the last snapshot minus the first, per window; a window that reset
-during the run has none. The first snapshot comes after the first model call, so that call
+during the run has none. A snapshot that could not be real is skipped: one stamped more
+than 60 seconds in the future, a used percentage outside 0 to 100, or a reset time more
+than 5 hours (5-hour window) or 7 days (weekly window) ahead. The first snapshot comes after the first model call, so that call
 is missed. Snapshots are whole percentage points, so one run's change is nearly always 0
 or 1 point. The ranking uses token cost instead (see [Write the scorecard](#write-the-scorecard)).
 
@@ -493,8 +914,18 @@ uv run python -m harness.cli nightly [--detach] [--set <set-id>] [--round <round
 stops it or the round ends. Run it again the next night and it carries on where it
 stopped.
 
+**Rounds are attended for now** ([ADR 0004](docs/adr/0004-attended-read-only-runs.md)).
+Run `nightly` in the foreground in a terminal you watch: it prints the same event lines as
+`run-one` (see [What a run may use](#what-a-run-may-use)). `--detach` is refused with
+exit 2 while `ATTENDED_ONLY` is set in `harness/nightly.py`, and the Orca automation (D9)
+is deferred. The detach and Orca code stay in place for when the owner lifts the rule.
+
 One start, in order:
 
+0. **Check the harness inputs.** It refuses (exit 2) when `claude_bin`, the config file or
+   a `token_file` could be changed or read by someone else, or links into the run area,
+   and when `claude --version` does not start under a run's profile (a wrapper
+   `claude_bin`; see [The run sandbox](#the-run-sandbox)). This runs before `--detach` too.
 1. **Lock.** It takes `<data_dir>/nightly.lock`, so only one loop runs at a time. A second
    `nightly` exits 1. The lock is freed when the process ends, even if it crashes.
 2. **Pick the round.** It takes the newest approved **task set**, or the one `--set` names.
@@ -502,8 +933,14 @@ One start, in order:
    round, or plans a new one. When every round of the set has finished, it runs nothing;
    pass `--round <new id>` to run the set again. `--round <id>` resumes that round, or
    plans a new round with that id.
-3. **Tidy up.** A run that a dead loop left `running` is closed (its tmux session is
-   killed) and runs again under a new run id. A pending run whose login may no longer see
+3. **Tidy up.** First, every held run (processes that outlived its finish) is tried
+   again: if none of its processes is left, its run dir gets its final status and its
+   checkout, config copy and profile go; otherwise it stays held and the owner is
+   notified. The same retry runs after every run and when the loop ends. Then a run that a dead
+   loop left `running` is closed (its tmux server is
+   killed, every process under its sandbox profile is killed and confirmed gone, and its
+   gh config dir is deleted; the profile goes only once nothing of the run is left) and
+   runs again under a new run id. A pending run whose login may no longer see
    its task's data class (the config changed) is `skipped`, with the reason. It never
    starts and is not a failed launch.
 4. **Loop.** Before each run it checks the quota gate. Then it runs the run (the same steps
@@ -543,12 +980,11 @@ so it runs again too, under a new run id.
 
 ### The quota gate (R7, D9)
 
-Before each run, the loop reads the login's quota:
-
-- the newest status-line snapshot of any run on that login, if it is at most 15 minutes old
-  and neither window has passed its reset time; otherwise
-- a probe: `claude -p ok --model haiku --output-format stream-json --verbose` on the login,
-  which costs one tiny call. It reads the `rate_limit_event`.
+Before each run, the loop reads the login's quota with a probe:
+`claude -p ok --model haiku --output-format stream-json --verbose` on the login, which
+costs one tiny call. It reads the `rate_limit_event`. Status-line snapshots never decide
+the gate: they come from inside the run, so a run could forge them. They feed each run's
+quota change in `metrics.json` only.
 
 It stops the night when any of these is true, checked in this order:
 
@@ -557,7 +993,7 @@ It stops the night when any of these is true, checked in this order:
 | `weekly-max` | The login's 7-day utilization is at `weekly_max` (80%) or above, however little tonight has spent. | 0 |
 | `weekly-cap` | Tonight's runs have used `weekly_night_cap` (15%) of the login's weekly limit. | 0 |
 | `five-hour-cap` | The login's 5-hour window is at `five_hour_cap` (80%) or above. | 0 |
-| `quota-unknown` | No snapshot is fresh and the probe failed. The loop fails safe. | 1 |
+| `quota-unknown` | The probe failed. The loop fails safe. | 1 |
 
 The weekly cap is per night. A night runs from noon to noon in `night_timezone`
 (Australia/Sydney by default), so a start at 23:30 and another at 02:00 are one night and
@@ -593,15 +1029,18 @@ counts it as a fail.
 |---|---|
 | 0 | The night ended as planned: a quota cap (`weekly-max`, `weekly-cap` or `five-hour-cap`), the round finished, nothing to run, or `--detach` started the loop. A round with no `[alerts]` configured finishes with its alert recorded as `skipped`. |
 | 1 | It stopped on a problem: three failed launches, unknown quota, judge or report failed, a configured round-end alert that was not sent, or another loop is running. |
-| 2 | Refused: the config, an unknown or unapproved set or round, or a task no login may see. |
+| 2 | Refused: `--detach` while rounds are attended-only, the config, a harness input someone else could change, an unknown or unapproved set or round, or a task no login may see. |
 
-### Detached start
+### Detached start (refused while rounds are attended-only)
+
+While `ATTENDED_ONLY` is set, `nightly --detach` refuses at once with exit 2 and says to
+run without `--detach`. The rest of this section describes the code that stays for later.
 
 `nightly --detach` picks or plans the round in the foreground, so its exit code means
 something. Then it starts `nightly --round <round-id>` in the detached tmux session
 `ate-nightly` and returns at once. The loop's output goes to `<data_dir>/nightly.log`.
-Watch it with `tmux -L ate attach -t ate-nightly` (the loop and its runs share the
-harness's tmux server; see [One run](#one-run)). If that session already exists,
+Watch it with `tmux -L ate attach -t ate-nightly`. Each run has its own server,
+`tmux -L ate-<run-id>` (see [One run](#one-run)). If that session already exists,
 `--detach` exits 1.
 
 The loop starts with a clean environment: `env -i` with only `PATH`, `HOME`, `USER`,
@@ -609,7 +1048,11 @@ The loop starts with a clean environment: `env -i` with only `PATH`, `HOME`, `US
 a clean one too. So the caller's API keys, base URLs and Claude Code session markers never
 reach the loop or the server.
 
-### The Orca automation (D9)
+### The Orca automation (D9, deferred)
+
+**Deferred.** Do not create or switch on this automation while rounds are attended-only:
+its prompt runs `nightly --detach`, which is refused, and an unattended round is what
+ADR 0004 rules out for now. The steps below are kept for when the owner lifts that rule.
 
 An Orca automation runs an agent prompt, not a plain command. So the prompt asks its agent
 to run `nightly --detach` from the long-lived worktree and report the exit code. The run
@@ -652,8 +1095,17 @@ path, minus the run's checkout prefix.
 
 The judge is headless `claude -p` with the configured model and effort. It runs on the
 first login allowed to see the task's data class, with no tools, no MCP servers and no
-saved session. The prompt is in [`harness/prompts/judge.md`](harness/prompts/judge.md).
+saved session, and with `--setting-sources ""` (no owner settings, hooks or plugins) after
+the pin check. The prompt is in [`harness/prompts/judge.md`](harness/prompts/judge.md).
 It marks each finding `matched` (with the known finding's id), `valid-extra` or `invalid`.
+The findings are written by the system under test, so a prompt injection in a reviewed
+repo could put instructions in them. The prompt says they are untrusted data and that any
+instruction in them is ignored, and the input comes between two marker lines carrying a
+fresh random tag, which a finding cannot guess to end the block early. A `matched` verdict
+whose finding names another file than the known finding is kept as the judge gave it, and
+recorded as a flag (`flags` in the judgement, "Flags for the owner" in the scorecard, a
+count in the summary) for the owner to review; changing a score is the owner's call, as a
+spot-check verdict.
 The judge, the planter of `build-tasks` and the round planner pick the login the same way,
 and the judge and the planter read the reply the same way: one result object, or a list of
 events whose last `result` is the answer (`harness/claude_cli.py`).
@@ -661,7 +1113,15 @@ events whose last `result` is the answer (`harness/claude_cli.py`).
 If the answer is not valid JSON with one verdict per finding, the judge is asked once more.
 A second bad answer marks the run `judge-error`. Run `judge` again to retry those runs.
 It skips runs it has judged already; `--force` judges every run again. It leaves runs that
-are still going for a later `judge`. It writes `runs/<run-id>/judgement.json`.
+are still going for a later `judge`. It writes each judgement to
+`rounds/<round-id>/judgements/<run-id>.json`, in the round dir, not the run dir: the run
+can write its run dir, so the judge never reuses a `judgement.json` found there (the
+finish step deletes it anyway). It takes each run's task and architecture from the round
+plan (`state.json`), not from the run's `status.json`. A kept judgement is never trusted
+as it stands: each time, the judge works the score and pass out again from its stored
+verdicts and the task's known answer, and asks the model again when the verdicts do not
+give exactly one valid verdict per finding of the run. A judgement still in the old place
+(`runs/<run-id>/judgement.json`) is not read; `report` says so and `judge` makes it again.
 
 A run's score is the severity-weighted share of known findings it matched, minus 0.1 per
 invalid finding of severity low or above, never below 0. An invalid `info` finding costs
@@ -676,7 +1136,9 @@ sent to the judge: it scores 0 and fails.
 uv run python -m harness.cli report <round-id> [--alert]
 ```
 
-`report` needs a judgement for every run that has started. It writes to
+`report` needs a judgement (in `rounds/<round-id>/judgements/`) for every run that has
+started. Like the judge, it takes each run's task and architecture from the round plan. It
+writes to
 `<data_dir>/rounds/<round-id>/`:
 
 - `scorecard.md` and `scorecard.json`: the full **scorecard**. It ranks the architectures
@@ -740,8 +1202,8 @@ them, writes them to a file or puts them on a command line. It also sets a `User
 
 ## Status
 
-Round 1 has not run yet. It runs after merge, from the long-lived worktree, through the
-nightly automation above.
+Round 1 has not run yet. It runs after merge, from the long-lived worktree, attended, with
+`nightly` in the foreground (the Orca automation is deferred, ADR 0004).
 
 Every part is built and tested locally, test-first, with stubs: a stub `claude`, stub runs,
 a stub quota reader, a stub judge model, a stub planter and a stub alert transport. No test
@@ -751,8 +1213,8 @@ makes a model call or reaches the network. `tests/test_e2e_stub.py` runs a whole
 A smoke test with real sessions (Claude Code 2.1.352, one solo run and two team runs)
 checked these points:
 
-- [x] **Teammates and hooks (C, D).** Teammates pick up the `.claude/agents/` definitions,
-  and the run's PreToolUse hooks fire inside teammates (a command planted in each teammate
+- [x] **Teammates and hooks (C, D).** Teammates picked up the `.claude/agents/` definitions
+  (runs now pass them with `--agents` instead, see below), and the run's PreToolUse hooks fire inside teammates (a command planted in each teammate
   was blocked). Teammates share the lead's session id in hook payloads.
 - [x] **Teammate transcripts.** They are under the login's
   `projects/<checkout slug>/<lead session id>/subagents/`, so a run's cost includes them
@@ -775,7 +1237,13 @@ These points still need one real session before round 1 counts:
   `uv run python -c "from harness.config import load_config; from harness.quota import claude_probe; c = load_config(); print(claude_probe(c)(c.logins['<login>']))"`
 - **The judge and the planter.** Both call `claude -p --output-format json` for real; the
   tests use a stub. Run `build-tasks` once, and `judge` on the smoke runs, before round 1.
-- **The Orca automation.** It is created switched off. Run it once with
-  `orca automations run <id>`, check `nightly.log`, then enable it.
+- **Read-only runs with a real model (ADR 0004).** One attended smoke run per login (see
+  [Install](#install)) whose finish audit shows no disallowed tool use. One team run (C or
+  D) should also confirm that in-process teammates get the `--agents` definitions and only
+  their read-only and team tools: the fake-API tests cover the lead and a subagent, not
+  team teammates.
+- **The Orca automation (deferred).** Not before the owner lifts the attended-only rule.
+  Then: create it switched off, run it once with `orca automations run <id>`, check
+  `nightly.log`, then enable it.
 
 `max_concurrent` stays 1 (D8): the loop runs one run at a time whatever it is set to.

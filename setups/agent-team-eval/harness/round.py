@@ -42,6 +42,7 @@ import secrets
 import time
 from pathlib import Path
 
+from harness import held
 from harness.claude_cli import NoLoginError, pick_login
 from harness.config import Config
 from harness.jsonio import read_json, write_json
@@ -140,7 +141,7 @@ class Round:
         for run in self.runs:
             if run["status"] != RUNNING:
                 continue
-            ended = _RUN_DIR_STATUS.get(read_json(Path(data_dir) / "runs" / run["run_id"] / "status.json").get("status"))
+            ended = _RUN_DIR_STATUS.get(held.status_of(Path(data_dir) / "runs" / run["run_id"]).get("status"))
             if ended:
                 self.finish(run, ended, now=now)
                 continue

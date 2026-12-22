@@ -21,7 +21,8 @@ from conftest import REPO_ROOT, SETUP_DIR
 from fixture_repo import add_pull_request, clone_work_repo, git, git_ok, isolated_git, isolation, make_upstream  # noqa: F401
 from harness.build_tasks import BuildError, BugPlan, PlantRequest, build_task_set, claude_planter
 from harness.cli import main
-from harness.config import ConfigError, load_config
+from harness import launch
+from harness.config import VERIFIED_CLAUDE_VERSION, ConfigError, load_config
 from harness.plant import run_git
 from harness.tasks import Finding, load_set, runnable_sets
 
@@ -340,7 +341,8 @@ def test_the_summary_names_the_set_and_holds_no_code(built):
 
 # The default planter: headless `claude -p` on a login allowed for the class.
 
-STUB_CLAUDE = """#!/bin/sh
+STUB_CLAUDE = f"""#!/bin/sh
+if [ "$1" = --version ]; then echo "{VERIFIED_CLAUDE_VERSION} (Claude Code)"; exit 0; fi  # the pin check (S5)
 printf '%s\\n' "$@" > "$ATE_STUB_DIR/args"
 printf '%s' "$CLAUDE_CONFIG_DIR" > "$ATE_STUB_DIR/config_dir"
 env > "$ATE_STUB_DIR/env"
@@ -381,6 +383,39 @@ def test_the_default_planter_asks_claude_headless_on_a_login_allowed_for_the_cla
     assert args[args.index("--output-format") + 1] == "json"
     assert args[args.index("--tools") + 1] == ""
     assert (stub_dir / "stdin").read_text() == "+++ b/x\n+new line\n"
+
+
+def test_the_default_planter_loads_no_owner_settings_and_checks_the_pin_first(stub_claude, monkeypatch):
+    """Review 6, S5."""
+    config, stub_dir = stub_claude
+    claude_planter(config)(PlantRequest(task_id="t-1", data_class="work-code", change=""))
+    args = (stub_dir / "args").read_text().split("\n")
+    assert args[args.index("--setting-sources") + 1] == ""
+
+    (stub_dir / "args").unlink()
+    monkeypatch.setattr(launch, "claude_version_problem", lambda c: "claude_bin reports 9.9.9")
+    with pytest.raises(BuildError, match="cannot run: claude_bin reports 9.9.9"):
+        claude_planter(config)(PlantRequest(task_id="t-1", data_class="work-code", change=""))
+    assert not (stub_dir / "args").exists()
+
+
+def test_a_token_file_login_s_planter_gets_its_token_and_a_keychain_login_s_gets_none(stub_claude, monkeypatch, tmp_path):
+    """Both login modes keep working with the owner's settings off: env only, no Keychain."""
+    config, stub_dir = stub_claude
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "the-harness-s-own")
+    claude_planter(config)(PlantRequest(task_id="t-1", data_class="work-code", change=""))
+    env = dict(line.split("=", 1) for line in (stub_dir / "env").read_text().splitlines() if "=" in line)
+    login = config.logins["work"]
+    if login.token_file is None:
+        assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
+        token = tmp_path / "work.token"
+        token.write_text("login-token-for-test\n")
+        token.chmod(0o600)
+        config.logins["work"] = replace(login, token_file=token)
+        claude_planter(config)(PlantRequest(task_id="t-1", data_class="work-code", change=""))
+        env = dict(line.split("=", 1) for line in (stub_dir / "env").read_text().splitlines() if "=" in line)
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "login-token-for-test"
+    assert env["CLAUDE_CONFIG_DIR"] == str(login.config_dir)
 
 
 def test_the_default_planter_drops_variables_that_would_bypass_the_login_or_the_effort(stub_claude, monkeypatch):
@@ -469,6 +504,8 @@ def test_the_example_config_has_placeholder_repos_and_record_glob(tmp_path):
 
 PLANTING_CLAUDE = r"""#!PYTHON
 import json, re, sys
+if sys.argv[1:] == ["--version"]:
+    sys.exit(print("VERSION (Claude Code)"))
 change = sys.stdin.read()
 path = re.search(r"^\+\+\+ b/(\S+)", change, re.M).group(1)
 n = re.search(r"return x \+ (\d+)", change).group(1)
@@ -481,7 +518,7 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
 def test_the_build_tasks_command_writes_six_pending_candidates_and_nothing_to_the_repo(world, capsys):
     config, repos, heads = world
     config.claude_bin.parent.mkdir(parents=True, exist_ok=True)
-    config.claude_bin.write_text(PLANTING_CLAUDE.replace("PYTHON", sys.executable, 1))
+    config.claude_bin.write_text(PLANTING_CLAUDE.replace("PYTHON", sys.executable, 1).replace("VERSION", VERIFIED_CLAUDE_VERSION, 1))
     config.claude_bin.chmod(0o755)
     before = git(REPO_ROOT, "status", "--porcelain", "--untracked-files=all")
 

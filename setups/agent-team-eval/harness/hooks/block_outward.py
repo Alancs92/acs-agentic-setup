@@ -19,6 +19,16 @@ to <run dir>/events.jsonl for each deny:
                  `..`, `~`, $HOME and symlinks resolved. The whole text is also searched
                  for a denied root. On macOS paths are compared without case.
   protected      Write or Edit on a --protect file (the run's settings.json, events.jsonl)
+  agent-scope    an Agent (or Task) call with any key outside AGENT_KEYS (so `isolation`,
+                 `model`, `effort` and `mode` are refused: review 6, S1), whose
+                 subagent_type is not one of the architecture's --agent names, whose name
+                 differs from its subagent_type, or whose team_name is not the run's own
+                 team. This also refuses the built-in general-purpose, Explore and fork
+                 agents and any owner agent (review 5, B1)
+  message-scope  a SendMessage with any key outside MESSAGE_KEYS, or whose `to` is not one
+                 of the --agent names, or the lead (LEAD, from a teammate's call only):
+                 SendMessage can address other local and cloud sessions of the account
+                 (review 5, S4)
   guard-error    input the guard cannot read
 
 Commands are checked in any tool that has a `command` (Bash, Monitor, ...), as written and
@@ -27,8 +37,15 @@ with quotes and backslashes removed, so `g"i"t push` is still a push.
 The run's own agent-team state (`<--team-root>/session-<first 8 of the session id>`, the
 name Claude Code gives a team) stays readable, though --deny covers teams/ and tasks/.
 
-It fails closed. The deny is printed before anything is logged; if logging fails, or the
-guard itself fails, it exits 2, which blocks the call even when stdout is not read.
+It fails closed where claude lets it (review 6, S2; R-B). The deny is printed before
+anything is logged; if logging fails, the import of `events` fails, or the guard itself
+fails, it exits 2, which blocks the call even when stdout is not read. Its command in the
+run's settings ends in `|| exit 2` (settings.GUARD_FAIL_CLOSED), so a Python that cannot
+start, or any other exit but 0, blocks too. claude 2.1.353 lets a call through when a hook
+exits 1, prints no decision, or times out (R-B). A timeout cannot be turned into a block, and
+nothing stops what the call then does; the finish audit only detects it afterwards, by running
+the Agent and SendMessage rules again (tools.guard_check) over every such call that is not an
+exact refusal, errored or not (review 7, S1).
 
 This is a best-effort guard built on text matching, not a sandbox: a determined agent can
 get around it. Its job is to stop the usual ways a review run reaches outside its checkout.
@@ -47,8 +64,14 @@ import shlex
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import events  # noqa: E402  (sibling module; this file runs as a script)
+def _events():
+    """The sibling events module, imported inside main's guarded block (review 6, S2): an
+    import that fails must exit 2, which blocks the call, not 1, which claude lets through."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import events  # noqa: PLC0415  (sibling module; this file runs as a script)
+
+    return events
+
 
 _WORD = r"""(?:"[^"]*"|'[^']*'|\S+)"""
 _START = r"(?<![\w.-])"  # start of a command word: not inside another word or file name
@@ -76,6 +99,27 @@ _WRITE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 _SEPARATORS = {"&&", "||", ";", "|", "&", "|&", ";;", "(", ")", "$", "`"}
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _TEAM_ID = re.compile(r"^[A-Za-z0-9-]{1,128}$")
+_AGENT_TOOLS = ("Agent", "Task")  # Task: the Agent tool's older name
+LEAD = "main"
+"""How a teammate addresses the lead in SendMessage (claude 2.1.353: "the main conversation
+(background subagents only)"; `team-lead` is not reachable). Allowed only from a teammate's
+call, which Claude Code marks with `agent_type` in the hook input: from the lead, `main`
+could name another session. Agent ids and `name [ref]` forms are never allowed."""
+AGENT_KEYS = ("description", "prompt", "subagent_type", "name", "run_in_background", "team_name")
+"""The only keys an Agent call may carry (review 6, S1); team_name only as the run's own team."""
+AGENT_KEYS_REFUSED = frozenset({"isolation", "model", "effort", "mode"})
+"""Offered by claude 2.1.353 (tests/fixtures/tool-schemas-2.1.353.json) and always refused:
+isolation runs git or a cloud shell; mode sets a teammate's permission mode; model and effort
+would change what an architecture's agents run, which the harness sets in --agents."""
+MESSAGE_KEYS = ("to", "message", "summary", "notify_when_idle")
+"""The only keys a SendMessage call may carry (review 6, S1)."""
+MESSAGE_KEYS_DERIVED = ("type", "recipient", "recipient_kind", "content")
+"""Keys claude 2.1.353 adds to a SendMessage input before the hook sees it (R-A): a call with
+`to: main, message: m` reaches the hook as `{to, message, summary: m, type: "message",
+recipient: main, recipient_kind: main, content: m}`. Each must agree with the keys it comes
+from (`recipient` == `to`, `content` == `message`, `recipient_kind` "main" or "name"), so
+they can never address anyone `to` does not."""
+MESSAGE_KEYS_REFUSED: frozenset[str] = frozenset()
 _CASE_BLIND = sys.platform == "darwin"  # macOS file systems ignore case by default
 
 REASONS = {
@@ -91,6 +135,10 @@ REASONS = {
     "protected": "Blocked: the run's settings and event log belong to the harness. Write only result.json "
     "and review.md in the run directory.",
     "guard-error": "Blocked: the run's guard could not read this tool call.",
+    "agent-scope": "Blocked: start only the agents your instructions name, by their agent type (and the same "
+    "name), with only description, prompt, subagent_type, name and run_in_background: no isolation, model, "
+    "effort or mode.",
+    "message-scope": "Blocked: message only your own teammates by name, or (from a teammate) the lead as \"main\".",
 }
 LOG_FAILED = "Blocked: the run's guard could not write its event log, so it lets no call through."
 
@@ -103,6 +151,7 @@ def check(
     home: str,
     protect: list[str] = (),
     team_roots: list[str] = (),
+    agents: list[str] = (),
 ) -> tuple[str, str] | None:
     """Return (rule, detail) for a call to deny, or None to let it through.
 
@@ -116,6 +165,14 @@ def check(
         return "mcp-off", tool
     if tool in ("WebFetch", "WebSearch"):
         return "web-off", str(tool_input.get("url") or tool_input.get("query") or "")
+    if tool in _AGENT_TOOLS:
+        problem = _agent_problem(tool_input, agents, payload.get("session_id"))
+        if problem:
+            return "agent-scope", problem
+    if tool == "SendMessage":
+        problem = _message_problem(tool_input, agents, payload.get("agent_type"))
+        if problem:
+            return "message-scope", problem
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
     allow = allow + _team_dirs(team_roots, payload.get("session_id"))
 
@@ -140,6 +197,66 @@ def check(
     for value in candidates:
         if isinstance(value, str) and value and _path_is_guarded(value, cwd=cwd, allow=allow, deny=deny, home=home):
             return "read-guard", value
+    return None
+
+
+def _agent_problem(tool_input: dict, agents, session_id) -> str | None:
+    """Why an Agent call is refused, or None. Every key must be in AGENT_KEYS (review 6, S1)."""
+    extra = sorted(set(tool_input) - set(AGENT_KEYS))
+    if extra:
+        return f"key {_short(extra)}"
+    kind, name = tool_input.get("subagent_type"), tool_input.get("name")
+    if not isinstance(kind, str) or kind not in agents:
+        return f"subagent_type {_short(kind)}"
+    if name is not None and name != kind:  # a name is its own type: no two agents share a name (N5)
+        return f"name {_short(name)}"
+    for key in ("description", "prompt"):
+        if not isinstance(tool_input.get(key, ""), str):
+            return f"{key} is not text"
+    if not isinstance(tool_input.get("run_in_background", False), bool):
+        return "run_in_background is not true or false"
+    team = tool_input.get("team_name")
+    own = f"session-{session_id[:8]}" if isinstance(session_id, str) and _TEAM_ID.match(session_id) else None
+    if team is not None and (own is None or team != own):
+        return f"team_name {_short(team)}"
+    return None
+
+
+_SHUTDOWN_KEYS = {"shutdown_request": {"type", "reason"}, "shutdown_response": {"type", "request_id", "approve", "reason"}}
+
+
+def _message_problem(tool_input: dict, agents, agent_type) -> str | None:
+    """Why a SendMessage call is refused, or None. Every key must be in MESSAGE_KEYS, and `to`
+    one of the run's agents, or LEAD from a teammate (review 6, S1)."""
+    extra = sorted(set(tool_input) - set(MESSAGE_KEYS) - set(MESSAGE_KEYS_DERIVED))
+    if extra:
+        return f"key {_short(extra)}"
+    to = tool_input.get("to")
+    teammate = isinstance(agent_type, str) and agent_type in agents
+    if not isinstance(to, str) or not (to in agents or (teammate and to == LEAD)):
+        return f"to {_short(to)}"
+    message = tool_input.get("message", "")
+    shutdown_request = isinstance(message, dict) and message.get("type") == "shutdown_request"
+    if shutdown_request and (teammate or to == LEAD or not isinstance(message.get("reason", ""), str)):
+        return "shutdown_request only from the lead to a teammate"  # review 7, R-H
+    # claude 2.1.353 derives a shutdown_request's `content` from its `reason`, and leaves it
+    # out when there is none (R-H); for other messages it is the message itself.
+    content = message.get("reason") if shutdown_request else message
+    derived = {"recipient": to, "recipient_kind": "main" if to == LEAD else "name", "content": content,
+               "type": message.get("type") if isinstance(message, dict) else "message"}
+    for key, expected in derived.items():
+        if key in tool_input and tool_input[key] != expected:
+            return f"{key} {_short(tool_input[key])}"
+    if isinstance(message, dict):
+        allowed = _SHUTDOWN_KEYS.get(message.get("type"))
+        if allowed is None or set(message) - allowed:
+            return f"message {_short(sorted(message))}"
+    elif not isinstance(message, str):
+        return "message is not text"
+    if not isinstance(tool_input.get("summary", ""), str):
+        return "summary is not text"
+    if not isinstance(tool_input.get("notify_when_idle", False), bool):
+        return "notify_when_idle is not true or false"
     return None
 
 
@@ -206,6 +323,11 @@ def _command_paths(command: str, cwd: str, home: str) -> list[tuple[str, str]]:
     return found
 
 
+def _short(value) -> str:
+    """A run-chosen value for the event log: JSON, at most 80 characters."""
+    return json.dumps(value)[:80]
+
+
 def _team_dirs(team_roots: list[str], session_id) -> list[str]:
     """The run's own team dirs: Claude Code names a team `session-<first 8 of the lead's id>`."""
     if not isinstance(session_id, str) or not _TEAM_ID.match(session_id):
@@ -269,6 +391,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--deny", action="append", default=[], help="a root the run may not touch (repeatable)")
     parser.add_argument("--protect", action="append", default=[], help="a file no Write or Edit may touch (repeatable)")
     parser.add_argument("--team-root", action="append", default=[], help="a teams/ or tasks/ dir of the login (repeatable)")
+    parser.add_argument("--agent", action="append", default=[], help="an agent the run may start and message (repeatable)")
     parser.add_argument("--home", default=str(Path.home()))
     args = parser.parse_args(argv)
 
@@ -285,23 +408,25 @@ def main(argv: list[str] | None = None) -> int:
             home=args.home,
             protect=_roots(args.protect),
             team_roots=args.team_root,
+            agents=args.agent,
         )
     except Exception as exc:  # fail closed: a guard bug must not let a call through
         verdict = ("guard-error", f"{type(exc).__name__}: {exc}")
 
-    if verdict is not None:  # the decision goes out before anything that can fail
-        json.dump(
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": REASONS[verdict[0]],
-                }
-            },
-            sys.stdout,
-        )
-        sys.stdout.flush()
     try:
+        if verdict is not None:  # the decision goes out before anything else that can fail
+            json.dump(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": REASONS[verdict[0]],
+                    }
+                },
+                sys.stdout,
+            )
+            sys.stdout.flush()
+        events = _events()
         events.note_session(args.run_dir, payload)
         events.touch_activity(args.run_dir, payload.get("session_id"))
         if verdict is not None:
@@ -314,12 +439,16 @@ def main(argv: list[str] | None = None) -> int:
                     "tool": payload.get("tool_name"),
                     "detail": detail[:500],
                     "session_id": payload.get("session_id"),
+                    # the audit counts a "Blocked" result as refused only with this id (review 5, S1)
+                    "tool_use_id": payload.get("tool_use_id") if isinstance(payload.get("tool_use_id"), str) else None,
                 },
             )
-    except Exception as exc:  # exit 2 blocks the call; Claude reads stderr
+    except BaseException as exc:  # exit 2 blocks the call; Claude reads stderr
         reason = REASONS[verdict[0]] if verdict is not None else LOG_FAILED
-        print(f"{reason} ({type(exc).__name__}: {exc})", file=sys.stderr)
-        return 2
+        try:
+            print(f"{reason} ({type(exc).__name__}: {exc})", file=sys.stderr)
+        finally:
+            return 2  # noqa: B012 - whatever happens, the call is blocked
     return 0
 
 

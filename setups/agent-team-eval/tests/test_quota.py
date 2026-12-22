@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import stat
+import sys
 from pathlib import Path
 
 import pytest
 
-from harness import quota
-from harness.config import Login, Quota, load_config
+from harness import launch, quota
+from harness.config import VERIFIED_CLAUDE_VERSION, Login, Quota, load_config
 
 CAPS = Quota(weekly_night_cap=0.15, five_hour_cap=0.80)
 LOGIN = Login(name="personal", config_dir=Path("/nonexistent/personal"), classes=("public",),
@@ -32,53 +33,49 @@ def write_snapshots(data_dir, run_id, login, *snapshots):
     (run_dir / "quota-snapshots.jsonl").write_text("\n".join(lines) + "\n")
 
 
-# The reader: status-line snapshots.
+# The reader: always the probe. A run can write status-line snapshots, so they never decide the gate.
 
 
-def test_the_newest_snapshot_of_the_login_is_read_as_fractions_with_its_age(tmp_path):
-    write_snapshots(tmp_path, "r-1", "personal", (100.0, 10.0, 40.0), (200.0, 12.0, 41.0))
-    write_snapshots(tmp_path, "r-2", "personal", (300.0, 20.0, 45.0))
-    write_snapshots(tmp_path, "r-3", "work", (400.0, 90.0, 90.0))
-
-    snap = quota.newest_snapshot(tmp_path, "personal", now=350.0)
-
-    assert snap.reading.five_hour == pytest.approx(0.20)
-    assert snap.reading.seven_day == pytest.approx(0.45)
-    assert snap.reading.seven_day_resets_at == 9000
-    assert snap.reading.source == "statusline"
-    assert snap.age == pytest.approx(50.0)
+def forge_low_snapshots(data_dir, run_id="r-1", *, ts=1000.0):
+    """A run that writes snapshots showing almost no use, in its run dir and the harness path."""
+    write_snapshots(data_dir, run_id, "personal", (ts, 1.0, 1.0))
+    harness_copy = data_dir / "quota-snapshots" / f"{run_id}.jsonl"
+    harness_copy.parent.mkdir(parents=True, exist_ok=True)
+    harness_copy.write_text((data_dir / "runs" / run_id / "quota-snapshots.jsonl").read_text())
 
 
-def test_a_half_written_or_broken_snapshot_line_is_skipped(tmp_path):
-    write_snapshots(tmp_path, "r-1", "personal", (100.0, 10.0, 40.0))
-    with (tmp_path / "runs" / "r-1" / "quota-snapshots.jsonl").open("a") as out:
-        out.write('[1, 2]\n{"ts": 900.0, "rate_limits": {"five_hour": {"used_perc')
-
-    assert quota.newest_snapshot(tmp_path, "personal", now=150.0).reading.at == 100.0
-
-
-def test_no_snapshot_reads_as_none(tmp_path):
-    write_snapshots(tmp_path, "r-3", "work", (400.0, 90.0, 90.0))
-
-    assert quota.newest_snapshot(tmp_path, "personal", now=500.0) is None
-
-
-def test_a_fresh_snapshot_is_used_without_a_probe(tmp_path):
-    write_snapshots(tmp_path, "r-1", "personal", (1000.0, 30.0, 50.0))
-
-    got = quota.current_reading(tmp_path, LOGIN, probe=_no_probe, now=1060.0)
-
-    assert got.seven_day == pytest.approx(0.50)
-
-
-@pytest.mark.parametrize("now", [1000.0 + quota.MAX_SNAPSHOT_AGE_SECONDS + 1, 5001.0])
-def test_an_old_snapshot_or_one_past_its_reset_is_unknown_so_the_probe_answers(tmp_path, now):
-    write_snapshots(tmp_path, "r-1", "personal", (1000.0, 30.0, 50.0))
+def test_a_forged_low_snapshot_does_not_open_the_gate_when_the_probe_shows_high_use(tmp_path):
+    forge_low_snapshots(tmp_path)
     probed = []
 
-    got = quota.current_reading(tmp_path, LOGIN, probe=lambda login: probed.append(login) or reading(0.61), now=now)
+    def high(login):
+        probed.append(login)
+        return reading(0.95, five_hour=0.95, at=1060.0)
+
+    gate = quota.QuotaGate(CAPS, {}, lambda login: quota.current_reading(tmp_path, login, probe=high, now=1060.0))
+    stop = gate.check(LOGIN)
 
     assert probed == [LOGIN]
+    assert not stop.go
+    assert stop.kind == "weekly-max"
+
+
+def test_a_failed_probe_stops_the_gate_even_with_a_fresh_snapshot(tmp_path):
+    forge_low_snapshots(tmp_path)
+
+    def broken(login):
+        raise quota.QuotaError("probe exited with 1")
+
+    gate = quota.QuotaGate(CAPS, {}, lambda login: quota.current_reading(tmp_path, login, probe=broken, now=1060.0))
+    stop = gate.check(LOGIN)
+
+    assert not stop.go
+    assert stop.kind == "quota-unknown"
+
+
+def test_the_reader_is_the_probe(tmp_path):
+    got = quota.current_reading(tmp_path, LOGIN, probe=lambda login: reading(0.61), now=10.0)
+
     assert got.seven_day == 0.61
 
 
@@ -108,9 +105,11 @@ def stub_claude(tmp_path, lines, *, exit_code=0):
     script = tmp_path / "claude"
     body = "\n".join(json.dumps(line) for line in lines)
     script.write_text(
-        "#!/usr/bin/env python3\nimport json, os, sys\n"
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        f"if sys.argv[1:] == ['--version']:\n    print('{VERIFIED_CLAUDE_VERSION} (Claude Code)'); sys.exit(0)\n"
         f"json.dump({{'argv': sys.argv[1:], 'config_dir': os.environ.get('CLAUDE_CONFIG_DIR'),"
-        f" 'claudecode': os.environ.get('CLAUDECODE')}}, open({str(seen)!r}, 'w'))\n"
+        f" 'claudecode': os.environ.get('CLAUDECODE'), 'cwd': os.path.realpath(os.getcwd()),"
+        f" 'token': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')}}, open({str(seen)!r}, 'w'))\n"
         f"print({body!r})\nsys.exit({exit_code})\n"
     )
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
@@ -140,6 +139,59 @@ def test_the_probe_reads_both_windows_from_the_rate_limit_event(write_config, tm
     assert "--verbose" in call["argv"]
     assert call["config_dir"] == str(tmp_path / "cfg-personal")
     assert call["claudecode"] is None
+
+
+def test_the_probe_loads_no_owner_settings_and_checks_the_pin_first(write_config, tmp_path, monkeypatch):
+    """Review 6, S5."""
+    claude, seen = stub_claude(tmp_path, STREAM)
+    config = probe_config(write_config, tmp_path, claude)
+
+    quota.claude_probe(config)(config.logins["personal"])
+    argv = json.loads(seen.read_text())["argv"]
+    assert argv[argv.index("--setting-sources") + 1] == ""
+
+    seen.unlink()
+    monkeypatch.setattr(launch, "claude_version_problem", lambda c: "claude_bin reports 9.9.9")
+    with pytest.raises(quota.QuotaError, match="cannot run: claude_bin reports 9.9.9"):
+        quota.claude_probe(config)(config.logins["personal"])
+    assert not seen.exists()
+
+
+def test_the_probe_works_in_a_harness_only_folder_no_run_can_write(write_config, tmp_path):
+    claude, seen = stub_claude(tmp_path, STREAM)
+    config = probe_config(write_config, tmp_path, claude)
+
+    quota.claude_probe(config)(config.logins["personal"])
+
+    cwd = Path(json.loads(seen.read_text())["cwd"])
+    assert cwd.parent == (config.data_dir / "harness-cwd").resolve()
+    assert not cwd.exists()
+
+
+def test_a_token_file_login_s_probe_logs_in_with_its_token_not_the_harness_s(write_config, tmp_path, monkeypatch):
+    """A setup-token login has no Keychain item: the probe must hand claude its token."""
+    claude, seen = stub_claude(tmp_path, STREAM)
+    token = tmp_path / "personal.token"
+    token.write_text("login-token-for-test\n")
+    token.chmod(0o600)
+    config = load_config(write_config(
+        f'claude_bin = "{claude}"\ndata_dir = "{{data_dir}}"\n\n[logins.personal]\n'
+        f'config_dir = "{tmp_path / "cfg-personal"}"\nclasses = ["public"]\ntoken_file = "{token}"\n'))
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "the-harness-s-own")
+
+    quota.claude_probe(config)(config.logins["personal"])
+
+    assert json.loads(seen.read_text())["token"] == "login-token-for-test"
+
+
+def test_a_keychain_login_s_probe_gets_no_token(write_config, tmp_path, monkeypatch):
+    claude, seen = stub_claude(tmp_path, STREAM)
+    config = probe_config(write_config, tmp_path, claude)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "the-harness-s-own")
+
+    quota.claude_probe(config)(config.logins["personal"])
+
+    assert json.loads(seen.read_text())["token"] is None
 
 
 @pytest.mark.parametrize("lines, exit_code, message", [
@@ -265,5 +317,23 @@ def test_each_night_takes_its_own_baseline_so_a_new_night_may_run_again():
     assert (log_one["personal"]["weekly_used"], log_two["personal"]["weekly_used"]) == pytest.approx((0.16, 0.04))
 
 
-def _no_probe(login):
-    raise AssertionError("the probe must not run when a fresh snapshot exists")
+# N1: a reading that cannot be real never opens the gate.
+
+
+@pytest.mark.parametrize("five, seven", [("NaN", "NaN"), ("0.1", "-5"), ("0.1", "1.5"), ("Infinity", "0.1")])
+def test_a_reading_outside_0_to_1_is_no_reading(five, seven):
+    line = ('{"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {'
+            f'"five_hour": {{"utilization": {five}}}, "seven_day": {{"utilization": {seven}}}}}}}}}')
+
+    with pytest.raises(quota.QuotaError, match="0 to 1"):
+        quota.parse_probe_output(line, at=1.0)
+
+
+def test_any_error_from_the_probe_stops_the_gate_as_quota_unknown():
+    def broken(login):
+        raise UnicodeDecodeError("utf-8", b"x", 0, 1, "bad byte")
+
+    stop = quota.QuotaGate(CAPS, {}, broken).check(LOGIN)
+
+    assert (stop.go, stop.kind) == (False, "quota-unknown")
+    assert "UnicodeDecodeError" in stop.reason

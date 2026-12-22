@@ -37,14 +37,15 @@ import re
 import secrets
 import subprocess
 import sys
-import tempfile
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
-from harness.claude_cli import NoLoginError, ReplyError, pick_login, reply_text
+from harness.claude_cli import (
+    SETTINGS_OFF, NoLoginError, PinError, ReplyError, harness_cwd, headless_env, pick_login, pin_check, reply_text,
+)
 from harness.config import Config, Login, Repo
 from harness.launch import UNSET_ENV
 from harness.plant import GitRunner, PlantError, plant, run_git
@@ -207,19 +208,22 @@ def claude_planter(config: Config, *, timeout: int = 1200) -> Planter:
     standard input; the answer comes back as JSON (`--output-format json`, read by
     `claude_cli.reply_text`)."""
 
+    pinned = pin_check(config)
+
     def planter(request: PlantRequest) -> BugPlan:
         try:
             login = pick_login(config, request.data_class)
-        except NoLoginError as exc:
+            pinned()
+        except (NoLoginError, PinError) as exc:
             raise BuildError(f"the planter cannot run: {exc}") from None
         command = [
             str(config.claude_bin), "-p", PLANT_PROMPT,
             "--model", config.model, "--effort", config.effort,
             "--output-format", "json", "--tools", "",
             "--strict-mcp-config", "--mcp-config", EMPTY_MCP,
-            "--no-session-persistence",
+            "--no-session-persistence", *SETTINGS_OFF,
         ]
-        with tempfile.TemporaryDirectory(prefix="ate-planter-") as cwd:
+        with harness_cwd(config.data_dir, "planter-") as cwd:
             try:
                 result = subprocess.run(
                     command, input=request.change, capture_output=True, text=True, cwd=cwd, timeout=timeout,
@@ -237,9 +241,7 @@ def claude_planter(config: Config, *, timeout: int = 1200) -> Planter:
 def _planter_env(login: Login) -> dict[str, str]:
     """The process environment less the variables every run unsets (an API key would bypass
     the login's data-class check, R5; an effort variable would beat --effort), plus the login."""
-    env = {key: value for key, value in os.environ.items() if key not in UNSET_ENV}
-    env["CLAUDE_CONFIG_DIR"] = str(login.config_dir)
-    return env
+    return headless_env(login, UNSET_ENV)
 
 
 def _pick_real(config: Config, candidates: list[Candidate], git: GitRunner):

@@ -1,16 +1,14 @@
 """Quota readings and the gate the nightly loop checks before every run (R7, D9).
 
 A reading is a login's 5-hour and 7-day utilization as fractions (0 to 1), with each
-window's reset time. It comes from one of two places:
+window's reset time. It always comes from the probe: headless `claude -p ok` on the login
+with the smallest model and stream-json output. Its `rate_limit_event` carries both windows
+in `rate_limit_info.unifiedWindows` (`utilization` is 0 to 1). The probe costs one tiny
+model call before each run. It is pluggable, so tests never run it.
 
-  1. The newest status-line snapshot of any run on that login
-     (runs/<run-id>/quota-snapshots.jsonl, written by harness/hooks/statusline.py; its
-     `used_percentage` is 0 to 100). It is used while it is at most
-     MAX_SNAPSHOT_AGE_SECONDS old and no window in it has passed its reset time.
-  2. Otherwise a probe: headless `claude -p ok` on the login with the smallest model and
-     stream-json output. Its `rate_limit_event` carries both windows in
-     `rate_limit_info.unifiedWindows` (`utilization` is 0 to 1). The probe costs one tiny
-     model call. It is pluggable, so tests never run it.
+Status-line snapshots (harness/hooks/statusline.py) never decide the gate: a run can run
+shell commands, so anything it could write must not open the gate. They feed the run's
+metrics only (harness/metrics.py validates each record).
 
 No reading means the quota is unknown, and the gate stops the night (fail safe).
 
@@ -30,20 +28,18 @@ new segment that starts at 0, and the night's use is the sum of (last - start).
 
 from __future__ import annotations
 
-import os
+import math
 import subprocess
-import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
 
+from harness.claude_cli import SETTINGS_OFF, PinError, harness_cwd, headless_env, pin_check
 from harness.config import Config, Login, Quota
-from harness.jsonio import parse_jsonl, read_json, read_jsonl
+from harness.jsonio import parse_jsonl
 from harness.launch import UNSET_ENV
-from harness.metrics import SNAPSHOTS_FILE
 
-MAX_SNAPSHOT_AGE_SECONDS = 15 * 60
 PROBE_MODEL = "haiku"  # the smallest model: the probe only needs the response's rate-limit event
 PROBE_PROMPT = "ok"
 EMPTY_MCP = '{"mcpServers": {}}'
@@ -62,13 +58,7 @@ class Reading:
     five_hour_resets_at: float | None  # Unix seconds
     seven_day_resets_at: float | None
     at: float  # when it was read, Unix seconds
-    source: str  # statusline | probe
-
-
-@dataclass(frozen=True)
-class Snapshot:
-    reading: Reading
-    age: float  # seconds
+    source: str  # probe (or a test's name)
 
 
 Probe = Callable[[Login], Reading]
@@ -80,27 +70,9 @@ Reader = Probe
 # The reader.
 
 
-def newest_snapshot(data_dir: Path, login: str, *, now: float) -> Snapshot | None:
-    """The newest status-line snapshot of any run on `login`, or None."""
-    best: Reading | None = None
-    runs = Path(data_dir) / "runs"
-    for status_file in sorted(runs.glob("*/status.json")) if runs.is_dir() else []:
-        if read_json(status_file).get("login") != login:
-            continue
-        for record in read_jsonl(status_file.parent / SNAPSHOTS_FILE):
-            candidate = _from_statusline(record)
-            if candidate and (best is None or candidate.at > best.at):
-                best = candidate
-    return Snapshot(best, now - best.at) if best else None
-
-
-def current_reading(
-    data_dir: Path, login: Login, *, probe: Probe, now: float, max_age: float = MAX_SNAPSHOT_AGE_SECONDS
-) -> Reading:
-    """A fresh snapshot if there is one, else the probe's reading. Raises QuotaError."""
-    snap = newest_snapshot(data_dir, login.name, now=now)
-    if snap and snap.age <= max_age and _before_resets(snap.reading, now):
-        return snap.reading
+def current_reading(data_dir: Path, login: Login, *, probe: Probe, now: float) -> Reading:
+    """The probe's reading, always. Raises QuotaError. Nothing under `data_dir` is read: a
+    run may write there (its run dir), and what a run writes never decides the gate."""
     return probe(login)
 
 
@@ -108,16 +80,21 @@ def claude_probe(config: Config, *, timeout: float = 120) -> Probe:
     """The default probe: `claude -p ok --model haiku --output-format stream-json --verbose`
     on the login's CLAUDE_CONFIG_DIR, with no tools, no MCP servers and no saved session."""
 
+    pinned = pin_check(config)
+
     def probe(login: Login) -> Reading:
+        try:
+            pinned()
+        except PinError as exc:
+            raise QuotaError(f"the quota probe cannot run: {exc}") from None
         command = [
             str(config.claude_bin), "-p", PROBE_PROMPT, "--model", PROBE_MODEL,
             "--output-format", "stream-json", "--verbose",
             "--tools", "", "--strict-mcp-config", "--mcp-config", EMPTY_MCP,
-            "--no-session-persistence",
+            "--no-session-persistence", *SETTINGS_OFF,
         ]
-        env = {k: v for k, v in os.environ.items() if k not in UNSET_ENV}
-        env["CLAUDE_CONFIG_DIR"] = str(login.config_dir)
-        with tempfile.TemporaryDirectory(prefix="ate-quota-") as cwd:
+        env = headless_env(login, UNSET_ENV)
+        with harness_cwd(config.data_dir, "quota-") as cwd:
             try:
                 result = subprocess.run(command, capture_output=True, text=True, cwd=cwd, env=env,
                                         timeout=timeout, stdin=subprocess.DEVNULL)
@@ -139,6 +116,9 @@ def parse_probe_output(text: str, *, at: float) -> Reading:
         windows = (event.get("rate_limit_info") or {}).get("unifiedWindows") or {}
         five, seven = windows.get("five_hour"), windows.get("seven_day")
         if _number(five, "utilization") is not None and _number(seven, "utilization") is not None:
+            for name, value in (("five_hour", five["utilization"]), ("seven_day", seven["utilization"])):
+                if not (math.isfinite(value) and 0 <= value <= 1):  # NaN compares false against every cap
+                    raise QuotaError(f"the probe's {name} utilization {value!r} is not a number from 0 to 1")
             found = Reading(five_hour=float(five["utilization"]), seven_day=float(seven["utilization"]),
                             five_hour_resets_at=_number(five, "resetsAt"), seven_day_resets_at=_number(seven, "resetsAt"),
                             at=at, source="probe")
@@ -172,6 +152,9 @@ class QuotaGate:
             reading = self.read(login)
         except QuotaError as exc:
             return Decision(False, "quota-unknown", f"the quota of login {login.name} is unknown: {exc}")
+        except Exception as exc:  # any other failure of the probe is no reading too, and is recorded
+            return Decision(False, "quota-unknown",
+                            f"the quota of login {login.name} is unknown: the probe failed ({type(exc).__name__}: {exc})"[:300])
         used = self._record(login.name, reading)
         if round(reading.seven_day, 6) >= self.caps.weekly_max:  # 0.7999999 is 80%
             return Decision(False, "weekly-max",
@@ -207,24 +190,6 @@ def _new_window(segment: dict, reading: Reading) -> bool:
     if isinstance(before, (int, float)) and isinstance(now, (int, float)) and now > before + RESET_TOLERANCE_SECONDS:
         return True
     return round(segment["last"] - reading.seven_day, 6) > DROP_TOLERANCE
-
-
-def _from_statusline(record: dict) -> Reading | None:
-    limits, ts = record.get("rate_limits"), record.get("ts")
-    if not isinstance(limits, dict) or not isinstance(ts, (int, float)):
-        return None
-    five, seven = limits.get("five_hour"), limits.get("seven_day")
-    if _number(five, "used_percentage") is None or _number(seven, "used_percentage") is None:
-        return None
-    return Reading(five_hour=five["used_percentage"] / 100, seven_day=seven["used_percentage"] / 100,
-                   five_hour_resets_at=_number(five, "resets_at"), seven_day_resets_at=_number(seven, "resets_at"),
-                   at=float(ts), source="statusline")
-
-
-def _before_resets(reading: Reading, now: float) -> bool:
-    """False once either window has passed its reset time: the reading no longer holds."""
-    resets = (reading.five_hour_resets_at, reading.seven_day_resets_at)
-    return all(isinstance(r, (int, float)) and r > now for r in resets)
 
 
 def _number(window, key: str) -> float | None:

@@ -39,6 +39,7 @@ REQUIRED = {
 
 VALUES = {
     "claude_bin": lambda c: c.claude_bin,
+    "claude_version": lambda c: c.claude_version,
     "model": lambda c: c.model,
     "effort": lambda c: c.effort,
     "runs_per_task": lambda c: c.runs_per_task,
@@ -53,6 +54,8 @@ VALUES = {
     "[quota] night_timezone": lambda c: c.quota.night_timezone,
     "[quota] weekly_max": lambda c: c.quota.weekly_max,
     "[logins.<name>] classes": lambda c: c.logins["one"].classes,
+    "[logins.<name>] token_file": lambda c: c.logins["one"].token_file,
+    "[logins.<name>] keychain": lambda c: c.logins["one"].keychain,
     "[logins.<name>.checks] ai_use_policy": lambda c: c.logins["one"].ai_use_policy,
     "[logins.<name>.checks] training_off": lambda c: c.logins["one"].training_off,
     "[build] review_records": lambda c: c.build.review_records,

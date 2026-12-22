@@ -2,11 +2,15 @@
 
 One start of the loop:
 
+  0. Refuse (exit 2) if claude_bin or the config file is writable by anyone but the owner,
+     or is a link into a place a run can write, or a login's token_file is readable by
+     anyone but the owner (`harness_input_problems`; ADR 0003).
   1. Take the lock <data_dir>/nightly.lock, so only one loop runs at a time (D8).
   2. Pick the newest approved task set (or `--set`). A pending set never runs (R6). Resume
      its open round, or plan a new one (harness/round.py). A set whose rounds have all
      finished is not run again unless `--round <new id>` asks for it.
-  3. Close any run a dead loop left `running` (its tmux session is killed; it runs again).
+  3. Close any run a dead loop left `running` (its own tmux server and every process of the
+     run are killed, its gh config dir and sandbox profile removed; it runs again).
      Skip any pending run whose login may no longer see its task's data class (R5).
   4. Loop: check the quota gate (harness/quota.py), start the run, save the state. A
      night runs noon to noon in `[quota] night_timezone`; every start in one night shares
@@ -28,6 +32,11 @@ Every step that would reach a model or tmux is passed in, so tests run the loop 
 The defaults: `run_one_run_fn` (work group 2's run-one code path), `quota.current_reading`
 with `quota.claude_probe`, and the `judge` and `report` commands.
 
+Runs are attended for now (ADR 0004; ATTENDED_ONLY): the owner starts a round in the
+foreground from a supervising session, and each run prints one line per event (run_one).
+`--detach`, and so the Orca automation (D9), is refused with that reason. The detach code
+below stays for when unattended rounds come back.
+
 `--detach` does steps 1 and 2 in the foreground (so its exit code means something), then
 starts the loop in the detached tmux session `ate-nightly` and returns at once. The loop's
 output goes to <data_dir>/nightly.log. The loop gets a clean environment (`env -i` with
@@ -43,9 +52,11 @@ import argparse
 import contextlib
 import fcntl
 import getpass
+import hashlib
 import io
 import os
 import shlex
+import shutil
 import sys
 import time
 from datetime import datetime, timedelta
@@ -53,12 +64,21 @@ from pathlib import Path
 from typing import Callable, Iterator
 from zoneinfo import ZoneInfo
 
-from harness import boundary, notify, quota
+from harness import boundary, held, notify, quota, sandbox
 from harness import round as rounds
+from harness.checkout import remove_checkout
 from harness.config import Config, Login
 from harness.jsonio import read_json, write_json
-from harness.launch import Tmux, attach_command  # one tmux class for runs and the loop
+from harness.launch import (  # one tmux class for runs and the loop
+    GH_CONFIG_DIRS,
+    RUN_CONFIG_DIRS,
+    Tmux,
+    attach_command,
+    claude_start_problem,
+    run_socket,
+)
 from harness.tasks import Task, TaskError, TaskSet, load_task_file, runnable_sets
+from harness.watch import settle_held_run
 
 SETUP_DIR = Path(__file__).resolve().parent.parent
 SESSION = "ate-nightly"
@@ -68,6 +88,9 @@ FAILED_LAUNCH_LIMIT = 3
 CAP_STOPS = ("weekly-max", "weekly-cap", "five-hour-cap")  # expected stops: the night ends normally
 NIGHT_STARTS_AT_HOUR = 12  # a night runs noon to noon, so 23:30 to 06:00 is one night
 CLEAN_ENV_OPTIONAL = ("TMPDIR", "AGENT_TEAM_EVAL_CONFIG")
+ATTENDED_ONLY = True
+"""Runs are attended (ADR 0004): the owner starts each round in the foreground and watches it.
+While True, `--detach` (and so the Orca automation, D9) is refused. The detach code stays."""
 
 RunFn = Callable[[Task, str, str, str], str]
 """run_fn(task, architecture, login name, run id) -> done | stuck | invalid-output | failed-launch."""
@@ -114,42 +137,58 @@ def run_nightly(
     out: Callable[[str], None] = print,
     clock: Callable[[], float] = time.time,
     seed: int | None = None,
+    input_check: Callable[[Config], str | None] = lambda config: None,
 ) -> int:
-    """One start of the loop. Exit codes: 0 the night ended as planned (round finished, a
+    """One start of the loop. `input_check` runs before each launch (`launch_problem` in
+    production): a non-None answer stops the night before that run. Exit codes: 0 the night ended as planned (round finished, a
     quota cap reached, or nothing to run); 1 it stopped on a problem (failed launches,
     unknown quota, judge or report failed, a configured round-end alert not sent, another
     loop running); 2 refused (see the message)."""
     try:
         with loop_lock(config.data_dir):
+            retry_held_runs(config, out=out)
             try:
-                rnd, why = resolve_round(config, set_id=set_id, round_id=round_id, seed=seed, now=clock())
-                if rnd is None:
-                    out(why)
-                    return 0
-                task_set = _approved_set(config, rnd.set_id)
-                tasks, logins = _check_runs(config, rnd, task_set)
-            except (rounds.RoundError, TaskError) as exc:
-                out(f"nightly: refused: {exc}")
-                return 2
-            kill = kill_session or Tmux(config.tmux_socket).kill
-            for run_id in rnd.recover(config.data_dir, now=clock()):
-                kill(f"ate-{run_id}")
-                out(f"round {rnd.id}: run {run_id} was left running by a loop that stopped; it runs again")
-            for run in rnd.pending():
-                try:
-                    boundary.check(logins[run["login"]], tasks[run["task_id"]].data_class)
-                except boundary.BoundaryError as exc:
-                    rnd.skip(run, str(exc), now=clock())
-                    out(f"round {rnd.id}: run {run['run_id']} skipped: {exc}")
-            rnd.save()
-            return _night(config, rnd, tasks, logins, run_fn=run_fn, read_quota=read_quota, judge=judge,
-                          report=report, loop_stopped=loop_stopped, out=out, clock=clock)
+                return _start(config, set_id=set_id, round_id=round_id, run_fn=run_fn, read_quota=read_quota,
+                              judge=judge, report=report, loop_stopped=loop_stopped, kill_session=kill_session,
+                              out=out, clock=clock, seed=seed, input_check=input_check)
+            finally:  # however the night ends: a held run's survivors must not wait for tomorrow
+                retry_held_runs(config, out=out)
     except LockHeld as exc:
         out(f"nightly: refused: {exc}")
         return 1
 
 
-def _night(config, rnd, tasks, logins, *, run_fn, read_quota, judge, report, loop_stopped, out, clock) -> int:
+def _start(config, *, set_id, round_id, run_fn, read_quota, judge, report, loop_stopped, kill_session, out, clock,
+           seed, input_check) -> int:
+    try:
+        rnd, why = resolve_round(config, set_id=set_id, round_id=round_id, seed=seed, now=clock())
+        if rnd is None:
+            out(why)
+            return 0
+        task_set = _approved_set(config, rnd.set_id)
+        tasks, logins = _check_runs(config, rnd, task_set)
+    except (rounds.RoundError, TaskError) as exc:
+        out(f"nightly: refused: {exc}")
+        return 2
+    for run_id in rnd.recover(config.data_dir, now=clock()):
+        if kill_session is not None:
+            kill_session(f"ate-{run_id}")
+        else:
+            close_lost_run(config, run_id)
+        out(f"round {rnd.id}: run {run_id} was left running by a loop that stopped; it runs again")
+    for run in rnd.pending():
+        try:
+            boundary.check(logins[run["login"]], tasks[run["task_id"]].data_class)
+        except boundary.BoundaryError as exc:
+            rnd.skip(run, str(exc), now=clock())
+            out(f"round {rnd.id}: run {run['run_id']} skipped: {exc}")
+    rnd.save()
+    return _night(config, rnd, tasks, logins, run_fn=run_fn, read_quota=read_quota, judge=judge,
+                  report=report, loop_stopped=loop_stopped, out=out, clock=clock, input_check=input_check)
+
+
+def _night(config, rnd, tasks, logins, *, run_fn, read_quota, judge, report, loop_stopped, out, clock,
+           input_check=lambda config: None) -> int:
     total = len(rnd.runs)
     if rnd.status == rounds.OPEN:
         out(f"round {rnd.id} (set {rnd.set_id}, seed {rnd.state['seed']}): {total - len(rnd.pending())} of {total} runs ended")
@@ -167,6 +206,15 @@ def _night(config, rnd, tasks, logins, *, run_fn, read_quota, judge, report, loo
                 out(f"round {rnd.id}: stopped before run {rnd.position + 1} of {total}: {decision.reason}. "
                     "The next start resumes there.")
                 return 0 if decision.kind in CAP_STOPS else 1
+            problem = input_check(config)  # claude_bin or the config could have changed since the last run
+            if problem:
+                why = f"the harness inputs failed the check before run {rnd.position + 1}: {problem}"
+                rnd.stop("inputs", why, now=clock())
+                rnd.end_night(night, "inputs", now=clock())
+                rnd.save()
+                outcome = loop_stopped(config, rnd.id, why)
+                out(f"round {rnd.id}: stopped: {why}. The next start resumes there. Alert: {outcome}.")
+                return 1
             rnd.start(run, now=clock())
             night["runs"].append(run["run_id"])
             rnd.save()
@@ -176,6 +224,7 @@ def _night(config, rnd, tasks, logins, *, run_fn, read_quota, judge, report, loo
             rnd.finish(run, status, now=clock(), reason=reason)
             rnd.save()
             out(f"round {rnd.id}: run {run['run_id']} ended {status}{': ' + reason if reason else ''}")
+            retry_held_runs(config, out=out)  # this run's, or an earlier one's, survivors: try again now
 
             failed_in_a_row = failed_in_a_row + [run] if status == rounds.FAILED_LAUNCH else []
             if len(failed_in_a_row) >= FAILED_LAUNCH_LIMIT:
@@ -216,6 +265,58 @@ def _night(config, rnd, tasks, logins, *, run_fn, read_quota, judge, report, loo
     return 0
 
 
+def close_lost_run(config: Config, run_id: str) -> list[int]:
+    """Close a run a dead loop left `running`: kill its own tmux server and every process
+    under its sandbox profile, then remove its gh config dir and profile. Returns the pids
+    that would not die (the profile is then kept, so a later start can find them again)."""
+    Tmux(run_socket(config.tmux_socket, run_id)).kill_server()
+    profile = sandbox.profile_path(config.data_dir, run_id)
+    survivors = sandbox.reap(sandbox.RunProcesses(marker=profile))
+    shutil.rmtree(Path(config.data_dir) / GH_CONFIG_DIRS / run_id, ignore_errors=True)
+    if not survivors:
+        shutil.rmtree(Path(config.data_dir) / RUN_CONFIG_DIRS / run_id, ignore_errors=True)
+        sandbox.remove_profile(profile)
+    return survivors
+
+
+def retry_held_runs(config: Config, *, out: Callable[[str], None] = lambda line: None,
+                    alert: Callable[..., str] = notify.run_held) -> list[str]:
+    """Try again to kill the processes of every held run (harness/held.py). The loop calls it
+    at its start, after every run and at its end. A run with none left is finished: its
+    checkout goes, its run dir gets the final status the watcher recorded (and loses the
+    harness's files a survivor may have planted), and its record is removed. For a run still
+    held, the owner gets one alert (notify.run_held). Returns the ids still held."""
+    still = []
+    for run_id in held.held(config.data_dir):
+        survivors = close_lost_run(config, run_id)
+        if survivors:
+            still.append(run_id)
+            pids = ", ".join(map(str, survivors))
+            out(f"run {run_id}: processes of the run are still alive (pids {pids}); "
+                "its run dir is left as it was until a later try can kill them")
+            round_id = held.record(config.data_dir, run_id).get("round_id") or _round_of(config, run_id)
+            if not round_id:  # no round's alerts.json to record it in: notify cannot send it
+                out(f"run {run_id}: held, but no round plans it, so the owner alert was not sent; "
+                    f"check its processes (pids {pids}) by hand")
+                continue
+            alert(config, str(round_id), run_id, f"pids {pids} are still alive after repeated kills")
+            continue
+        remove_checkout(Path(config.data_dir) / "checkouts" / run_id)
+        settle_held_run(Path(config.data_dir) / "runs" / run_id, held.record(config.data_dir, run_id))
+        held.release(config.data_dir, run_id)
+        out(f"run {run_id}: its surviving processes are gone; the run is closed as failed")
+    return still
+
+
+def harness_input_problems(config: Config) -> list[str]:
+    """What the loop checks before it starts (B2): claude_bin and the config file must be the
+    owner's, writable by no one else, and neither inside nor passing (by a link) through a
+    place a run can write; each login's token_file must be readable by the owner only."""
+    area = sandbox.run_area(config.data_dir, [login.config_dir for login in config.logins.values()])
+    tokens = [login.token_file for login in config.logins.values() if login.token_file is not None]
+    return sandbox.check_harness_inputs([config.claude_bin, config.path], area, secrets=tokens)
+
+
 def round_alert_sent(config: Config, round_id: str) -> bool:
     """True once alerts.json records the round-end alert as sent, or as skipped because
     [alerts] is not configured (harness/notify.py). Only a configured alert that failed to
@@ -242,7 +343,7 @@ def _call(run_fn: RunFn, config: Config, task: Task, run: dict) -> tuple[str, st
         status = rounds.FAILED_LAUNCH
     if status not in rounds.ENDED:
         return rounds.FAILED_LAUNCH, f"the run returned {status!r}, which is not a run status"
-    reason = read_json(Path(config.data_dir) / "runs" / run["run_id"] / "status.json").get("reason")
+    reason = held.status_of(Path(config.data_dir) / "runs" / run["run_id"]).get("reason")
     return status, (str(reason)[:300] if reason and status != rounds.DONE else None)
 
 
@@ -388,7 +489,7 @@ def run_one_run_fn(config: Config) -> RunFn:
         finally:
             sys.stderr.write(errors.getvalue())
         status_file = Path(config.data_dir) / "runs" / run_id / "status.json"
-        current = read_json(status_file)
+        current = held.status_of(status_file.parent)  # a held run's record, never what a survivor wrote
         if current.get("status") in (rounds.DONE, rounds.STUCK, rounds.INVALID_OUTPUT):
             return current["status"]
         if current.get("status") != "failed":  # refused before a run dir, or left prepared/running
@@ -425,7 +526,8 @@ def _task_file(config: Config, task: Task) -> Path:
 
 
 def quota_reader(config: Config, *, probe: quota.Probe | None = None, clock: Callable[[], float] = time.time) -> quota.Reader:
-    """DEFAULT quota reader: a fresh status-line snapshot, else the headless probe."""
+    """DEFAULT quota reader: the headless probe, before every run. Status-line snapshots
+    never decide the gate (a run could forge them)."""
     probe = probe or quota.claude_probe(config)
     return lambda login: quota.current_reading(config.data_dir, login, probe=probe, now=clock())
 
@@ -451,7 +553,8 @@ def report_step(config: Config, round_id: str) -> int:
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--detach", action="store_true",
-                        help=f"start the loop in tmux session {SESSION} and return at once (for the scheduled start)")
+                        help=f"start the loop in tmux session {SESSION} and return at once (for the scheduled start; "
+                             "refused while runs are attended-only, ADR 0004)")
     parser.add_argument("--set", dest="set_id", metavar="SET_ID", help="run this approved set (default: the newest approved set)")
     parser.add_argument("--round", dest="round_id", metavar="ROUND_ID",
                         help="resume this round, or plan a new round with this id")
@@ -461,9 +564,58 @@ def run(config: Config, args: argparse.Namespace) -> int:
     def say(line: str) -> None:
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}", flush=True)
 
+    if args.detach and ATTENDED_ONLY:
+        say("nightly: refused: runs are attended-only for now (ADR 0004). Start the round from a supervising "
+            "session with `nightly` without --detach, and watch each run's tmux session; it prints one line per "
+            "run event. --detach and the Orca automation (D9) are deferred.")
+        return 2
+    problems = harness_input_problems(config)
+    if problems:
+        for problem in problems:
+            say(f"nightly: refused: {problem}. A run could change it; fix its owner, mode or link (ADR 0003)")
+        return 2
+    problem = claude_start_problem(config)  # `claude --version` under a run-like profile; no model call
+    if problem:
+        say(f"nightly: refused: {problem}")
+        return 2
     if args.detach:
         return detach(config, set_id=args.set_id, round_id=args.round_id, out=say)
     if config.max_concurrent != 1:
         say(f"note: max_concurrent is {config.max_concurrent}, but the loop runs one run at a time (D8)")
+    baseline = input_fingerprints(config)  # what the checks above passed: each launch compares against it
     return run_nightly(config, run_fn=run_one_run_fn(config), read_quota=quota_reader(config), judge=judge_step,
-                       report=report_step, set_id=args.set_id, round_id=args.round_id, out=say)
+                       report=report_step, set_id=args.set_id, round_id=args.round_id, out=say,
+                       input_check=lambda cfg: launch_problem(cfg, baseline=baseline))
+
+
+def input_fingerprints(config: Config) -> dict[str, tuple[int, int, str] | None]:
+    """claude_bin (the file it ends at) and the config file: inode, size and SHA-256 of
+    each, or None if it cannot be read."""
+    found: dict[str, tuple[int, int, str] | None] = {}
+    for path in (Path(config.claude_bin).expanduser(), Path(config.path)):
+        real = os.path.realpath(path)
+        try:
+            with open(real, "rb") as handle:
+                digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                info = os.fstat(handle.fileno())
+            found[str(path)] = (info.st_ino, info.st_size, digest)
+        except OSError:
+            found[str(path)] = None
+    return found
+
+
+def launch_problem(config: Config, *, baseline: dict | None = None) -> str | None:
+    """The loop-start checks again, before each launch (N-recheck): the harness inputs
+    (owner, mode, links), that claude_bin and the config file are the same files, with the
+    same contents, as at loop start (N4-recheck), and claude's start under a run-like
+    profile. None if all pass."""
+    problems = harness_input_problems(config)
+    if problems:
+        return "; ".join(problems) + ". A run could change it; fix its owner, mode or link (ADR 0003)"
+    if baseline is not None:
+        now = input_fingerprints(config)
+        changed = [name for name, mark in baseline.items() if now.get(name) != mark]
+        if changed:
+            return (f"{', '.join(changed)} changed since the loop started (another file, size or contents); "
+                    "check it, then start the loop again (ADR 0003)")
+    return claude_start_problem(config)

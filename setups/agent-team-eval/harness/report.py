@@ -1,7 +1,9 @@
 """The scorecard: rank the architectures of a round, show spread and cost, and summarise (R8, R9).
 
 `report <round-id>` reads every started run of the round (see harness/judge.py for which
-runs those are) with its status.json, judgement.json and metrics.json, and writes to
+runs those are) with its status.json and metrics.json (both rebuilt by the harness when the
+run finished), its judgement (rounds/<round-id>/judgements/<run-id>.json, the judge's own)
+and its task and architecture from the round plan, never from the run dir, and writes to
 rounds/<round-id>/:
 
   scorecard.json, scorecard.md  the full scorecard: ranking, every run with its cost, the
@@ -50,10 +52,10 @@ from pathlib import Path
 from statistics import mean
 from typing import Callable, Iterable
 
-from harness import notify
+from harness import held, notify
 from harness.config import Config, ConfigError, ensure_outside_repo
 from harness.jsonio import read_json, write_json, write_text
-from harness.judge import JUDGEMENT_FILE, JudgeError, round_run_dirs, round_state
+from harness.judge import JudgeError, judgement_path, round_run_dirs, round_state, run_identity
 from harness.launch import TEAM_ARCHITECTURES
 
 TOKEN_COST_WEIGHTS = {
@@ -88,12 +90,16 @@ def write_report(config: Config, round_id: str, *, out: Callable[[str], None] = 
     if not run_dirs:
         raise ReportError(f"round {round_id!r} has no started run yet, so there is nothing to report")
 
-    unjudged = [f"{d.name} ({read_json(d / 'status.json').get('status') or 'no status'})"
-                for d in run_dirs if not (d / JUDGEMENT_FILE).is_file()]
+    judgements = {d.name: judgement_path(config.data_dir, round_id, d.name) for d in run_dirs}
+    unjudged = [f"{d.name} ({held.status_of(d).get('status') or 'no status'})"
+                for d in run_dirs if not judgements[d.name].is_file()]
     if unjudged:
+        old = [d.name for d in run_dirs if not judgements[d.name].is_file() and (d / "judgement.json").exists()]
+        hint = (f" Runs {', '.join(old)} have a judgement in the old place (the run dir), from before judgements "
+                "moved to the round dir; it is never read, so `judge` asks the model for them again." if old else "")
         raise ReportError(f"runs {', '.join(unjudged)} have no judgement; run `judge {round_id}` first, "
-                          "after every run has ended")
-    runs = [_run_row(d) for d in run_dirs]
+                          f"after every run has ended.{hint}")
+    runs = [_run_row(d, judgements[d.name], run_identity(state, d)) for d in run_dirs]
 
     picks = _picks(round_dir, state.get("seed", round_id), runs)
     overridden = _apply_owner_verdicts(round_dir / SPOT_CHECKS_FILE, runs, picks, warn=lambda m: out(f"warning: {m}"))
@@ -133,15 +139,21 @@ def _copy_to_notes(config: Config, round_id: str, summary: str, *, warn: Callabl
     return target
 
 
-def _run_row(run_dir: Path) -> dict:
-    status, judgement, metrics = (read_json(run_dir / name) for name in ("status.json", JUDGEMENT_FILE, "metrics.json"))
+def _run_row(run_dir: Path, judgement_file: Path, identity: dict) -> dict:
+    """One run's row. Task and architecture are the round plan's (`identity`), the judgement
+    is the judge's own in the round dir; status.json and metrics.json are the files the
+    finish step rebuilt after the run."""
+    status = held.status_of(run_dir)
+    # A held run's metrics.json is whatever a survivor left (the finish never wrote one).
+    metrics = {} if held.record(run_dir.parent.parent, run_dir.name) else read_json(run_dir / "metrics.json")
+    judgement = read_json(judgement_file)
     quota = metrics.get("quota") if isinstance(metrics.get("quota"), dict) else {}
     tokens = metrics.get("tokens")
     judged = judgement.get("status") == "judged" and status.get("status") == "done"
-    architecture = status.get("architecture") or judgement.get("architecture")
+    architecture = identity.get("architecture") or judgement.get("architecture")
     return {
         "run_id": run_dir.name,
-        "task_id": status.get("task_id") or judgement.get("task_id"),
+        "task_id": identity.get("task_id") or judgement.get("task_id"),
         "architecture": architecture,
         "status": status.get("status"),
         "judge_status": judgement.get("status"),
@@ -155,7 +167,32 @@ def _run_row(run_dir: Path) -> dict:
         "quota_five_hour": _delta(quota, "five_hour"),
         "quota_seven_day": _delta(quota, "seven_day"),
         "team_degenerate": architecture in TEAM_ARCHITECTURES and metrics.get("team_degenerate") is True,
+        "flags": _flags(judgement) if judged else [],
     }
+
+
+def _flags(judgement: dict) -> list[dict]:
+    """The judge's flags for the owner (judge.file_flags): shown, never scored. The finding's
+    `file` and id are run-written (result.json), and the supervising session reads the
+    scorecard, so they show only as a plain relative path and a plain id; anything else is a
+    placeholder (review 7, N1). The rest is harness data, still made one table-safe line."""
+    flags = judgement.get("flags")
+    keys = ("flag", "known_id", "known_file")
+
+    def cell(value) -> str:
+        return " ".join(str(value).split()).replace("|", "\\|")[:200] if value is not None else "-"
+
+    def plain(value, pattern: re.Pattern, other: str) -> str:
+        return value if isinstance(value, str) and pattern.fullmatch(value) else other
+
+    return [{**{k: cell(f.get(k)) for k in keys},
+             "finding": plain(f.get("finding"), _PLAIN_ID, "<other id>"),
+             "file": plain(f.get("file"), _PLAIN_FILE, "<other file>")}
+            for f in flags if isinstance(f, dict)] if isinstance(flags, list) else []
+
+
+_PLAIN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}")
+_PLAIN_FILE = re.compile(r"(?!.*(?:^|/)\.\.(?:/|$))[A-Za-z0-9_.-][A-Za-z0-9_./-]{0,199}")
 
 
 def _token_cost(tokens) -> float | None:
@@ -325,6 +362,15 @@ def _scorecard_md(card: dict) -> str:
     for s in card["spread"]:
         lines.append(f"| {s['task_id']} | {s['architecture']} | {', '.join(_num(x, 2) for x in s['scores'])} "
                      f"| {_num(s['spread'], 2)} |")
+    flagged = [(r["run_id"], f) for r in card["runs"] for f in r.get("flags") or []]
+    lines += ["", "## Flags for the owner", "",
+              "A `matched` verdict whose finding names another file than the known finding. The judge's verdict "
+              "and the score are kept as given; review these and record any change as a spot-check verdict.", ""]
+    if flagged:
+        lines += ["| Run | Finding | Known finding | Finding's file | Known file |", "|---|---|---|---|---|"]
+        lines += [f"| {run_id} | {f['finding']} | {f['known_id']} | {f['file']} | {f['known_file']} |" for run_id, f in flagged]
+    else:
+        lines.append("None.")
     picks = card["spot_checks"]["picked"]
     lines += ["", "## Spot-checks", "",
               f"Picked for the owner: {', '.join(picks) or 'none (no judged run)'}.",
@@ -372,6 +418,10 @@ def _summary(card: dict) -> str:
     if card["nights"]:
         lines.append("Quota per night (share of the weekly limit, all logins): "
                      + ", ".join(f"{n['night']} {_pct1(n['weekly_used_total'])}" for n in card["nights"]) + ".")
+    flagged = sum(len(r.get("flags") or []) for r in runs)
+    if flagged:
+        lines.append(f"Flags: {flagged} matched verdicts name another file than the known finding; the scores are "
+                     "unchanged, see the scorecard's flags for the owner.")
     picked, overridden = card["spot_checks"]["picked"], card["spot_checks"]["overridden"]
     lines.append(f"Spot-checks: {len(picked)} runs picked for the owner, {len(overridden)} owner verdicts applied.")
     return "\n".join(lines) + "\n"

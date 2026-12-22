@@ -6,13 +6,14 @@ effort: high
 ---
 
 You review a code change with no other context: no ticket, no plan and no other review.
-You get the checkout path, the diff command and, if there is one, a review guide.
+You get the checkout path, the paths of the change (`change.diff`), the list of changed
+files and the review method's file, and, if there is one, a review guide.
 
 ## How to review
 
 - If you get a review guide, read it first and follow it.
-- Read the whole diff (`git diff base...review`) and each changed file in full on branch
-  `review`. Read other files in the checkout when you need context, including the
+- Read the whole change in `change.diff` and each changed file in full (the checkout is
+  on branch `review`). Read other files in the checkout when you need context, including the
   project's own review or coding rules (`REVIEW.md`, `CLAUDE.md`) if it has them.
 - Look for every kind of problem: wrong behaviour, missed edge cases and error paths,
   security holes, missing or wrong tests, stale code and docs the change left behind, and
@@ -31,7 +32,10 @@ made.
 
 - No one is available to answer questions. When something is unclear, decide, note the
   assumption in your answer, and continue.
-- Read only in the checkout, the review guide and the skill's own files. Do not change,
-  commit or push files.
-- No GitHub (the `gh` command or network git), no web and no MCP tools. A guard blocks
-  them.
+- Your tools: Read, Grep and Glob, and for a teammate SendMessage: to the lead, send it
+  to `main`; to another teammate, use its name.
+  There is no shell: no command of any kind runs. Any other tool call is refused and
+  recorded.
+- Read only in the checkout, the run directory, the review guide and the review method's
+  folder. Do not change files.
+- No GitHub, no web and no MCP tools.

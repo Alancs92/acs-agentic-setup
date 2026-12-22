@@ -99,6 +99,17 @@ def test_claude_bin_keeps_its_symlink_so_an_update_does_not_strand_it(write_conf
     assert load_config(write_config(body)).claude_bin == tmp_path / "bin" / "claude"
 
 
+def test_the_claude_version_is_pinned_to_the_verified_one_unless_set(write_config):
+    """Review 5: every Claude Code update means re-running the tool-limit checks (R1 to R4)."""
+    from harness.config import VERIFIED_CLAUDE_VERSION, ConfigError, load_config
+
+    assert VERIFIED_CLAUDE_VERSION == "2.1.353"
+    assert load_config(write_config('data_dir = "{data_dir}"\n')).claude_version == "2.1.353"
+    assert load_config(write_config('data_dir = "{data_dir}"\nclaude_version = "2.1.400"\n')).claude_version == "2.1.400"
+    with pytest.raises(ConfigError, match="claude_version"):
+        load_config(write_config('data_dir = "{data_dir}"\nclaude_version = "latest"\n'))
+
+
 def test_the_example_config_loads_with_its_defaults(tmp_path):
     from harness.config import load_config
 

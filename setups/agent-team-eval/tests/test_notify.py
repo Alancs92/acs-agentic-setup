@@ -17,7 +17,7 @@ import pytest
 from harness import report
 from harness.cli import build_parser, main
 from harness.config import ConfigError, load_config
-from harness.notify import NotifyError, hub_transport, loop_stopped, round_end
+from harness.notify import NotifyError, disallowed_tool, hub_transport, loop_stopped, round_end
 from round_fixture import make_task, save_tasks, write_judgement, write_round, write_run
 
 TOKEN = "tok-synthetic-123"
@@ -90,6 +90,17 @@ def test_a_stuck_loop_sends_one_alert_of_its_own(config):
     assert [a["dedupe_key"] for a in transport.sent] == ["agent-team-eval-loop-round-1", "agent-team-eval-round-round-1"]
     assert transport.sent[0]["priority"] == 2
     assert "3 failed launches" in transport.sent[0]["body"]
+
+
+def test_a_disallowed_tool_that_ran_sends_one_alert_per_run(config):
+    transport = StubTransport()
+
+    assert disallowed_tool(config, "round-1", "r-1", ["Bash"], transport=transport) == "sent"
+    assert disallowed_tool(config, "round-1", "r-1", ["Bash"], transport=transport) == "already-sent"
+
+    [alert] = transport.sent
+    assert alert["dedupe_key"] == "agent-team-eval-tool-r-1"
+    assert "r-1" in alert["title"] and "Bash" in alert["body"]
 
 
 def test_the_alert_fits_the_hub_limits_and_carries_no_paths(config):

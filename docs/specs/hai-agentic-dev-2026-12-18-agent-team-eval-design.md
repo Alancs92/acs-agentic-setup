@@ -23,12 +23,13 @@ Terms follow `setups/agent-team-eval/UBIQUITOUS_LANGUAGE.md`.
 - D7. Each login has allowed data classes: `public`, `personal`, `work-code`, `work-customer-data`. A login gets a work class (`work-code`, `work-customer-data`) only after the owner records two checks for that login (employer AI-use policy allows it, model training off); without them the class is withheld (fail closed). The example config records the checks for the employer login only, so the personal login starts without `work-code`. No ADR: configuration, not architecture.
 - D8. Runs run one at a time in round 1, so wall-clock time and quota deltas stay clean. No ADR: a config value (`max_concurrent: 1`) to revisit after round 1.
 - D9. A nightly Orca automation at 23:30 Australia/Sydney starts a plain script. Each night the script stops when that night has used 15% of the weekly limit, when the weekly window is at 80% used in total (the owner keeps headroom for their own work), or at 80% of the 5-hour window, and the round resumes on the next night. No ADR: schedule and caps are config.
+  **Deferred (2026-12-21).** Review 4 found that any process can read the environments of the owner's other processes through `KERN_PROCARGS2`, and no sandbox rule stops it (R4-B1). The owner decided that runs get no shell (read-only tools, `dontAsk`) and that rounds are attended until further notice, so the unattended Orca automation does not run: `nightly --detach` is refused and the owner runs `nightly` in the foreground and watches its event lines. The caps above still apply. The detach and automation code is kept for when the rule is lifted. See `setups/agent-team-eval/docs/adr/0004-attended-read-only-runs.md`.
 
 ## Requirements
 
 ### R1. A run executes one architecture on one task in its own interactive session and leaves a result.
 
-- Given an approved task and architecture C or D, when the harness starts the run, then a detached tmux session runs Claude Code with `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`, the login's `CLAUDE_CONFIG_DIR`, model `claude-opus-5-5`, high effort and `--dangerously-skip-permissions` (as the owner's Orca sessions do; R4 is the guard), in a fresh checkout made for that run only.
+- Given an approved task and architecture C or D, when the harness starts the run, then a detached tmux session runs Claude Code with `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`, the login's `CLAUDE_CONFIG_DIR`, model `claude-opus-5-5`, high effort, the architecture's read-only tool set and `--permission-mode dontAsk` (no shell; ADR 0004 replaced the earlier `--dangerously-skip-permissions`), in a fresh checkout made for that run only.
 - Given architecture A or B, when the harness starts the run, then agent teams are off for that session.
 - Given the lead writes `result.json` and `review.md` to the run directory, when the harness detects `result.json`, then it saves the transcripts, records the metrics and closes the session.
 - Given `result.json` does not match `architectures/result.schema.json`, when the harness validates it, then the run is marked `invalid-output` and scored as a fail.
@@ -48,6 +49,9 @@ Terms follow `setups/agent-team-eval/UBIQUITOUS_LANGUAGE.md`.
 
 - Given any session in a run, when an agent calls `git push`, `gh pr comment`, `gh pr review`, `gh pr edit`, `gh issue comment` or `gh api` with a write method, then a PreToolUse hook blocks the call and the harness records it.
 - Given architecture A or B, when the incumbent review skills run, then they create no board task, write no review record and post nothing to GitHub.
+- Given any session in a run, when an agent calls a tool outside its architecture's read-only set (any shell or code execution included), then the call is refused, and the finish audit records it as a `blocked` event; a disallowed tool that ran fails the run and alerts the owner (ADR 0004).
+- Given an Agent or SendMessage call with a field outside the guard's allowlist (a worktree or remote `isolation`, a permission `mode`, a `model` or `effort` of the run's choosing), when it is made, then the guard refuses it; given one that ran anyway (the guard timed out), then the finish audit fails the run (ADR 0004, review 6).
+- Given `claude --version` differs from the pinned `claude_version`, when a run would launch or the judge, the planter or the quota probe would make its first call, then the harness refuses. The pin covers runs and those headless calls; the headless calls also load no owner settings, hooks or plugins.
 
 ### R5. A run only goes to a login that may see its data.
 
@@ -72,6 +76,8 @@ Terms follow `setups/agent-team-eval/UBIQUITOUS_LANGUAGE.md`.
 
 - Given a finished run, when the judge runs, then it receives the run's findings with all architecture names removed, plus the task's known answer.
 - Given the judge's output, then each finding is marked `matched`, `valid-extra` or `invalid`, and the run gets a severity-weighted share of known findings matched minus a penalty per invalid finding.
+- Given findings that hold instructions to the judge, when the judge runs, then its prompt treats them as untrusted data written by the system under test, and they reach it inside a block whose end marker carries a fresh random tag.
+- Given a `matched` verdict whose finding names another file than the known finding, then the verdict and score stay as the judge gave them, and the scorecard and summary show a flag for the owner to review.
 - Given a round, when judging finishes, then two runs are picked at random for the owner to spot-check, and the owner's verdict replaces the judge's for those runs.
 
 ### R9. The scorecard ranks the architectures and reaches the owner once.

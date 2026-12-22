@@ -31,31 +31,50 @@ A key press or reply to a session that has just ended is dropped; the next poll 
 
 Then it finishes, in this order:
 
-  1. Saves the screen (pane.txt) unless done.
+  1. Captures the screen unless done.
   2. If result.json appeared (done or invalid-output), types `/exit` and waits until the
      claude process has ended, or no transcript has grown for 2 x poll_seconds (at least
      1 s), or 60 s have passed. Claude Code writes its closing message after result.json.
   3. Kills the session and waits, at most 10 s, for the claude process to end: it still
-     writes on its way out.
-  4. Only then copies the transcripts into <run dir>/transcripts/ and deletes the run's own
-     project folder under the login's projects/. A write after the delete would make the
-     folder again and drop the last message from the token count.
-  5. Writes metrics.json, deletes the checkout and the run's agent-team state (and the
-     login's teams/ and tasks/ folders if they are empty), and writes status.json.
+     writes on its way out. Then kills every process of the run (its own tmux server, the
+     pane's descendants and process group, and every process under the run's sandbox
+     profile; see sandbox.RunProcesses) and confirms they are gone, up to REAP_ATTEMPTS
+     times. If any survive, the run is `failed` and held (harness/held.py): its final status
+     goes to <data_dir>/survivors/<run-id>.json, nothing in the run dir is written or
+     deleted (a survivor could still swap it for a link), and the checkout, config copy and
+     profile stay until a loop start can kill them. The finish ends there.
+     Otherwise it opens the run dir once, without following a link, and does every write and
+     delete below relative to that fd. If the run dir is no longer a real folder (the run
+     swapped it for a link), the link is removed, never followed, and the run is `failed`.
+     Only now is a valid result.json rewritten (with `architecture`).
+  4. Deletes every HARNESS_FILES entry the run left in its run dir (judgement.json,
+     metrics.json, pane.txt, transcripts/, ...): the run can write its run dir, and nothing
+     it wrote may pass for the harness's own. Then saves the screen (pane.txt).
+  5. Copies the transcripts into <run dir>/transcripts/ and deletes the run's own project
+     folder under the login's projects/. A write after the delete would make the folder
+     again and drop the last message from the token count.
+  6. Writes metrics.json, deletes the checkout, the run's gh config dir, config copy,
+     sandbox profile, $TMPDIR (<run dir>/tmp) and agent-team state (and the login's teams/
+     and tasks/ folders if they are empty), and writes
+     status.json whole: run_id, task_id, architecture, login, round_id and seed come from
+     the harness (the plan and `identity`), never from the status.json on disk.
 """
 
 from __future__ import annotations
 
+import os
 import shutil
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Protocol
+from typing import Callable, Iterable, Mapping, Protocol
 
+from harness import held, sandbox, tools
 from harness.checkout import remove_checkout
 from harness.hooks import events
-from harness.jsonio import write_json, write_text
-from harness.launch import TEAM_ARCHITECTURES, write_status
+from harness.jsonio import exists_at, make_dir_at, open_dir, remove_at, write_bytes_at, write_json_at
+from harness.launch import RUN_TMP, TEAM_ARCHITECTURES
 from harness.metrics import DEFAULT_LOCATORS, Locator, compute_metrics, locate_transcripts, project_slug
 from harness.result import check_result
 
@@ -69,6 +88,7 @@ class RunTarget:
     run_dir: Path
     checkout: Path
     config_dir: Path
+    agents: tuple[str, ...] = ()  # the architecture's agent names: the audit's guard re-check
 
 
 class Session(Protocol):
@@ -79,6 +99,7 @@ class Session(Protocol):
     def request_exit(self) -> None: ...  # type /exit, then Enter
     def capture(self) -> str: ...
     def kill(self) -> None: ...
+    def reap(self) -> list[int]: ...  # kill every process of the run; return the pids still alive
 
 
 TRUST_DIALOG = "Yes, I trust this folder"
@@ -89,6 +110,15 @@ _DIALOG_RETRY_SECONDS = 15
 EXIT_WAIT_SECONDS = 60  # longest wait for claude to exit after result.json
 EXIT_IDLE_SECONDS = 30  # with no Stop event, the lead's turn counts as over after this long with no transcript growth
 KILL_WAIT_SECONDS = 10  # longest wait for claude to end after the session is killed
+REAP_ATTEMPTS = 3  # kills of every process of the run (each confirms for up to 5 s) before the run is held
+TRANSCRIPTS = "transcripts"
+
+HARNESS_FILES = ("judgement.json", "metrics.json", "pane.txt", "transcripts",
+                 "metrics.json.tmp", "pane.txt.tmp", "status.json.tmp", "result.json.tmp")
+"""Run-dir entries only the harness writes after a run (and the temporary names its atomic
+writes use). The finish deletes each one the run may have left before writing its own, so
+nothing the run planted is taken for the harness's. status.json is not deleted: it is
+rewritten whole from the run's identity (see `_finish`)."""
 
 
 def watch_run(
@@ -106,19 +136,43 @@ def watch_run(
     sleep: Callable[[float], None] = time.sleep,
     locators: Iterable[Locator] = DEFAULT_LOCATORS,
     home: Path | None = None,
+    identity: Mapping[str, object] | None = None,
+    on_event: Callable[[dict], None] | None = None,
 ) -> dict:
-    """Poll until the run ends; finish it; return its status.json content."""
+    """Poll until the run ends; finish it; return its status.json content.
+
+    `identity` holds the round plan's own values for the run (run_id, task_id,
+    architecture, login, round_id, seed); the finish writes them into status.json over
+    whatever the run left there. `on_event` (attended rounds) gets each `blocked` and
+    `stuck` event once, as the watcher first sees it, and the audit's events at the finish."""
     run_dir = Path(run.run_dir)
     result_path = run_dir / "result.json"
     invalid_since: float | None = None
+    reported = 0  # events already passed to on_event
 
-    def finish(status: str, now: float, result_at: float | None = None, **fields) -> dict:
-        return _finish(run, session, status, started_at=started_at, ended_at=now, locators=locators, home=home,
-                       poll_seconds=poll_seconds, clock=clock, sleep=sleep, result_at=result_at, **fields)
+    def report(run_events: list[dict]) -> None:
+        nonlocal reported
+        if on_event is not None:
+            for event in run_events[reported:]:
+                if event.get("kind") in REPORTED_EVENTS:
+                    _call_quietly(on_event, event)
+        reported = max(reported, len(run_events))
+
+    def finish(status: str, now: float, result_at: float | None = None, result: dict | None = None, **fields) -> dict:
+        report(events.read(run_dir))
+        final = _finish(run, session, status, started_at=started_at, ended_at=now, locators=locators, home=home,
+                        poll_seconds=poll_seconds, clock=clock, sleep=sleep, result_at=result_at,
+                        identity=identity, result=result, **fields)
+        if on_event is not None:  # the audit's events (the log may have been replaced: match by source)
+            for event in events.read(run_dir):
+                if event.get("source") == "audit":
+                    _call_quietly(on_event, event)
+        return final
 
     while True:
         now = clock()
         run_events = events.read(run_dir)
+        report(run_events)
 
         stuck = next((e for e in run_events if e.get("kind") == "stuck"), None)
         if stuck:
@@ -127,12 +181,11 @@ def watch_run(
         if result_path.exists():
             check = check_result(result_path, architecture=run.architecture)
             if check.valid:
-                written_at = _mtime(result_path, now)  # before the rewrite below changes it
-                write_json(result_path, check.data)
-                return finish("done", now, result_at=written_at)
+                written_at = _mtime(result_path, now)  # before the finish rewrites it
+                return finish("done", now, result_at=written_at, result=check.data)
             invalid_since = now if invalid_since is None else invalid_since
             if now - invalid_since >= settle_seconds:
-                return finish("invalid-output", now, errors=check.errors)
+                return finish("invalid-output", now, errors=check.errors, error_paths=check.error_paths)
 
         hooks_fired = any(e.get("kind") != STARTUP_DIALOG for e in run_events)
         if not hooks_fired and now - started_at < dialog_seconds:
@@ -162,9 +215,8 @@ def watch_run(
             if result_path.exists():  # possibly written just before the session ended; no one will fix it now
                 check = check_result(result_path, architecture=run.architecture)
                 if check.valid:
-                    write_json(result_path, check.data)
-                    return finish("done", now)
-                return finish("invalid-output", now, errors=check.errors)
+                    return finish("done", now, result=check.data)
+                return finish("invalid-output", now, errors=check.errors, error_paths=check.error_paths)
             return finish("failed", now, reason="the session ended without a result")
 
         if not hooks_fired and elapsed >= startup_minutes * 60:
@@ -175,6 +227,18 @@ def watch_run(
                 "the session (see pane.txt)",
             )
         sleep(poll_seconds)
+
+
+REPORTED_EVENTS = ("blocked", "stuck")
+"""Event kinds an attended round prints as they happen (`on_event`)."""
+
+
+def _call_quietly(callback: Callable[[dict], None], event: dict) -> None:
+    """A broken printer must not stop the watch."""
+    try:
+        callback(event)
+    except Exception:
+        pass
 
 
 def _waiting_since(run, run_events: list[dict], locators) -> float | None:
@@ -232,14 +296,15 @@ def _deliver(session: Session, *keys: str, reply: bool = False) -> bool:
 
 
 def _finish(run, session: Session, status: str, *, started_at, ended_at, locators, home, poll_seconds,
-            clock, sleep, result_at: float | None = None, **fields) -> dict:
+            clock, sleep, result_at: float | None = None, identity: Mapping[str, object] | None = None,
+            result: dict | None = None, **fields) -> dict:
     run_dir = Path(run.run_dir)
+    screen = None
     if status != "done":
         try:
             screen = session.capture()
         except Exception as exc:  # the screen is a diagnostic; never fail the finish on it
             screen = f"(could not capture the screen: {exc})\n"
-        write_text(run_dir / "pane.txt", screen)
     step = min(poll_seconds, 1.0)
     if (run_dir / "result.json").exists():
         if result_at is None:
@@ -250,26 +315,131 @@ def _finish(run, session: Session, status: str, *, started_at, ended_at, locator
     deadline = clock() + KILL_WAIT_SECONDS
     while not session.exited() and clock() < deadline:
         sleep(step)
+    survivors = session.reap()  # every process of the run, wherever it went
+    for _ in range(REAP_ATTEMPTS - 1):
+        if not survivors:
+            break
+        sleep(step)
+        survivors = session.reap()
+    if survivors:
+        # A survivor can still write the run dir: write and delete nothing there, and keep the
+        # checkout, config copy and profile (it marks them) for the next loop start (held.py).
+        final = dict(sorted({
+            **run_identity(run, identity), **fields, "status": "failed", "started_at": started_at,
+            "ended_at": ended_at, "review_md": False,
+            "reason": f"processes of the run survived {REAP_ATTEMPTS} kills (pids {', '.join(map(str, survivors))}); "
+                      "the run dir was left as it was, and each loop start tries the kill again",
+        }.items()))
+        held.hold(run_dir.parent.parent, run.run_id, final)
+        return final
 
-    files = _copy_transcripts(run, locate_transcripts(run, locators), run_dir / "transcripts")
-    _remove_project_folder(run)
-    metrics = {
-        "run_id": run.run_id,
-        "architecture": run.architecture,
-        **compute_metrics(run_dir, files, started_at=started_at, ended_at=ended_at,
-                          team=run.architecture in TEAM_ARCHITECTURES),
-    }
-    write_json(run_dir / "metrics.json", dict(sorted(metrics.items())))
+    # No process of the run is left. Every write and delete below is relative to one fd on
+    # the run dir, opened without following a link (jsonio.open_dir).
+    try:
+        run_fd = open_dir(run_dir)
+    except OSError:
+        _replace_link(run_dir)
+        status, result = "failed", None
+        fields = {**fields, "reason": "the run dir was replaced by a link or another file; nothing in it was followed"}
+        run_fd = open_dir(run_dir)
+    try:
+        _remove_harness_files(run_fd)
+        if result is not None:
+            write_json_at(run_fd, "result.json", result)
+        if screen is not None:
+            write_bytes_at(run_fd, "pane.txt", screen.encode())
+        files, ran, incomplete = _audit_tools(run, locators, run_fd, now=ended_at)
+        if incomplete:  # the audit cannot vouch for the run: it fails (review 5, S2)
+            status = "failed"
+            fields = {**fields, "audit_incomplete": True,
+                      "reason": f"{incomplete} (ADR 0004); check the transcripts by hand"}
+        if ran:  # a tool outside the run's set ran: the run fails, whatever it wrote (ADR 0004)
+            status = "failed"
+            ran = list(dict.fromkeys(tools.safe_tool(name) for name in ran))  # the model names tools (review 5, B2)
+            fields = {**fields, "disallowed_tools": ran,
+                      "reason": f"a tool call outside the run's limits ran: {', '.join(ran)} (ADR 0004); check the transcripts"}
+        _remove_project_folder(run)
+        metrics = {
+            "run_id": run.run_id,
+            "architecture": run.architecture,
+            **compute_metrics(run_dir, files, started_at=started_at, ended_at=ended_at,
+                              team=run.architecture in TEAM_ARCHITECTURES),
+        }
+        write_json_at(run_fd, "metrics.json", dict(sorted(metrics.items())))
 
-    remove_checkout(run.checkout)
-    _remove_team_state(run, home or Path.home())
-    return write_status(
-        run_dir,
-        status=status,
-        ended_at=ended_at,
-        review_md=(run_dir / "review.md").exists(),
-        **fields,
-    )
+        remove_checkout(run.checkout)
+        gh_config_dir = getattr(run, "gh_config_dir", None)  # a LaunchPlan has one; a bare RunTarget does not
+        if gh_config_dir is not None:
+            shutil.rmtree(gh_config_dir, ignore_errors=True)
+        profile = getattr(run, "profile_path", None)
+        if profile is not None:
+            sandbox.remove_profile(profile)
+        _remove_team_state(run)
+        login_config_dir = getattr(run, "login_config_dir", None)  # a LaunchPlan's config_dir is the run's copy
+        if login_config_dir is not None and Path(run.config_dir) != Path(login_config_dir):
+            shutil.rmtree(run.config_dir, ignore_errors=True)
+        final = {
+            **run_identity(run, identity),
+            **fields,
+            "status": status,
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "review_md": exists_at(run_fd, "review.md"),
+        }
+        final = dict(sorted(final.items()))
+        remove_at(run_fd, RUN_TMP)  # the run's $TMPDIR
+        write_json_at(run_fd, "status.json", final)  # whole: nothing is merged from the file on disk
+    finally:
+        os.close(run_fd)
+    return final
+
+
+def settle_held_run(run_dir: Path, final: dict) -> None:
+    """Finish the run dir of a held run once none of its processes is left: delete the
+    harness's files and the $TMPDIR a survivor may have left, and write `final` as its
+    status.json. Relative to one fd on the run dir, never through a link."""
+    try:
+        run_fd = open_dir(run_dir)
+    except OSError:
+        _replace_link(Path(run_dir))
+        run_fd = open_dir(run_dir)
+    try:
+        _remove_harness_files(run_fd)
+        remove_at(run_fd, RUN_TMP)
+        write_json_at(run_fd, "status.json", final)
+    finally:
+        os.close(run_fd)
+
+
+def run_identity(run, identity: Mapping[str, object] | None = None) -> dict:
+    """Who the run is, from the harness's own values: the run's plan (run_id, architecture,
+    and a LaunchPlan's task_id, login and session), then `identity` on top (round_id, seed)."""
+    found: dict[str, object] = {"run_id": run.run_id, "architecture": run.architecture}
+    task = getattr(run, "task", None)
+    if task is not None:
+        found["task_id"] = task.id
+    for name in ("login", "session"):
+        if isinstance(getattr(run, name, None), str):
+            found[name] = getattr(run, name)
+    found.update({k: v for k, v in (identity or {}).items() if v is not None})
+    return found
+
+
+def _replace_link(path: Path) -> None:
+    """Remove whatever is at `path` without following it, and make a new empty folder."""
+    try:
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+    path.mkdir(parents=True, exist_ok=True)
+
+
+def _remove_harness_files(run_fd: int) -> None:
+    """Delete every HARNESS_FILES entry the run left in its run dir (an fd). A link is
+    removed, never followed."""
+    for name in HARNESS_FILES:
+        remove_at(run_fd, name)
 
 
 def _let_claude_exit(run, session: Session, locators, *, result_at: float, quiet_seconds: float, step: float,
@@ -337,20 +507,84 @@ def _mtime(path: Path, default: float) -> float:
         return default
 
 
-def _copy_transcripts(run, files: list[Path], dest: Path) -> list[Path]:
-    """Copy each file under dest, keeping its place under the run's project dir."""
+def _copy_transcripts(run, files: list[Path], run_fd: int, copies: list[Path] | None = None) -> list[Path]:
+    """Copy each file under <run dir>/transcripts/, keeping its place under the run's project
+    dir. Written relative to the run dir's fd; returns the copies' paths (for reading), and
+    appends each to `copies` as it goes. A source that is a link or anything but a plain file
+    is never followed, and raises AuditError: a transcript left out is an audit left
+    incomplete (review 6, S6)."""
     slug_root = (Path(run.config_dir) / "projects" / project_slug(run.checkout)).resolve()
-    copies = []
+    copies = [] if copies is None else copies
     for source in files:
+        try:
+            plain = stat.S_ISREG(os.lstat(source).st_mode)
+        except OSError as exc:
+            raise tools.AuditError(f"cannot copy transcript {source.name}: {type(exc).__name__}") from None
+        if not plain:
+            raise tools.AuditError(f"transcript {source.name} is not a plain file; it was not followed")
         resolved = source.resolve()
         if slug_root in resolved.parents:
-            target = dest / resolved.relative_to(slug_root)
+            parts = resolved.relative_to(slug_root).parts
         else:
-            target = dest / "elsewhere" / resolved.parent.name / resolved.name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target)
-        copies.append(target)
+            parts = ("elsewhere", resolved.parent.name, resolved.name)
+        folder_fd = make_dir_at(run_fd, TRANSCRIPTS)
+        try:
+            for name in parts[:-1]:
+                inner = make_dir_at(folder_fd, name)
+                os.close(folder_fd)
+                folder_fd = inner
+            write_bytes_at(folder_fd, parts[-1], source.read_bytes())
+        finally:
+            os.close(folder_fd)
+        copies.append(Path(run.run_dir, TRANSCRIPTS, *parts))
     return copies
+
+
+def _audit_tools(run, locators, run_fd: int, *, now: float) -> tuple[list[Path], list[str], str | None]:
+    """Copy the run's transcripts into the run dir, then record each tool call outside what
+    its transcript was offered, refused, a write outside the result files, or an Agent or
+    SendMessage call the guard should have refused, as a `blocked` event (harness/tools.py
+    `audit`). Return (the copies, the disallowed tools that ran, why the audit is incomplete
+    or None). An architecture with no tool list allows nothing, so every call counts.
+
+    It fails closed (review 5, S2; review 6, S6): an error while the transcripts are found or
+    copied, a source that is not a plain file, no lead transcript, an agent the lead started
+    with no transcript of its own, a transcript it cannot read, or any error while it writes
+    its events makes the audit incomplete, and the run fails. A "Blocked" result counts as
+    refused only when the guard's own event names the call."""
+    try:
+        lead_allowed = tools.offered(run.architecture, lead=True)
+        agent_allowed = tools.offered(run.architecture, lead=False)
+    except tools.ToolsError:
+        lead_allowed = agent_allowed = frozenset()
+    ran: list[str] = []
+    files: list[Path] = []
+    try:
+        _copy_transcripts(run, locate_transcripts(run, locators), run_fd, files)
+        if not any(Path(f).parent.name != "subagents" for f in files):
+            raise tools.AuditError("no lead transcript was copied")
+        missing = tools.missing_agent_transcripts(files)
+        if missing:
+            raise tools.AuditError(f"no transcript for {len(missing)} started agent(s)")
+        guard = {e["tool_use_id"] for e in events.read_at(run_fd)
+                 if e.get("kind") == "blocked" and e.get("source") != "audit" and isinstance(e.get("tool_use_id"), str)}
+        found = tools.audit(files, lead_allowed, agent_allowed=agent_allowed, guard_refused=guard,
+                            writable=tools.result_paths(Path(run.run_dir)),
+                            guard_check=tools.guard_check(getattr(run, "agents", ())))
+        ran = sorted({f["tool"] for f in found if f["outcome"] == "ran"})
+        run_dir = Path(run.run_dir)
+        for finding in found:
+            where = Path(finding["file"])
+            events.append_at(run_fd, {
+                "kind": "blocked", "source": "audit", "rule": f"audit-{finding['outcome']}",
+                "tool": tools.safe_tool(finding["tool"]), "outcome": finding["outcome"],
+                "tool_use_id": finding["tool_use_id"], "detail": finding["detail"],
+                "transcript": str(where.relative_to(run_dir)) if run_dir in where.parents else where.name,
+            }, now=now)
+    except Exception as exc:  # noqa: BLE001 - any failure here means the audit cannot vouch for the run
+        why = str(exc) if isinstance(exc, tools.AuditError) else f"{type(exc).__name__} while copying or auditing"
+        return files, ran, f"audit incomplete: {why}"
+    return files, ran, None
 
 
 def _remove_project_folder(run) -> None:
@@ -362,8 +596,8 @@ def _remove_project_folder(run) -> None:
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def _remove_team_state(run, home: Path) -> None:
-    """Delete the run's agent-team state under the login's config dir and ~/.claude.
+def _remove_team_state(run) -> None:
+    """Delete the run's agent-team state under its own config dir (its throwaway copy).
 
     Claude Code names a team after the lead's session, `session-<first 8 characters>`, and
     keeps it in teams/ and tasks/. The lead's session id comes from the `session` events.
@@ -376,13 +610,15 @@ def _remove_team_state(run, home: Path) -> None:
         for e in events.read(run.run_dir)
         if e.get("kind") == "session" and isinstance(e.get("session_id"), str) and e["session_id"]
     }
-    for root in (Path(run.config_dir), home / ".claude"):
-        for kind in ("teams", "tasks"):
-            for name in names:
-                folder = root / kind / name
-                if "/" in name or name in (".", "..") or not folder.exists():
-                    continue
-                shutil.rmtree(folder, ignore_errors=True)
+    # Only the run's own config dir: the names come from the run-written events.jsonl, so the
+    # unsandboxed harness never deletes by them anywhere else (not in the owner's ~/.claude).
+    root = Path(run.config_dir)
+    for kind in ("teams", "tasks"):
+        for name in names:
+            folder = root / kind / name
+            if "/" in name or name in (".", "..") or not folder.exists():
+                continue
+            shutil.rmtree(folder, ignore_errors=True)
     for kind in ("teams", "tasks"):  # Claude Code leaves these empty; rmdir never removes content
         try:
             (Path(run.config_dir) / kind).rmdir()

@@ -92,6 +92,7 @@ tmux_socket = "{socket}"
 [logins.personal]
 config_dir = "{login_dir}"
 classes = ["public", "personal"]
+token_file = "{login_dir}.token"
 
 [repos.repo-a]
 path = "{repo}"
@@ -109,7 +110,7 @@ SOCKET = f"ate-e2e-{os.getpid()}"
 @pytest.fixture
 def private_tmux(monkeypatch):
     """A tmux server of the test's own, named in the config and in its own socket dir."""
-    socket_dir = tempfile.mkdtemp(prefix="ate-e2e-")  # short: a socket path has a length limit
+    socket_dir = tempfile.mkdtemp(prefix="ate-e2e-", dir="/tmp")  # short: a socket path has a length limit
     monkeypatch.setenv("TMUX_TMPDIR", socket_dir)
     monkeypatch.delenv("TMUX", raising=False)  # inside tmux, $TMUX would name the owner's server
     yield
@@ -150,6 +151,9 @@ def world(tmp_path, git_env, monkeypatch, private_tmux):
 
     login_dir = tmp_path / "login"
     login_dir.mkdir()
+    token = tmp_path / "login.token"  # how each run logs in (ADR 0003)
+    token.write_text("stub-token\n")
+    token.chmod(0o600)
     data_dir = tmp_path / "data"
     config_path = tmp_path / "config.toml"
     config_path.write_text(CONFIG.format(data_dir=data_dir, claude_bin=STUB, login_dir=login_dir, repo=repo, socket=SOCKET))
@@ -164,7 +168,8 @@ def world(tmp_path, git_env, monkeypatch, private_tmux):
     teammates = {arch: len(list((ARCHITECTURES_DIR / arch / "agents").glob("*.md"))) for arch in ARCHITECTURE_NAMES}
     assert len(set(teammates.values())) == len(teammates), (
         f"the stub tells architectures apart by their teammate files, but two have the same count: {teammates}")
-    (login_dir / "stub-plan.json").write_text(json.dumps({str(teammates[arch]): PLAN[arch] for arch in PLAN}))
+    (login_dir / "skills" / "pr-code-review").mkdir(parents=True, exist_ok=True)  # the stub's switches: the copied review skill
+    (login_dir / "skills" / "pr-code-review" / "stub-plan.json").write_text(json.dumps({str(teammates[arch]): PLAN[arch] for arch in PLAN}))
 
     class World:
         pass
@@ -248,7 +253,7 @@ def test_a_stub_round_runs_four_architectures_twice_then_judges_ranks_and_alerts
         assert metrics["interruptions"] == interruptions, (arch, metrics)
         assert metrics["agents"] == 3  # the stub writes a lead, a subagent and a second session
         assert list((run_dir / "transcripts").rglob("*.jsonl")), f"{arch}: no transcripts copied"
-        judgement = read(run_dir / "judgement.json")
+        judgement = read(world.data / "rounds" / round_id / "judgements" / f"{run['run_id']}.json")
         assert judgement["status"] == "judged", judgement
         assert (judgement["score"], judgement["passed"]) == (score, passed), (arch, judgement)
 
@@ -282,11 +287,12 @@ def test_a_stub_round_runs_four_architectures_twice_then_judges_ranks_and_alerts
     assert "/" not in alert["body"]
     assert read(round_dir / notify.ALERTS_FILE)[alert["dedupe_key"]]["status"] == "sent"
 
-    # Nothing left behind: no tmux session, no checkout, no project folder on the login.
+    # Nothing left behind: no tmux session, no checkout, no config copy, and the login's real
+    # config dir never written by a run (no projects/ folder there at all).
     assert tmux_sessions() == []
-    checkouts = world.data / "checkouts"
-    assert not checkouts.exists() or list(checkouts.iterdir()) == []
-    assert list((world.login_dir / "projects").iterdir()) == []
+    for leftovers in (world.data / "checkouts", world.data / "run-config"):
+        assert not leftovers.exists() or list(leftovers.iterdir()) == [], leftovers
+    assert not (world.login_dir / "projects").exists()
 
     # A second start finds the round finished: no run, no judge call, no second alert.
     before = state_file.read_bytes()

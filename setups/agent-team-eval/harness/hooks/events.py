@@ -5,7 +5,10 @@ from their own directory and by the harness as `harness.hooks.events`. Stdlib on
 
 Event kinds:
   session       first hook call seen from a session: its session_id and transcript_path
-  blocked       a tool call the guard denied: rule, tool, detail
+  blocked       a tool call the guard denied: rule, tool, detail. Also written by the
+                harness's audit at the finish (source `audit`, rule `audit-refused` or
+                `audit-ran`, outcome refused | ran): a call outside the run's tools, or one a
+                rule refused (harness/tools.py)
   stop          a session ended its turn (never blocked; the watcher judges it)
   notification  Claude Code's notification: type prompt | idle (recorded only)
   interruption  the run needed someone: source ask (the hook replied) | stop (the watcher
@@ -23,10 +26,12 @@ to tell a lead that stopped and is waiting from one that went back to work.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import json
 import os
 import re
+import stat
 import time
 from pathlib import Path
 
@@ -36,11 +41,30 @@ _LOCK_FILE = ".events.lock"
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
+_WRITE = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+
+
+def open_plain(name: str | Path, flags: int, *, dir_fd: int | None = None, mode: int = 0o600) -> int:
+    """Open a file that must be a plain file, never following a link and never blocking on a
+    FIFO: O_NOFOLLOW and O_NONBLOCK, then fstat; anything but a regular file is closed and
+    refused (OSError). O_NONBLOCK is cleared again on the open fd (review 5, N1)."""
+    fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode, dir_fd=dir_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, f"{name} is not a plain file")
+        fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) & ~os.O_NONBLOCK)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def append(run_dir: str | Path, event: dict, *, now: float | None = None) -> dict:
-    """Append one event with a timestamp. One write per line keeps parallel hooks from interleaving."""
+    """Append one event with a timestamp. One write per line keeps parallel hooks from interleaving.
+    A link or FIFO at events.jsonl raises (the guard then exits 2: the call is blocked)."""
     record = {"ts": time.time() if now is None else now, **event}
     line = json.dumps(record, sort_keys=True) + "\n"
-    fd = os.open(Path(run_dir) / EVENTS_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    fd = open_plain(Path(run_dir) / EVENTS_FILE, _WRITE)
     try:
         os.write(fd, line.encode())
     finally:
@@ -48,13 +72,59 @@ def append(run_dir: str | Path, event: dict, *, now: float | None = None) -> dic
     return record
 
 
-def read(run_dir: str | Path) -> list[dict]:
-    """Every event so far. A half-written or broken line is skipped."""
-    path = Path(run_dir) / EVENTS_FILE
+def append_at(run_fd: int, event: dict, *, now: float | None = None) -> dict:
+    """`append` for the harness after a run: relative to an fd on the run dir. A link or a FIFO
+    the run left as events.jsonl is removed, not followed or waited on, and a fresh log is
+    started. Any other error (EACCES, ENOSPC, a folder) raises and leaves the log as it is
+    (review 5, N2): the caller treats that as an incomplete audit."""
+    record = {"ts": time.time() if now is None else now, **event}
+    line = json.dumps(record, sort_keys=True) + "\n"
     try:
-        text = path.read_text()
+        fd = open_plain(EVENTS_FILE, _WRITE, dir_fd=run_fd)
+    except OSError as exc:
+        if exc.errno not in (errno.ELOOP, errno.ENXIO, errno.EINVAL) or _is_dir(run_fd):
+            raise
+        os.unlink(EVENTS_FILE, dir_fd=run_fd)  # a link, or a FIFO no one reads (ENXIO)
+        fd = open_plain(EVENTS_FILE, _WRITE | os.O_EXCL, dir_fd=run_fd)
+    try:
+        os.write(fd, line.encode())
+    finally:
+        os.close(fd)
+    return record
+
+
+def _is_dir(run_fd: int) -> bool:
+    try:
+        return stat.S_ISDIR(os.stat(EVENTS_FILE, dir_fd=run_fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+def read(run_dir: str | Path) -> list[dict]:
+    """Every event so far. A half-written or broken line is skipped. A link, FIFO or folder at
+    events.jsonl reads as no events: never followed, never waited on (review 5, N1)."""
+    return _parse(_read_plain(Path(run_dir) / EVENTS_FILE))
+
+
+def read_at(run_fd: int) -> list[dict]:
+    """`read` relative to an fd on the run dir, for the finish."""
+    return _parse(_read_plain(EVENTS_FILE, dir_fd=run_fd))
+
+
+def _read_plain(name: str | Path, *, dir_fd: int | None = None) -> str:
+    try:
+        fd = open_plain(name, os.O_RDONLY, dir_fd=dir_fd)
     except FileNotFoundError:
-        return []
+        return ""
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EINVAL, errno.EISDIR, errno.ENXIO):
+            return ""
+        raise
+    with os.fdopen(fd, "r", errors="replace") as handle:
+        return handle.read()
+
+
+def _parse(text: str) -> list[dict]:
     events = []
     for line in text.splitlines():
         try:

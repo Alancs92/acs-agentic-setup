@@ -11,10 +11,12 @@ import json
 import os
 import shutil
 import time
+from pathlib import Path
 
 import pytest
 
 from conftest import SETUP_DIR
+from harness import held, watch
 from harness.hooks import events
 from harness.metrics import project_slug
 from harness.watch import RunTarget, watch_run
@@ -39,6 +41,9 @@ class FakeSession:
         self.after_keys = None  # the screen after a key press, if it changes
         self.on_exit_request = None
         self.on_kill = None
+        self.on_reap = None
+        self.survivors: list[int] = []
+        self.reaped = 0
 
     def alive(self):
         return self.is_alive and not self.killed
@@ -76,6 +81,13 @@ class FakeSession:
             self.on_kill()
         else:
             self.process_running = False
+
+    def reap(self):
+        """Kill every process of the run; return those still alive."""
+        self.reaped += 1
+        if self.on_reap is not None:
+            self.on_reap()
+        return list(self.survivors)
 
 
 TRUST_SCREEN = """ Accessing workspace:
@@ -120,6 +132,7 @@ def run(tmp_path):
         run_dir=tmp_path / "data" / "runs" / "r1",
         checkout=tmp_path / "data" / "checkouts" / "r1",
         config_dir=tmp_path / "login",
+        agents=("generalist-1", "generalist-2", "generalist-3"),
     )
     target.run_dir.mkdir(parents=True)
     target.checkout.mkdir(parents=True)
@@ -132,7 +145,14 @@ def run(tmp_path):
     r = Run()
     r.target, r.home, r.clock, r.session, r.slug = target, tmp_path / "home", clock, FakeSession(), slug
 
-    def watch(**kw):
+    def watch(lead_transcript=True, **kw):
+        """lead_transcript: give the run a quiet lead transcript if the test made none, since
+        the finish audit fails a run with no lead transcript (review 5, S2)."""
+        has_lead = slug.exists() and any(p.parent.name != "subagents" for p in slug.rglob("*.jsonl"))
+        if lead_transcript and not has_lead:
+            slug.mkdir(parents=True, exist_ok=True)
+            (slug / "s-lead.jsonl").write_text('{"type": "summary"}\n')
+            os.utime(slug / "s-lead.jsonl", (clock.start - 1, clock.start - 1))
         options = dict(started_at=clock.start, poll_seconds=5, stuck_minutes=45, startup_minutes=5, idle_minutes=3, settle_seconds=10)
         options.update(kw)
         return watch_run(r.target, r.session, clock=clock, sleep=clock.sleep, home=r.home, **options)
@@ -163,6 +183,21 @@ def run(tmp_path):
     return r
 
 
+def copy_audited_fixtures(run) -> None:
+    """The transcript fixtures without the lead's half-written line, which the finish audit
+    would refuse as unreadable (review 5, S2); the metrics tests keep it."""
+    shutil.copytree(FIXTURES, run.slug)
+    lead = run.slug / "s-lead.jsonl"
+    kept = []
+    for line in lead.read_text().splitlines():
+        try:
+            json.loads(line)
+        except ValueError:
+            continue
+        kept.append(line)
+    lead.write_text("".join(line + "\n" for line in kept))
+
+
 def kinds(run_dir):
     return [e["kind"] for e in events.read(run_dir)]
 
@@ -190,6 +225,52 @@ def test_a_valid_result_finishes_the_run(run):
     assert run.metrics()["interruptions"] == 0
     assert run.metrics()["team_degenerate"] is True  # a team run whose lead heard from no teammate
     assert json.loads((run.target.run_dir / "result.json").read_text())["architecture"] == "c-team-generalists"
+
+
+def plant_harness_files(run_dir):
+    """What a run could leave to fool the finish, the judge or the scorecard."""
+    (run_dir / "judgement.json").write_text(json.dumps({"status": "judged", "run_status": "done", "score": 1.0, "passed": True}))
+    (run_dir / "metrics.json").write_text(json.dumps({"interruptions": 0, "wall_clock_seconds": 1}))
+    (run_dir / "transcripts").mkdir()
+    (run_dir / "transcripts" / "forged.jsonl").write_text("{}\n")
+    (run_dir / "status.json").write_text(json.dumps({
+        "run_id": "r-other", "task_id": "t-other", "architecture": "a-solo", "round_id": "round-other",
+        "seed": 1, "status": "done", "login": "someone-else"}))
+
+
+def test_the_finish_deletes_harness_files_the_run_planted_and_rebuilds_status_from_the_plan(run):
+    plant_harness_files(run.target.run_dir)
+    run.write_result()
+    identity = {"run_id": "r1", "task_id": "t1", "architecture": "c-team-generalists", "round_id": "round-1",
+                "seed": 7, "login": "personal"}
+
+    run.watch(identity=identity)
+
+    run_dir = run.target.run_dir
+    assert not (run_dir / "judgement.json").exists()
+    assert not (run_dir / "transcripts" / "forged.jsonl").exists()
+    assert run.metrics()["wall_clock_seconds"] != 1  # the harness's own metrics.json
+    status = run.status()
+    assert {k: status[k] for k in identity} == identity
+    assert status["status"] == "done"
+
+
+def test_the_finish_never_keeps_identity_fields_from_the_status_on_disk(run):
+    plant_harness_files(run.target.run_dir)
+    run.write_result()
+
+    run.watch()
+
+    status = run.status()
+    assert (status["run_id"], status["architecture"]) == ("r1", "c-team-generalists")
+    assert "t-other" not in status.values() and "round-other" not in status.values()
+    assert "someone-else" not in status.values() and status.get("seed") != 1
+
+
+def test_the_harness_files_are_listed_in_one_place():
+    from harness.watch import HARNESS_FILES
+
+    assert {"judgement.json", "metrics.json", "pane.txt", "transcripts"} <= set(HARNESS_FILES)
 
 
 def test_the_run_s_transcripts_are_copied_into_the_run_dir(run):
@@ -311,7 +392,7 @@ def test_a_question_and_a_later_wait_share_one_count(run):
 
 
 def test_a_stuck_event_closes_the_run_and_keeps_partial_transcripts(run):
-    shutil.copytree(FIXTURES, run.slug)
+    copy_audited_fixtures(run)
     run.clock.at(300, lambda: events.append(run.target.run_dir, {"kind": "stuck", "source": "ask"}))
 
     status = run.watch()
@@ -375,16 +456,17 @@ def test_no_hook_activity_after_launch_is_a_failed_launch(run):
     assert (run.target.run_dir / "pane.txt").exists()
 
 
-def test_team_state_is_found_by_the_lead_session_and_removed_from_both_roots(run):
-    """Claude Code names the team `session-<first 8 of the lead's session id>`."""
+def test_team_state_is_found_by_the_lead_session_and_removed_from_the_run_s_config_only(run):
+    """Claude Code names the team `session-<first 8 of the lead's session id>`. The session id
+    comes from the run-written events.jsonl, so the harness deletes only inside the run's own
+    config dir, never in the owner's ~/.claude (a run cannot write there anyway)."""
     events.append(run.target.run_dir, {"kind": "session", "session_id": "4b404a83-1111-2222"})
     leftovers = [
         run.target.config_dir / "teams" / "session-4b404a83",
         run.target.config_dir / "tasks" / "session-4b404a83",
-        run.home / ".claude" / "teams" / "session-4b404a83",
-        run.home / ".claude" / "tasks" / "session-s-lead",
     ]
-    keep = [run.target.config_dir / "teams" / "session-0000aaaa", run.home / ".claude" / "teams" / "someone-else"]
+    keep = [run.target.config_dir / "teams" / "session-0000aaaa", run.home / ".claude" / "teams" / "someone-else",
+            run.home / ".claude" / "teams" / "session-4b404a83", run.home / ".claude" / "tasks" / "session-s-lead"]
     for d in [*leftovers, *keep]:
         d.mkdir(parents=True)
     run.write_result()
@@ -541,7 +623,7 @@ def exit_times(run) -> list[float]:
 
 def test_exit_is_typed_only_after_the_leads_turn_has_ended(run):
     """Smoke 3: /exit typed while the lead was still writing its closing message cut it."""
-    shutil.copytree(FIXTURES, run.slug)
+    copy_audited_fixtures(run)
     run.clock.at(30, run.write_result)
     run.clock.at(42, lambda: late_message(run))  # the closing message lands 12 s after result.json
     run.clock.at(42, run.stop)  # then the turn ends
@@ -601,7 +683,7 @@ def test_the_exit_wait_stops_at_sixty_seconds(run):
 
 
 def test_a_killed_session_is_given_time_to_write_before_its_transcripts_are_copied(run):
-    shutil.copytree(FIXTURES, run.slug)
+    copy_audited_fixtures(run)
     run.clock.at(300, lambda: events.append(run.target.run_dir, {"kind": "stuck", "source": "ask"}))
 
     def dies_slowly():
@@ -657,3 +739,384 @@ def test_teams_and_tasks_folders_with_anything_in_them_are_kept(run):
     assert (run.target.config_dir / "teams" / "someone-elses-team").is_dir()
     assert (run.target.config_dir / "teams" / "notes.txt").exists()
     assert (run.target.config_dir / "tasks" / "older-list").is_dir()
+
+
+# --- no process survives the finish, and nothing in the run dir is followed (B1, B4, B5, B8) ---
+
+
+def test_the_finish_kills_every_process_of_the_run_before_it_touches_the_run_dir(run):
+    plant_harness_files(run.target.run_dir)
+    run.write_result()
+    seen = []
+    run.session.on_reap = lambda: seen.append((run.session.killed, (run.target.run_dir / "metrics.json").read_text()))
+
+    run.watch()
+
+    assert run.session.reaped == 1
+    assert seen == [(True, json.dumps({"interruptions": 0, "wall_clock_seconds": 1}))]  # after kill, before any clean-up
+    assert run.metrics()["wall_clock_seconds"] != 1
+
+
+def test_a_run_whose_processes_survive_is_failed_and_its_transcripts_are_not_copied(run):
+    shutil.copytree(FIXTURES, run.slug)
+    run.write_result()
+    run.session.survivors = [4242]
+
+    status = run.watch()
+
+    assert status["status"] == "failed"
+    assert "4242" in status["reason"]
+    assert held.status_of(run.target.run_dir)["status"] == "failed"
+    assert not (run.target.run_dir / "transcripts").exists()
+
+
+def _tree(root: Path) -> dict:
+    return {str(p.relative_to(root)): (p.read_bytes() if p.is_file() and not p.is_symlink() else None)
+            for p in sorted(root.rglob("*"))}
+
+
+def test_with_survivors_the_finish_writes_and_deletes_nothing_in_the_run_dir(run):
+    """A survivor can still write the run dir (swap it for a link, plant files). The final
+    status goes where no run can write, and the run dir is left exactly as it was."""
+    plant_harness_files(run.target.run_dir)
+    (run.target.run_dir / "status.json").write_text('{"status": "running"}')
+    run.write_result()
+    before = _tree(run.target.run_dir)
+    run.session.survivors = [4242]
+
+    status = run.watch()
+
+    assert _tree(run.target.run_dir) == before
+    assert run.session.reaped == watch.REAP_ATTEMPTS > 1  # the kill is tried again, a bounded number of times
+    record = json.loads((run.target.run_dir.parent.parent / "survivors" / "r1.json").read_text())
+    assert record == status and status["status"] == "failed" and "4242" in status["reason"]
+    assert held.status_of(run.target.run_dir) == status  # every reader takes the record, not the run dir's file
+    assert run.target.checkout.exists()  # a survivor may still be in it: removed once none is left
+
+
+def test_a_process_that_dies_on_a_later_kill_lets_the_finish_go_on(run):
+    run.write_result()
+    run.session.survivors = [4242]
+    run.session.on_reap = lambda: setattr(run.session, "survivors", [] if run.session.reaped > 1 else [4242])
+
+    status = run.watch()
+
+    assert run.session.reaped == 2
+    assert status["status"] == "done" and run.status()["status"] == "done"
+    assert not (run.target.run_dir.parent.parent / "survivors" / "r1.json").exists()
+
+
+def test_every_finish_write_goes_through_the_run_dir_it_opened_never_a_link_put_there_later(run, tmp_path, monkeypatch):
+    victim = tmp_path / "data" / "runs" / "r-victim"
+    victim.mkdir()
+    (victim / "status.json").write_text('{"status": "done"}')
+    run.write_result()
+    run_dir = run.target.run_dir
+    real_metrics = watch.compute_metrics
+
+    def swap_then_measure(*args, **kw):  # the run dir is swapped after the finish opened it
+        run_dir.rename(tmp_path / "moved-r1")
+        run_dir.symlink_to(victim)
+        return real_metrics(*args, **kw)
+
+    monkeypatch.setattr(watch, "compute_metrics", swap_then_measure)
+
+    run.watch()
+
+    assert sorted(p.name for p in victim.iterdir()) == ["status.json"]
+    assert (victim / "status.json").read_text() == '{"status": "done"}'
+    assert json.loads((tmp_path / "moved-r1" / "status.json").read_text())["status"] == "done"
+
+
+@pytest.mark.parametrize("survivors", [[], [4242]])
+def test_the_sandbox_profile_goes_only_once_every_process_is_gone(run, tmp_path, survivors):
+    profile = tmp_path / "data" / "sandbox" / "r1.sb"
+    profile.parent.mkdir(parents=True)
+    profile.write_text("(version 1)")
+    profile.with_suffix(".id").write_text("r1")
+
+    class Plan:
+        pass
+
+    plan = Plan()
+    for name in ("run_id", "architecture", "run_dir", "checkout", "config_dir"):
+        setattr(plan, name, getattr(run.target, name))
+    plan.profile_path = profile
+    run.target = plan
+    run.write_result()
+    run.session.survivors = survivors
+
+    run.watch()
+
+    assert profile.exists() == bool(survivors)
+    assert profile.with_suffix(".id").exists() == bool(survivors)
+
+
+def test_a_run_dir_swapped_for_a_link_is_never_followed(run, tmp_path):
+    victim = tmp_path / "data" / "runs" / "r-victim"
+    victim.mkdir()
+    (victim / "status.json").write_text('{"status": "done"}')
+    (victim / "metrics.json").write_text('{"keep": true}')
+    (victim / "transcripts").mkdir()
+    (victim / "result.json").write_text("not json")
+    run.write_result()
+    run_dir = run.target.run_dir
+
+    def swap():  # what a run could do before the session ends
+        shutil.rmtree(run_dir)
+        run_dir.symlink_to(victim)
+        run.session.process_running = False
+
+    run.session.on_kill = swap
+
+    status = run.watch()
+
+    assert (victim / "status.json").read_text() == '{"status": "done"}'
+    assert (victim / "metrics.json").read_text() == '{"keep": true}'
+    assert (victim / "transcripts").is_dir()
+    assert status["status"] == "failed" and "link" in status["reason"]
+    assert not run_dir.is_symlink() and run.status()["status"] == "failed"
+
+
+@pytest.mark.parametrize("name", ["result.json.tmp", "metrics.json.tmp", "status.json.tmp", "pane.txt.tmp"])
+def test_a_planted_temp_file_link_is_never_followed(run, tmp_path, name):
+    victim = tmp_path / "victim.json"
+    victim.write_text("keep")
+    (run.target.run_dir / name).symlink_to(victim)
+    run.write_result()
+
+    run.watch()
+
+    assert victim.read_text() == "keep"
+    assert run.status()["status"] == "done"
+
+
+def test_a_transcript_that_is_a_link_is_not_copied(run, tmp_path):
+    secret = tmp_path / "secret.jsonl"
+    secret.write_text('{"type": "secret"}\n')
+    run.slug.mkdir(parents=True)
+    (run.slug / "s-lead.jsonl").symlink_to(secret)
+    run.write_result()
+
+    status = run.watch()
+
+    out = run.target.run_dir / "transcripts"
+    copied = list(out.rglob("*")) if out.exists() else []
+    assert all("secret" not in p.read_text() for p in copied if p.is_file())
+    # a transcript left out is an incomplete audit (review 6, S6)
+    assert status["status"] == "failed" and status["audit_incomplete"] is True and "not a plain file" in status["reason"]
+
+
+def test_a_transcript_that_cannot_be_copied_fails_the_audit_and_the_finish_completes(run):
+    """Review 6, S6: a copy error used to escape the finish and leave the run `running`."""
+    tool_transcript(run.slug, "Read", "1\tx", False, file="s-lead/subagents/agent-1.jsonl")
+    (run.slug / "s-lead" / "subagents" / "agent-1.jsonl").chmod(0)
+    run.write_result()
+
+    status = run.watch()
+
+    assert status["status"] == "failed" and status["audit_incomplete"] is True
+    assert "cannot copy" in status["reason"] or "PermissionError" in status["reason"]
+    assert run.status()["status"] == "failed" and not run.target.checkout.exists()
+
+
+def call_transcript(slug, file, *calls):
+    """calls: (tool name, input, result text, is_error, toolUseResult or None)."""
+    (slug / file).parent.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for n, (name, tool_input, result, is_error, tur) in enumerate(calls):
+        lines.append({"type": "assistant", "sessionId": "s-lead", "message": {"content": [
+            {"type": "tool_use", "id": f"toolu_{n}", "name": name, "input": tool_input}]}})
+        entry = {"type": "user", "sessionId": "s-lead", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": f"toolu_{n}", "is_error": is_error, "content": result}]}}
+        if tur is not None:
+            entry["toolUseResult"] = tur
+        lines.append(entry)
+    (slug / file).write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+
+def launched(agent_id):
+    return {"isAsync": True, "status": "async_launched", "agentId": agent_id}
+
+
+def test_an_agent_the_lead_started_with_no_transcript_fails_the_audit(run):
+    """Review 6, S6: a teammate whose calls were never located would never be audited."""
+    call_transcript(run.slug, "s-lead.jsonl",
+                    ("Agent", {"description": "x", "prompt": "x", "subagent_type": "generalist-1", "name": "generalist-1"},
+                     "Async agent launched", False, launched("a1b2c3")))
+    run.write_result()
+
+    status = run.watch(lead_transcript=False)
+
+    assert status["status"] == "failed" and status["audit_incomplete"] is True
+    assert "no transcript for 1 started agent" in status["reason"]
+
+
+def test_an_agent_call_that_got_past_the_guard_fails_the_run(run):
+    """Review 6, S2: a guard that timed out or crashed lets an isolated spawn through; the
+    audit's own run of the guard's rules catches it."""
+    call_transcript(run.slug, "s-lead.jsonl",
+                    ("Agent", {"description": "x", "prompt": "x", "subagent_type": "generalist-1", "isolation": "remote"},
+                     "Async agent launched", False, launched("a1b2c3")))
+    call_transcript(run.slug, "s-lead/subagents/agent-a1b2c3.jsonl", ("Read", {"file_path": "x"}, "1", False, None))
+    run.write_result()
+
+    status = run.watch(lead_transcript=False)
+
+    assert status["status"] == "failed" and status["disallowed_tools"] == ["Agent"]
+    audit = [e for e in events.read(run.target.run_dir) if e.get("source") == "audit"]
+    assert [(e["tool"], e["outcome"], e["detail"]) for e in audit] == [("Agent", "ran", "a call the guard should have refused")]
+
+
+def test_a_teammate_s_agent_and_message_calls_the_guard_allows_leave_the_run_done(run):
+    call_transcript(run.slug, "s-lead.jsonl",
+                    ("Agent", {"description": "x", "prompt": "x", "subagent_type": "generalist-1", "name": "generalist-1"},
+                     "Async agent launched", False, launched("a1b2c3")))
+    call_transcript(run.slug, "s-lead/subagents/agent-a1b2c3.jsonl",
+                    ("SendMessage", {"to": "main", "message": "x"}, '{"success":true}', False, None))
+    run.write_result()
+
+    status = run.watch(lead_transcript=False)
+
+    assert status["status"] == "done", status
+
+
+# --- ADR 0004: the tool audit at the finish --------------------------------------------------
+
+
+def tool_transcript(slug, name, result, is_error, file="s-lead.jsonl"):
+    """A transcript with one tool call and its result, in Claude Code's format."""
+    (slug / file).parent.mkdir(parents=True, exist_ok=True)
+    lines = [{"type": "assistant", "sessionId": "s-lead", "message": {"id": "m1", "content": [
+                 {"type": "tool_use", "id": "toolu_1", "name": name, "input": {"command": "echo hi"}}]}},
+             {"type": "user", "sessionId": "s-lead", "message": {"content": [
+                 {"type": "tool_result", "tool_use_id": "toolu_1", "is_error": is_error, "content": result}]}}]
+    (slug / file).write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+
+def test_a_refused_tool_call_is_recorded_as_a_blocked_event_and_the_run_still_counts(run):
+    tool_transcript(run.slug, "Bash", "<tool_use_error>Error: No such tool available: Bash.</tool_use_error>", True)
+    run.write_result()
+
+    status = run.watch()
+
+    assert status["status"] == "done"
+    blocked = [e for e in events.read(run.target.run_dir) if e["kind"] == "blocked" and e.get("source") == "audit"]
+    assert [(e["tool"], e["outcome"]) for e in blocked] == [("Bash", "refused")]
+    assert "disallowed_tools" not in status
+
+
+def test_a_disallowed_tool_that_ran_fails_the_run_whatever_it_wrote(run):
+    tool_transcript(run.slug, "WebFetch", "page text", False, file="s-lead/subagents/agent-1.jsonl")
+    run.write_result()
+
+    status = run.watch()
+
+    assert status["status"] == "failed"
+    assert status["disallowed_tools"] == ["WebFetch"]
+    assert "WebFetch" in status["reason"] and "ran" in status["reason"]
+    assert run.status() == status
+    blocked = [e for e in events.read(run.target.run_dir) if e["kind"] == "blocked" and e.get("source") == "audit"]
+    assert [(e["tool"], e["outcome"]) for e in blocked] == [("WebFetch", "ran")]
+
+
+def test_the_audit_never_writes_through_a_planted_event_log_link(run, tmp_path):
+    victim = tmp_path / "victim.jsonl"
+    victim.write_text("keep\n")
+    tool_transcript(run.slug, "Bash", "No such tool available: Bash", True)
+    run.clock.at(10, lambda: ((run.target.run_dir / "events.jsonl").unlink(),
+                             (run.target.run_dir / "events.jsonl").symlink_to(victim)))
+    run.clock.at(10, run.write_result)
+
+    run.watch()
+
+    assert victim.read_text() == "keep\n"
+    assert not (run.target.run_dir / "events.jsonl").is_symlink()
+    assert [e["tool"] for e in events.read(run.target.run_dir) if e.get("source") == "audit"] == ["Bash"]
+
+
+def test_on_event_gets_each_blocked_and_stuck_event_once_as_it_happens(run):
+    seen = []
+    run.clock.at(5, lambda: events.append(run.target.run_dir, {"kind": "blocked", "rule": "web-off", "tool": "WebFetch"},
+                                          now=run.clock.now))
+    run.clock.at(30, lambda: events.append(run.target.run_dir, {"kind": "stop", "session_id": "s-lead"}, now=run.clock.now))
+
+    status = run.watch(stuck_minutes=1, on_event=lambda e: seen.append((e["kind"], e.get("tool") or e.get("source"), run.elapsed())))
+
+    assert status["status"] == "stuck"
+    assert [(k, what) for k, what, _ in seen] == [("blocked", "WebFetch"), ("stuck", "time-limit")]
+    assert seen[0][2] < 60  # printed while the run went on, not at the end
+
+
+def test_a_run_with_no_lead_transcript_fails_as_an_incomplete_audit(run):
+    """Review 5, S2: no transcript is not a clean transcript."""
+    run.write_result()
+
+    status = run.watch(lead_transcript=False)
+
+    assert status["status"] == "failed" and status["audit_incomplete"] is True
+    assert status["reason"].startswith("audit incomplete: no lead transcript was copied")
+
+
+def test_a_transcript_the_audit_cannot_parse_fails_the_run(run):
+    tool_transcript(run.slug, "Read", "1\tx", False)
+    with open(run.slug / "s-lead.jsonl", "a") as f:
+        f.write("not json\n")
+    run.write_result()
+
+    status = run.watch()
+
+    assert status["status"] == "failed" and status["audit_incomplete"] is True and "not JSON" in status["reason"]
+
+
+def test_an_event_log_the_audit_cannot_write_fails_the_run_but_the_finish_completes(run):
+    """Review 5, S2 and N2: events.jsonl turned into a folder used to abort the finish and
+    leave the run `running`, its checkout and config copy behind."""
+    tool_transcript(run.slug, "Bash", "<tool_use_error>Error: No such tool available: Bash.</tool_use_error>", True)
+
+    def swap():
+        (run.target.run_dir / "events.jsonl").unlink()
+        (run.target.run_dir / "events.jsonl").mkdir()
+        run.write_result()
+
+    run.clock.at(10, swap)
+
+    status = run.watch()
+
+    assert status["status"] == "failed" and status["audit_incomplete"] is True
+    assert run.status()["status"] == "failed"  # the final status.json was written
+    assert not run.target.checkout.exists()
+
+
+def test_a_disallowed_tool_whose_error_echoes_a_refusal_still_counts_as_ran(run):
+    """Review 5, S1."""
+    tool_transcript(run.slug, "WebFetch", "Exit 1: No such tool available: WebFetch. Blocked", True)
+    run.write_result()
+
+    status = run.watch()
+
+    assert status["status"] == "failed" and status["disallowed_tools"] == ["WebFetch"]
+
+
+def test_a_guard_refusal_is_cross_checked_with_the_guard_s_event(run):
+    tool_transcript(run.slug, "Read", "Blocked: that path is outside this run.", True)
+    events.append(run.target.run_dir, {"kind": "blocked", "rule": "read-guard", "tool": "Read", "tool_use_id": "toolu_1"},
+                  now=run.clock.now)
+    run.write_result()
+
+    status = run.watch()
+
+    assert status["status"] == "done"
+    audit = [e for e in events.read(run.target.run_dir) if e.get("source") == "audit"]
+    assert [(e["tool"], e["outcome"], e["detail"]) for e in audit] == [("Read", "refused", "guard")]
+
+
+def test_a_broken_event_printer_never_stops_the_watch(run):
+    run.write_result()
+
+    def boom(event):
+        raise RuntimeError("printer down")
+
+    tool_transcript(run.slug, "Bash", "No such tool available: Bash", True)
+
+    assert run.watch(on_event=boom)["status"] == "done"

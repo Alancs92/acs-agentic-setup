@@ -2,9 +2,13 @@
 
 Claude Code runs this on each new message and every `refreshInterval` seconds, with the
 session's state as JSON on stdin. When that JSON has `rate_limits` (subscribers only, after
-the first model call), this appends {"ts", "session_id", "rate_limits"} to
-<run dir>/quota-snapshots.jsonl, but only when the reading changed. `used_percentage` is
-0 to 100; `resets_at` is Unix seconds. It prints a short status line. Stdlib only.
+the first model call), this appends {"ts", "session_id", "rate_limits"} to the --snapshots
+file, but only when the reading changed. `used_percentage` is 0 to 100; `resets_at` is Unix
+seconds. It prints a short status line. Stdlib only.
+
+The --snapshots file is <data_dir>/quota-snapshots/<run-id>.jsonl, outside the run dir, in
+a place the run's guard denies. The readings feed the run's metrics only (validated there);
+the quota gate never reads them: it asks the probe.
 """
 
 from __future__ import annotations
@@ -15,15 +19,15 @@ import sys
 import time
 from pathlib import Path
 
-SNAPSHOTS_FILE = "quota-snapshots.jsonl"
-_LAST_FILE = ".quota-last.json"
+LAST_SUFFIX = ".last"  # <snapshots>.last: the last reading written, to skip repeats
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--run-dir", required=True)
+    parser.add_argument("--snapshots", required=True, help="the harness-owned file to append readings to")
     args = parser.parse_args(argv)
-    run_dir = Path(args.run_dir)
+    snapshots = Path(args.snapshots)
 
     try:
         payload = json.loads(sys.stdin.read())
@@ -32,9 +36,10 @@ def main(argv: list[str] | None = None) -> int:
     limits = payload.get("rate_limits") if isinstance(payload, dict) else None
     if isinstance(limits, dict) and limits:
         reading = json.dumps(limits, sort_keys=True)
-        last = run_dir / _LAST_FILE
+        last = snapshots.with_name(snapshots.name + LAST_SUFFIX)
         if not last.exists() or last.read_text() != reading:
-            with open(run_dir / SNAPSHOTS_FILE, "a") as out:
+            snapshots.parent.mkdir(parents=True, exist_ok=True)
+            with open(snapshots, "a") as out:
                 out.write(json.dumps({"ts": time.time(), "session_id": payload.get("session_id"), "rate_limits": limits}) + "\n")
             last.write_text(reading)
 

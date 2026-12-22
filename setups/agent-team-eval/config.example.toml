@@ -9,6 +9,9 @@ data_dir = "~/.local/share/agent-team-eval"
 
 # The real Claude Code binary, by absolute path. Not a wrapper found on PATH.
 claude_bin = "~/.local/bin/claude"
+# The Claude Code version the tool-limit checks (R1 to R4) were run against. A launch
+# refuses any other version. After every update, re-run those checks, then change this.
+claude_version = "2.1.353"
 
 # Every agent in every architecture uses the same model and effort (D5).
 model = "claude-opus-5-5"
@@ -35,10 +38,16 @@ weekly_max = 0.80         # never start a run once the login's 7-day utilization
 # work-code and work-customer-data only count once both checks are true (D7):
 #   ai_use_policy: the employer's AI-use policy allows this login on work code.
 #   training_off:  model training on this login's data is off.
+# How a run logs in (set one): token_file is a file (mode 0600) holding the token from
+# `claude setup-token`; the harness passes it by path and the sandbox denies the Keychain.
+# keychain: true lets the run read the Keychain instead, which also exposes other tools'
+# saved logins; it is refused for the work classes and together with token_file.
 
 [logins.personal]
 config_dir = "~/.claude-accounts/personal"
 classes = ["public", "personal", "work-code"]
+token_file = "~/.config/agent-team-eval/personal.token"
+keychain = false          # see above; unsafe when true
 
 [logins.personal.checks]
 ai_use_policy = false
@@ -47,6 +56,7 @@ training_off = false
 [logins.work]
 config_dir = "~/.claude-accounts/work"
 classes = ["public", "work-code", "work-customer-data"]
+token_file = "~/.config/agent-team-eval/work.token"
 
 [logins.work.checks]
 ai_use_policy = true
