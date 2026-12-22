@@ -151,7 +151,7 @@ A table such as `[report]` may be left out; its keys then take their defaults.
 |---|---|---|
 | `data_dir` | `~/.local/share/agent-team-eval` | All evaluation data. Refused inside any worktree of this repo, when empty, or with `$` in it (R3). |
 | `claude_bin` | `~/.local/bin/claude` | The real Claude Code binary, not a PATH wrapper. A symlink is kept, so an update does not strand it. |
-| `claude_version` | `2.1.353` | The Claude Code version the tool-limit checks were run against. A launch refuses any other. After every update, re-run R1 to R4 (`tests/test_tool_limits.py`), then change it. |
+| `claude_version` | `2.1.354` | The Claude Code version the tool-limit checks were run against. A launch refuses any other. After every update, re-run R1 to R4 (`tests/test_tool_limits.py`), then change it. |
 | `model` | `claude-opus-5-5` | The model of every agent in every architecture, and of the judge and the planter (D5). |
 | `effort` | `high` | The effort of the same (D5). The architectures' `agents/*.md` must match it. |
 | `runs_per_task` | `2` | Runs of each architecture on each task in a round. |
@@ -564,12 +564,14 @@ The lists live in `harness/tools.py`. They are enforced these ways:
   `tests/test_tool_limits.py` plants hooks, a status line, an MCP server and a
   Bash-granting agent in a checkout and checks, with the real `claude` binary and a fake
   API, in `-p` mode and interactively in tmux, that none of them loads or runs.
-- **One claude version.** `claude_version` in the config (default 2.1.353, the version
-  every check above was run against) must match `claude --version`, or the launch is
-  refused. A new version may add a tool or a tool field. After every claude update,
-  re-run the tool-limit checks R1 to R4 in `tests/test_tool_limits.py` against it, then
+- **One claude version.** `claude_version` in the config (default 2.1.354, the version
+  every check above was last run against) must match `claude --version`, or the launch is
+  refused. A 2.1.353 named elsewhere is the version a behaviour was first found on;
+  2.1.354 passed the same checks unchanged. A new version may add a tool or a tool
+  field. After every claude update, re-run the tool-limit checks R1 to R4 in
+  `tests/test_tool_limits.py` against it, then
   change the pin. `test_r_a_...` compares the Agent and SendMessage schemas claude offers
-  with `tests/fixtures/tool-schemas-2.1.353.json`, so a new field fails there first. The
+  with `tests/fixtures/tool-schemas-2.1.354.json`, so a new field fails there first. The
   pin covers runs (`run-one` and the nightly loop check it under a run-like profile before
   each launch) and the harness's own headless calls: the judge, the planter and the quota
   probe check it before their first call, and run with `--setting-sources ""`, so the
@@ -668,7 +670,7 @@ lookups are denied by default, with an allowlist (below). The profile starts
   file, `claude_bin` (as named and the file it links to), the tmux socket folders, and the
   data dir outside this run's own places. Neither `/private/tmp` nor the harness's
   `$TMPDIR` is writable. Claude Code's own temp files go to the run through
-  `CLAUDE_CODE_TMPDIR`. That variable is undocumented, verified on 2.1.353; without it,
+  `CLAUDE_CODE_TMPDIR`. That variable is undocumented, verified on 2.1.353 and 2.1.354; without it,
   those writes are denied and the run fails.
 - **Reads.** Deny the whole home, then allow back only:
   - the run's own paths and its config copy;

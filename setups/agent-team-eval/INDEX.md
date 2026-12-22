@@ -71,7 +71,7 @@ work content. `tests/test_docs.py` fails when a module or test file below has no
 | [`tests/fixture_repo.py`](tests/fixture_repo.py) | Synthetic work repositories with pull request refs, for the task-set tests. |
 | [`tests/round_fixture.py`](tests/round_fixture.py) | A synthetic round in a temp data dir: tasks, round state, finished runs, judgements. |
 | [`tests/hook_runner.py`](tests/hook_runner.py) | Runs a hook script the way Claude Code does, in process or as a real process. |
-| [`tests/fixtures/tool-schemas-2.1.353.json`](tests/fixtures/tool-schemas-2.1.353.json) | The Agent and SendMessage schemas claude 2.1.353 offers the B lead, the C lead and a C teammate (review 6, R-A); `test_tool_limits.py` compares against it. |
+| [`tests/fixtures/tool-schemas-2.1.354.json`](tests/fixtures/tool-schemas-2.1.354.json) | The Agent and SendMessage schemas claude 2.1.353 and 2.1.354 offer the B lead, the C lead and a C teammate (review 6, R-A); `test_tool_limits.py` compares against it. |
 | [`tests/fixtures/stub-claude`](tests/fixtures/stub-claude) | The stub `claude`: fires the hooks, writes transcripts and a result, shows the trust dialog, and plays the judge model. |
 | [`tests/test_config.py`](tests/test_config.py) | R3: the data and notes directory guard, `check-config`, every config default and refusal. |
 | [`tests/test_precommit.py`](tests/test_precommit.py) | R3: the pre-commit hook in a temporary repository. |
