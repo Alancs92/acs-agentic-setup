@@ -24,7 +24,7 @@ DATA_CLASSES = ("public", "personal", "work-code", "work-customer-data")
 HARNESS_DIR = Path(__file__).resolve().parent
 
 
-VERIFIED_CLAUDE_VERSION = "2.1.353"
+VERIFIED_CLAUDE_VERSION = "2.1.354"
 """The Claude Code the tool limits were checked against (tests/test_tool_limits.py, R1 to R4).
 The default `claude_version` pin: a launch refuses any other version (review 5)."""
 _VERSION = re.compile(r"^\d+\.\d+\.\d+$")

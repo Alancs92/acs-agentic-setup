@@ -103,8 +103,8 @@ def test_the_claude_version_is_pinned_to_the_verified_one_unless_set(write_confi
     """Review 5: every Claude Code update means re-running the tool-limit checks (R1 to R4)."""
     from harness.config import VERIFIED_CLAUDE_VERSION, ConfigError, load_config
 
-    assert VERIFIED_CLAUDE_VERSION == "2.1.353"
-    assert load_config(write_config('data_dir = "{data_dir}"\n')).claude_version == "2.1.353"
+    assert VERIFIED_CLAUDE_VERSION == "2.1.354"
+    assert load_config(write_config('data_dir = "{data_dir}"\n')).claude_version == "2.1.354"
     assert load_config(write_config('data_dir = "{data_dir}"\nclaude_version = "2.1.400"\n')).claude_version == "2.1.400"
     with pytest.raises(ConfigError, match="claude_version"):
         load_config(write_config('data_dir = "{data_dir}"\nclaude_version = "latest"\n'))

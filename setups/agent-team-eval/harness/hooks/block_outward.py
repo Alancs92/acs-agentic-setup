@@ -108,7 +108,7 @@ could name another session. Agent ids and `name [ref]` forms are never allowed."
 AGENT_KEYS = ("description", "prompt", "subagent_type", "name", "run_in_background", "team_name")
 """The only keys an Agent call may carry (review 6, S1); team_name only as the run's own team."""
 AGENT_KEYS_REFUSED = frozenset({"isolation", "model", "effort", "mode"})
-"""Offered by claude 2.1.353 (tests/fixtures/tool-schemas-2.1.353.json) and always refused:
+"""Offered by claude 2.1.353 and 2.1.354 (tests/fixtures/tool-schemas-2.1.354.json) and always refused:
 isolation runs git or a cloud shell; mode sets a teammate's permission mode; model and effort
 would change what an architecture's agents run, which the harness sets in --agents."""
 MESSAGE_KEYS = ("to", "message", "summary", "notify_when_idle")

@@ -665,7 +665,7 @@ def test_r_e_a_bash_that_ran_and_printed_the_refusal_text_is_audited_as_ran(run)
     assert [(f["tool"], f["outcome"]) for f in found] == [("Bash", "ran")]
 
 
-SCHEMA_FIXTURE =Path(__file__).parent / "fixtures" / "tool-schemas-2.1.353.json"
+SCHEMA_FIXTURE =Path(__file__).parent / "fixtures" / "tool-schemas-2.1.354.json"
 
 
 def offered_properties(api: FakeAPI, role_of) -> dict:
@@ -679,7 +679,7 @@ def offered_properties(api: FakeAPI, role_of) -> dict:
 
 
 def test_r_a_the_agent_and_send_message_schemas_are_the_recorded_ones(run):
-    """Review 6, R-A: the full property sets of Agent and SendMessage, as 2.1.353 offers them to
+    """Review 6, R-A: the full property sets of Agent and SendMessage, as the pinned claude offers them to
     the B lead, the C lead and a C teammate, equal the recorded fixture. A new field (a later
     version, or a `mode` or `model` override) fails here before the pin may move, and the
     guard's allowlists (block_outward AGENT_KEYS, MESSAGE_KEYS) must cover every field."""

@@ -286,8 +286,8 @@ ACCEPTED_KEYS: dict[str, frozenset[str]] = {
     "SendMessage": frozenset({"to", "message", "summary", "notify_when_idle"}),
 }
 ACCEPTED_KEYS["Task"] = ACCEPTED_KEYS["Agent"]
-"""Every input key claude 2.1.353 offers for Agent and SendMessage, to any role: the union of
-tests/fixtures/tool-schemas-2.1.353.json, which R-A keeps equal to this. claude drops any other
+"""Every input key claude 2.1.353 and 2.1.354 offer for Agent and SendMessage, to any role: the union of
+tests/fixtures/tool-schemas-2.1.354.json, which R-A keeps equal to this. claude drops any other
 key before the hook runs (an Agent call with `cwd` launched, and the guard saw no `cwd`:
 review 7), so the audit's re-check drops them too. Refresh both with the pin."""
 

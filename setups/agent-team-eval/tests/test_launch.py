@@ -1175,11 +1175,12 @@ def test_the_keychain_check_asks_claude_auth_status_under_the_run_s_profile(worl
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="needs macOS sandbox-exec")
 def test_a_claude_bin_that_starts_under_a_run_s_profile_passes_the_check(world):
+    from harness.config import VERIFIED_CLAUDE_VERSION
     from harness.launch import claude_start_problem
 
     claude = world.tmp / "install" / "claude"
     claude.parent.mkdir()
-    claude.write_text('#!/bin/sh\n[ "$1" = "--version" ] && echo "2.1.353 (Claude Code)"\n')
+    claude.write_text(f'#!/bin/sh\n[ "$1" = "--version" ] && echo "{VERIFIED_CLAUDE_VERSION} (Claude Code)"\n')
     claude.chmod(0o755)
 
     assert claude_start_problem(dataclasses.replace(world.config, claude_bin=claude)) is None

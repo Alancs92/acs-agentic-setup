@@ -45,7 +45,7 @@ from pathlib import Path
 argv = sys.argv[1:]
 
 if argv == ["--version"]:  # the launch's version pin check (config claude_version)
-    print("2.1.353 (Claude Code)")
+    print("2.1.354 (Claude Code)")
     sys.exit(0)
 
 if "-p" in argv:
