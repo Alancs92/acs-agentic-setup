@@ -47,7 +47,6 @@ from harness.claude_cli import (
     SETTINGS_OFF, NoLoginError, PinError, ReplyError, harness_cwd, headless_env, pick_login, pin_check, reply_text,
 )
 from harness.config import Config, Login, Repo
-from harness.launch import UNSET_ENV
 from harness.plant import GitRunner, PlantError, plant, run_git
 from harness.tasks import PENDING, SEVERITIES, Finding, Task, TaskError, TaskSet, save_set
 
@@ -239,9 +238,9 @@ def claude_planter(config: Config, *, timeout: int = 1200) -> Planter:
 
 
 def _planter_env(login: Login) -> dict[str, str]:
-    """The process environment less the variables every run unsets (an API key would bypass
-    the login's data-class check, R5; an effort variable would beat --effort), plus the login."""
-    return headless_env(login, UNSET_ENV)
+    """The allowlist and the login (claude_cli.headless_env): an API key would bypass the
+    login's data-class check (R5), and an effort variable would beat --effort."""
+    return headless_env(login)
 
 
 def _pick_real(config: Config, candidates: list[Candidate], git: GitRunner):

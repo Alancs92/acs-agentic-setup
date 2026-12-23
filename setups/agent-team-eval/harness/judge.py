@@ -56,7 +56,6 @@ from harness.claude_cli import (
 )
 from harness.config import Config
 from harness.jsonio import read_json, write_json
-from harness.launch import UNSET_ENV
 from harness.tasks import ID_PATTERN, Task, TaskError, load_task_file
 
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "judge.md"
@@ -324,7 +323,7 @@ def claude_judge(config: Config, *, timeout: int = 900) -> ModelCall:
             "--strict-mcp-config", "--mcp-config", EMPTY_MCP,
             "--no-session-persistence", *SETTINGS_OFF,
         ]
-        env = headless_env(login, UNSET_ENV)
+        env = headless_env(login)
         with harness_cwd(config.data_dir, "judge-") as cwd:
             try:
                 result = subprocess.run(command, input=request.payload, capture_output=True, text=True, cwd=cwd,

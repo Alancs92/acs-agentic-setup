@@ -553,19 +553,21 @@ if [ "$1" = --version ]; then echo "{VERIFIED_CLAUDE_VERSION} (Claude Code)"; ex
 printf '%s\\n' "$@" > "$ATE_STUB_DIR/args"
 printf '%s' "$CLAUDE_CONFIG_DIR" > "$ATE_STUB_DIR/config_dir"
 pwd -P > "$ATE_STUB_DIR/cwd"
+env > "$ATE_STUB_DIR/env"
 cat > "$ATE_STUB_DIR/stdin"
 cat "$ATE_STUB_DIR/reply"
 """
+"""A headless call gets only the allowlist (claude_cli.headless_env), so the fixture writes the
+stub's folder into the script instead of passing it in an environment variable."""
 
 
 @pytest.fixture
 def stub_claude(config, tmp_path, monkeypatch):
-    config.claude_bin.parent.mkdir(parents=True, exist_ok=True)
-    config.claude_bin.write_text(STUB_CLAUDE)
-    config.claude_bin.chmod(config.claude_bin.stat().st_mode | stat.S_IXUSR)
     stub_dir = tmp_path / "stub"
     stub_dir.mkdir()
-    monkeypatch.setenv("ATE_STUB_DIR", str(stub_dir))
+    config.claude_bin.parent.mkdir(parents=True, exist_ok=True)
+    config.claude_bin.write_text(STUB_CLAUDE.replace("$ATE_STUB_DIR", str(stub_dir)))
+    config.claude_bin.chmod(config.claude_bin.stat().st_mode | stat.S_IXUSR)
     (stub_dir / "reply").write_text(json.dumps({"type": "result", "is_error": False, "result": GOOD}))
     return stub_dir
 
@@ -673,3 +675,15 @@ def test_the_judge_command_fails_when_a_run_could_not_be_judged(config, stub_cla
     assert main(["judge", "round-1", "--config", str(config.path)]) == 1
 
     assert "judge-error" in capsys.readouterr().out
+
+
+def test_the_default_judge_passes_claude_no_anthropic_provider_or_parent_session_variable(config, stub_claude,
+                                                                                             monkeypatch):
+    for name in ("ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_MESSAGING_TOKEN"):
+        monkeypatch.setenv(name, "set-in-the-harness-s-environment")
+
+    claude_judge(config)(JudgeRequest(prompt="p", payload="{}", data_class="public"))
+
+    names = {line.split("=", 1)[0] for line in (stub_claude / "env").read_text().splitlines() if "=" in line}
+    assert not set(("ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_MESSAGING_TOKEN")) & names
+    assert {"CLAUDE_CONFIG_DIR", "DISABLE_AUTOUPDATER"} <= names
