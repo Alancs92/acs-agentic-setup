@@ -150,7 +150,7 @@ A table such as `[report]` may be left out; its keys then take their defaults.
 | Key | Default | Meaning |
 |---|---|---|
 | `data_dir` | `~/.local/share/agent-team-eval` | All evaluation data. Refused inside any worktree of this repo, when empty, or with `$` in it (R3). |
-| `claude_bin` | `~/.local/bin/claude` | The real Claude Code binary, not a PATH wrapper. A symlink is kept, so an update does not strand it. |
+| `claude_bin` | `~/.local/bin/claude` | The real Claude Code binary, not a PATH wrapper. A symlink is kept, so an update does not strand it. To stay on the verified version while Claude Code updates itself, point it at a pinned link (see [Updating Claude Code](#updating-claude-code)). |
 | `claude_version` | `2.1.354` | The Claude Code version the tool-limit checks were run against. A launch refuses any other. After every update, re-run R1 to R4 (`tests/test_tool_limits.py`), then change it. |
 | `model` | `claude-opus-5-5` | The model of every agent in every architecture, and of the judge and the planter (D5). |
 | `effort` | `high` | The effort of the same (D5). The architectures' `agents/*.md` must match it. |
@@ -185,6 +185,25 @@ A table such as `[report]` may be left out; its keys then take their defaults.
 The old key `[quota] weekly_round_cap` is refused with its new name. `tests/test_docs.py`
 fails when this table misses a key of `config.example.toml` or shows a default the loader
 does not use.
+
+### Updating Claude Code
+
+Claude Code updates itself, often daily, and a launch refuses any version but
+`claude_version`. Run the verified version instead of chasing each update: link it outside
+the updater's folder, which keeps only the last few versions, and point `claude_bin` there.
+A hard link is the same file under a second name, so the updater's pruning cannot remove it.
+
+```bash
+mkdir -p ~/.local/share/agent-team-eval-claude && chmod 700 ~/.local/share/agent-team-eval-claude
+ln ~/.local/share/claude/versions/2.1.354 ~/.local/share/agent-team-eval-claude/2.1.354
+# config: claude_bin = "~/.local/share/agent-team-eval-claude/2.1.354"
+```
+
+The live tests run the same binary (`tests/conftest.py`, `real_claude`), so an update does
+not turn them red. To move to a new version: bump `VERIFIED_CLAUDE_VERSION`, run the live
+checks against it with `ATE_CLAUDE_BIN=~/.local/share/claude/versions/<new> uv run --with
+pytest python -m pytest -q tests/test_tool_limits.py`, rename the schema fixture, and, once
+they pass, link the new version and change `claude_bin` and `claude_version` in your config.
 
 ## Task sets
 
@@ -984,7 +1003,19 @@ so it runs again too, under a new run id.
 
 Before each run, the loop reads the login's quota with a probe:
 `claude -p ok --model haiku --output-format stream-json --verbose` on the login, which
-costs one tiny call. It reads the `rate_limit_event`. Status-line snapshots never decide
+costs one tiny call. It reads the `rate_limit_event`, which tells two kinds of login apart,
+so a login never says which it is:
+
+- **Usage windows** (Pro, Max, Team): the 5-hour and 7-day utilization. Every cap below
+  applies.
+- **Billed by spend** (an Enterprise org): `rateLimitType: overage`, with no utilization,
+  only a status (`allowed`, `allowed_warning`, `rejected`) and when the spend period resets.
+  A run starts while the status is `allowed`. The share caps cannot apply, so a night on
+  such a login is bounded only by the round's run count and the org's own spend limit.
+  The event must say `isUsingOverage: false`: a plan past its limit that spends extra usage
+  can send an overage event too, and it must not pass for a login with no caps.
+
+When one output has both, the windows win. Status-line snapshots never decide
 the gate: they come from inside the run, so a run could forge them. They feed each run's
 quota change in `metrics.json` only.
 
@@ -995,7 +1026,9 @@ It stops the night when any of these is true, checked in this order:
 | `weekly-max` | The login's 7-day utilization is at `weekly_max` (80%) or above, however little tonight has spent. | 0 |
 | `weekly-cap` | Tonight's runs have used `weekly_night_cap` (15%) of the login's weekly limit. | 0 |
 | `five-hour-cap` | The login's 5-hour window is at `five_hour_cap` (80%) or above. | 0 |
-| `quota-unknown` | The probe failed. The loop fails safe. | 1 |
+| `overage-warning` | A login billed by spend reports `allowed_warning`: it is near its spend limit. | 0 |
+| `overage-rejected` | A login billed by spend reports `rejected`: its spend limit is reached until it resets. | 0 |
+| `quota-unknown` | The probe failed; or its last event has neither usage windows nor an overage status it knows, or does not say `isUsingOverage: false`; or a login changed kind during the night. The loop fails safe. | 1 |
 
 The weekly cap is per night. A night runs from noon to noon in `night_timezone`
 (Australia/Sydney by default), so a start at 23:30 and another at 02:00 are one night and

@@ -9,6 +9,9 @@ data_dir = "~/.local/share/agent-team-eval"
 
 # The real Claude Code binary, by absolute path. Not a wrapper found on PATH.
 claude_bin = "~/.local/bin/claude"
+# Claude Code updates itself, and the pin below then refuses it. To keep running the verified
+# version, link it outside the updater's folder and point here (README, Updating Claude Code):
+# claude_bin = "~/.local/share/agent-team-eval-claude/2.1.354"
 # The Claude Code version the tool-limit checks (R1 to R4) were run against. A launch
 # refuses any other version. After every update, re-run those checks, then change this.
 claude_version = "2.1.354"

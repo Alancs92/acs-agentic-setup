@@ -1,10 +1,27 @@
 """Quota readings and the gate the nightly loop checks before every run (R7, D9).
 
-A reading is a login's 5-hour and 7-day utilization as fractions (0 to 1), with each
-window's reset time. It always comes from the probe: headless `claude -p ok` on the login
-with the smallest model and stream-json output. Its `rate_limit_event` carries both windows
-in `rate_limit_info.unifiedWindows` (`utilization` is 0 to 1). The probe costs one tiny
-model call before each run. It is pluggable, so tests never run it.
+A reading comes from the probe: headless `claude -p ok` on the login with the smallest
+model and stream-json output. Its `rate_limit_event` says which kind of limit the login has,
+so a login never has to say:
+
+  - `windows` (Pro, Max, Team): the 5-hour and 7-day utilization as fractions (0 to 1), with
+    each window's reset time, from `rate_limit_info.unifiedWindows`. Every cap below applies.
+  - `overage` (an org billed by spend, as Enterprise is): no utilization at all, only the
+    status (`allowed`, `allowed_warning`, `rejected`) and when the spend period resets
+    (`rateLimitType: overage`, `resetsAt`). The gate runs while the status is `allowed` and
+    stops at a warning or a rejection; the share caps cannot apply, as there is no share.
+
+When one output has both, the windows win: they carry the numbers every cap needs. An overage
+reading fails closed in three ways, as the kind is read and not configured:
+
+  - only the last `rate_limit_event` can give it, so a later event the gate cannot judge never
+    leaves an earlier `allowed` standing;
+  - the event must say `isUsingOverage: false`: a plan with windows that is past its limit and
+    spends extra usage may send an overage event with no windows, and it must not pass for a
+    login billed by spend, which has no caps;
+  - a login that changes kind during a night stops the gate.
+
+The probe costs one tiny model call before each run. It is pluggable, so tests never run it.
 
 Status-line snapshots (harness/hooks/statusline.py) never decide the gate: a run can run
 shell commands, so anything it could write must not open the gate. They feed the run's
@@ -12,7 +29,8 @@ metrics only (harness/metrics.py validates each record).
 
 No reading means the quota is unknown, and the gate stops the night (fail safe).
 
-The gate stops before a run when any of these holds, checked in this order:
+For a `windows` login, the gate stops before a run when any of these holds, checked in
+this order:
 
   - the login's 7-day utilization is at `weekly_max` or above (an absolute ceiling, so a
     round never eats the owner's last weekly headroom, whatever each night spent),
@@ -45,6 +63,7 @@ PROBE_PROMPT = "ok"
 EMPTY_MCP = '{"mcpServers": {}}'
 RESET_TOLERANCE_SECONDS = 3600  # a weekly reset moves resets_at by days; small moves are noise
 DROP_TOLERANCE = 0.05  # weekly use never falls inside one window: a fall of more than 5 points is a reset
+OVERAGE_STATUSES = ("allowed", "allowed_warning", "rejected")  # the statuses the gate can judge
 
 
 class QuotaError(Exception):
@@ -53,12 +72,15 @@ class QuotaError(Exception):
 
 @dataclass(frozen=True)
 class Reading:
-    five_hour: float  # 0 to 1
-    seven_day: float  # 0 to 1
+    five_hour: float | None  # 0 to 1; None for an overage login
+    seven_day: float | None  # 0 to 1; None for an overage login
     five_hour_resets_at: float | None  # Unix seconds
     seven_day_resets_at: float | None
     at: float  # when it was read, Unix seconds
     source: str  # probe (or a test's name)
+    kind: str = "windows"  # windows | overage (billed by spend: no utilization)
+    status: str | None = None  # an overage login's status: one of OVERAGE_STATUSES
+    resets_at: float | None = None  # when an overage login's spend period resets, Unix seconds
 
 
 Probe = Callable[[Login], Reading]
@@ -108,12 +130,25 @@ def claude_probe(config: Config, *, timeout: float = 120) -> Probe:
 
 
 def parse_probe_output(text: str, *, at: float) -> Reading:
-    """The last `rate_limit_event` in stream-json output that has both windows."""
-    found = None
+    """The last `rate_limit_event` in stream-json output that has both windows, else an overage
+    reading, which only the last `rate_limit_event` can give (see the module docstring)."""
+    found = spend = refused = None
     for event in parse_jsonl(text):
         if event.get("type") != "rate_limit_event":
             continue
-        windows = (event.get("rate_limit_info") or {}).get("unifiedWindows") or {}
+        info = event.get("rate_limit_info")
+        info = info if isinstance(info, dict) else {}
+        spend = refused = None  # a later event the gate cannot judge never leaves an earlier allowed standing
+        if info.get("rateLimitType") == "overage" and info.get("status") in OVERAGE_STATUSES:
+            if info.get("isUsingOverage") is not False:
+                refused = ("the overage event does not say isUsingOverage: false, so it may be a plan with usage "
+                           "windows that is past its limit and spends extra usage, whose caps it cannot show")
+            else:
+                spend = Reading(five_hour=None, seven_day=None, five_hour_resets_at=None, seven_day_resets_at=None,
+                                at=at, source="probe", kind="overage", status=info["status"],
+                                resets_at=_number(info, "resetsAt"))
+        windows = info.get("unifiedWindows")
+        windows = windows if isinstance(windows, dict) else {}
         five, seven = windows.get("five_hour"), windows.get("seven_day")
         if _number(five, "utilization") is not None and _number(seven, "utilization") is not None:
             for name, value in (("five_hour", five["utilization"]), ("seven_day", seven["utilization"])):
@@ -122,9 +157,12 @@ def parse_probe_output(text: str, *, at: float) -> Reading:
             found = Reading(five_hour=float(five["utilization"]), seven_day=float(seven["utilization"]),
                             five_hour_resets_at=_number(five, "resetsAt"), seven_day_resets_at=_number(seven, "resetsAt"),
                             at=at, source="probe")
-    if found is None:
-        raise QuotaError("the probe output has no rate_limit_event with both windows (is the login a subscriber?)")
-    return found
+    if found is None and refused:
+        raise QuotaError(refused)
+    if found is None and spend is None:
+        raise QuotaError("the probe output has no rate_limit_event with both windows or with an overage status "
+                         f"({', '.join(OVERAGE_STATUSES)}): is the login a subscriber?")
+    return found or spend
 
 
 # The gate.
@@ -133,7 +171,7 @@ def parse_probe_output(text: str, *, at: float) -> Reading:
 @dataclass(frozen=True)
 class Decision:
     go: bool
-    kind: str  # ok | weekly-max | weekly-cap | five-hour-cap | quota-unknown
+    kind: str  # ok | weekly-max | weekly-cap | five-hour-cap | overage-warning | overage-rejected | quota-unknown
     reason: str
     night_weekly: float | None = None
     five_hour: float | None = None
@@ -155,6 +193,15 @@ class QuotaGate:
         except Exception as exc:  # any other failure of the probe is no reading too, and is recorded
             return Decision(False, "quota-unknown",
                             f"the quota of login {login.name} is unknown: the probe failed ({type(exc).__name__}: {exc})"[:300])
+        before = self.night.get(login.name, {})
+        earlier = "overage" if before.get("limit") == "overage" else "windows" if "segments" in before else None
+        if earlier is not None and earlier != reading.kind:
+            return Decision(False, "quota-unknown",
+                            f"login {login.name} read as {_KIND_WORDS[earlier]} earlier tonight and as "
+                            f"{_KIND_WORDS[reading.kind]} now; the gate cannot judge a login that changes kind "
+                            "during a night")
+        if reading.kind == "overage":
+            return self._check_overage(login.name, reading)
         used = self._record(login.name, reading)
         if round(reading.seven_day, 6) >= self.caps.weekly_max:  # 0.7999999 is 80%
             return Decision(False, "weekly-max",
@@ -170,6 +217,20 @@ class QuotaGate:
                             f"the cap is {_pct(self.caps.five_hour_cap)}", used, reading.five_hour)
         return Decision(True, "ok", f"weekly use tonight {_pct(used)}, 5-hour window {_pct(reading.five_hour)}",
                         used, reading.five_hour)
+
+    def _check_overage(self, login: str, reading: Reading) -> Decision:
+        """A login billed by spend has no share to cap: it runs while its status is allowed."""
+        entry = self.night.setdefault(login, {})
+        entry.update(limit="overage", status=reading.status, resets_at=reading.resets_at, last_reading=asdict(reading))
+        until = f"; it resets {_when(reading.resets_at)}" if reading.resets_at is not None else ""
+        if reading.status == "rejected":
+            return Decision(False, "overage-rejected",
+                            f"login {login}'s spend limit is reached (overage status rejected){until}")
+        if reading.status == "allowed_warning":
+            return Decision(False, "overage-warning",
+                            f"login {login} is near its spend limit (overage status allowed_warning){until}; "
+                            "runs stop at the warning")
+        return Decision(True, "ok", f"login {login} is billed by spend; overage status allowed{until}")
 
     def _record(self, login: str, reading: Reading) -> float:
         entry = self.night.setdefault(login, {"segments": []})
@@ -195,6 +256,13 @@ def _new_window(segment: dict, reading: Reading) -> bool:
 def _number(window, key: str) -> float | None:
     value = window.get(key) if isinstance(window, dict) else None
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+_KIND_WORDS = {"windows": "a plan with usage windows", "overage": "billed by spend"}
+
+
+def _when(epoch: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(epoch))
 
 
 def _pct(fraction: float) -> str:
