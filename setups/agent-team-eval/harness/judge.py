@@ -94,7 +94,9 @@ class JudgeError(Exception):
 
 
 class JudgeOutputError(Exception):
-    """The judge's answer does not give exactly one valid verdict per finding."""
+    """The judge's answer does not give exactly one valid verdict per finding. The message
+    names only the harness's own finding ids, never a value from the answer: it goes into the
+    retry prompt, outside the data delimiters, and the answer may repeat text a run planted."""
 
 
 @dataclass(frozen=True)
@@ -360,7 +362,7 @@ def run(config: Config, args: argparse.Namespace) -> int:
     for j in judgements:
         shown = "-" if j.get("score") is None else f"{j['score']:.2f}"
         verdict = "pass" if j.get("passed") else "fail"
-        detail = j.get("error") or j.get("reason") or ""
+        detail = _printable(j.get("error") or j.get("reason") or "")
         print(f"{j['run_id']}  {j['status']:<11}  score {shown:>4}  {verdict}{'  ' + detail if detail else ''}")
     errors = sum(1 for j in judgements if j["status"] == "judge-error")
     if errors:
@@ -423,20 +425,28 @@ def judge_run(
     })
 
 
+def _printable(text: object) -> str:
+    """`text` with every character a terminal could act on (escape sequences, a bell, a line
+    break) shown as `?`: a failed call's text may come from the model or Claude Code."""
+    return "".join(ch if ch.isprintable() else "?" for ch in str(text))
+
+
 def _ask(judge_input: JudgeInput, task: Task, model_call: ModelCall) -> tuple[list[Verdict] | None, int, str | None]:
     if not judge_input.finding_ids:
         return [], 0, None
     prompt = PROMPT_PATH.read_text()
     payload = delimited(json.dumps(judge_input.payload, indent=2))
-    error = None
+    error = note = None
     for attempt in (1, 2):
         request_prompt = prompt if error is None else (
-            f"{prompt}\nYour previous answer could not be used: {error}. Reply with the JSON object only.\n"
+            f"{prompt}\nYour previous answer could not be used: {note}. Reply with the JSON object only.\n"
         )
         try:
             return parse_verdicts(model_call(JudgeRequest(request_prompt, payload, task.data_class)), judge_input), attempt, None
-        except (JudgeError, JudgeOutputError) as exc:
-            error = str(exc)[:300]
+        except JudgeOutputError as exc:  # its message quotes nothing from the answer
+            error = note = str(exc)[:300]
+        except JudgeError as exc:  # the call's own text (stderr, a reported error) stays out of the prompt
+            error, note = str(exc)[:300], "the reply could not be read"
     return None, 2, error
 
 
@@ -510,16 +520,16 @@ def parse_verdicts(text: str, judge_input: JudgeInput) -> list[Verdict]:
     by_finding: dict[str, Verdict] = {}
     for item in items:
         if not isinstance(item, dict):
-            raise JudgeOutputError(f"a verdict is not an object: {item!r}"[:200])
+            raise JudgeOutputError("a verdict is not an object")
         finding_id, verdict, known_id = item.get("finding"), item.get("verdict"), item.get("known_id")
         if finding_id not in expected:
-            raise JudgeOutputError(f"verdict for unknown finding {finding_id!r}")
+            raise JudgeOutputError("a verdict names a finding that is not in the input")
         if finding_id in by_finding:
             raise JudgeOutputError(f"finding {finding_id} has more than one verdict")
         if verdict not in VERDICTS:
-            raise JudgeOutputError(f"finding {finding_id}: verdict {verdict!r} is not one of {', '.join(VERDICTS)}")
+            raise JudgeOutputError(f"finding {finding_id}: the verdict is not one of {', '.join(VERDICTS)}")
         if verdict == "matched" and known_id not in known_ids:
-            raise JudgeOutputError(f"finding {finding_id} is matched to {known_id!r}, which is not a known finding")
+            raise JudgeOutputError(f"finding {finding_id} is matched to a known_id that is not in the known answer")
         by_finding[finding_id] = Verdict(
             finding=finding_id,
             verdict=verdict,
