@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import REAL_CLAUDE  # the verified claude (conftest.real_claude)
 from harness import sandbox
 from harness.sandbox import (
     CLAUDE_CODE_WRITES,
@@ -845,11 +846,10 @@ def test_the_run_s_own_places_and_claude_bin_stay_usable(box):
     assert run_boxed(profile, str(box.claude_bin)).returncode == 0  # claude_bin lives in the home
 
 
-REAL_CLAUDE = Path.home() / ".local" / "bin" / "claude"
 
 
 @darwin
-@pytest.mark.skipif(not REAL_CLAUDE.exists(), reason="no claude installed at ~/.local/bin/claude")
+@pytest.mark.skipif(not REAL_CLAUDE.exists(), reason=f"no claude at {REAL_CLAUDE}")
 def test_the_real_claude_starts_under_the_profile(box):
     """No model call: `claude --version` only, with the real home and claude, a fake config dir."""
     home = Path.home()

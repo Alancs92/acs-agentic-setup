@@ -150,7 +150,7 @@ A table such as `[report]` may be left out; its keys then take their defaults.
 | Key | Default | Meaning |
 |---|---|---|
 | `data_dir` | `~/.local/share/agent-team-eval` | All evaluation data. Refused inside any worktree of this repo, when empty, or with `$` in it (R3). |
-| `claude_bin` | `~/.local/bin/claude` | The real Claude Code binary, not a PATH wrapper. A symlink is kept, so an update does not strand it. |
+| `claude_bin` | `~/.local/bin/claude` | The real Claude Code binary, not a PATH wrapper. A symlink is kept, so an update does not strand it. To stay on the verified version while Claude Code updates itself, point it at a pinned link (see [Updating Claude Code](#updating-claude-code)). |
 | `claude_version` | `2.1.354` | The Claude Code version the tool-limit checks were run against. A launch refuses any other. After every update, re-run R1 to R4 (`tests/test_tool_limits.py`), then change it. |
 | `model` | `claude-opus-5-5` | The model of every agent in every architecture, and of the judge and the planter (D5). |
 | `effort` | `high` | The effort of the same (D5). The architectures' `agents/*.md` must match it. |
@@ -185,6 +185,25 @@ A table such as `[report]` may be left out; its keys then take their defaults.
 The old key `[quota] weekly_round_cap` is refused with its new name. `tests/test_docs.py`
 fails when this table misses a key of `config.example.toml` or shows a default the loader
 does not use.
+
+### Updating Claude Code
+
+Claude Code updates itself, often daily, and a launch refuses any version but
+`claude_version`. Run the verified version instead of chasing each update: link it outside
+the updater's folder, which keeps only the last few versions, and point `claude_bin` there.
+A hard link is the same file under a second name, so the updater's pruning cannot remove it.
+
+```bash
+mkdir -p ~/.local/share/agent-team-eval-claude && chmod 700 ~/.local/share/agent-team-eval-claude
+ln ~/.local/share/claude/versions/2.1.354 ~/.local/share/agent-team-eval-claude/2.1.354
+# config: claude_bin = "~/.local/share/agent-team-eval-claude/2.1.354"
+```
+
+The live tests run the same binary (`tests/conftest.py`, `real_claude`), so an update does
+not turn them red. To move to a new version: bump `VERIFIED_CLAUDE_VERSION`, run the live
+checks against it with `ATE_CLAUDE_BIN=~/.local/share/claude/versions/<new> uv run --with
+pytest python -m pytest -q tests/test_tool_limits.py`, rename the schema fixture, and, once
+they pass, link the new version and change `claude_bin` and `claude_version` in your config.
 
 ## Task sets
 

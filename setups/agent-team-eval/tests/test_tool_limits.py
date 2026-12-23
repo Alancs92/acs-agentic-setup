@@ -6,7 +6,8 @@ outside the two result files, a subagent's Bash) and checks that claude refused 
 nothing ran, and that the audit reads the refusals from the real transcript. One test plants a
 reviewed checkout that tries to run code through its project settings, MCP config and agents.
 
-Skipped where macOS sandbox-exec or the claude binary (~/.local/bin/claude) is missing.
+Skipped where macOS sandbox-exec or the claude binary is missing. The binary is the verified
+version (conftest.real_claude); set ATE_CLAUDE_BIN to check a new one before moving the pin.
 """
 
 from __future__ import annotations
@@ -22,17 +23,17 @@ from pathlib import Path
 
 import pytest
 
-from conftest import SETUP_DIR
+from conftest import REAL_CLAUDE, SETUP_DIR
 from fake_api import FakeAPI, last_tool_results
 from harness import launch, sandbox, settings, tools, watch
 from harness.hooks import events
 from harness.config import load_config
 from harness.tasks import Finding, Task
 
-CLAUDE = Path.home() / ".local" / "bin" / "claude"
+CLAUDE = REAL_CLAUDE
 FAKE_TOKEN = "fake-token-for-tests-not-a-secret"
 pytestmark = pytest.mark.skipif(not (Path(sandbox.SANDBOX_EXEC).exists() and CLAUDE.exists()),
-                                reason="needs macOS sandbox-exec and the claude binary at ~/.local/bin/claude")
+                                reason=f"needs macOS sandbox-exec and the claude binary ({CLAUDE})")
 
 CONFIG = """\
 data_dir = "{data}"

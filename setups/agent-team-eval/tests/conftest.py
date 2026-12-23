@@ -18,6 +18,26 @@ REPO_ROOT = Path(
     ).stdout.strip()
 ).resolve()
 
+PINNED_CLAUDE_DIR = Path.home() / ".local" / "share" / "agent-team-eval-claude"
+"""Where the owner keeps a hard link to each verified claude (README, Updating Claude Code)."""
+
+
+def real_claude() -> Path:
+    """The real claude the live tests run: $ATE_CLAUDE_BIN, else the verified version as the
+    owner pinned it, else the installer's copy of that version, else ~/.local/bin/claude. So an
+    auto-update leaves the suite on the version runs use, and a new version is tested on
+    purpose (ATE_CLAUDE_BIN=<its binary>)."""
+    from harness.config import VERIFIED_CLAUDE_VERSION
+
+    if os.environ.get("ATE_CLAUDE_BIN"):
+        return Path(os.environ["ATE_CLAUDE_BIN"]).expanduser()
+    candidates = (PINNED_CLAUDE_DIR / VERIFIED_CLAUDE_VERSION,
+                  Path.home() / ".local" / "share" / "claude" / "versions" / VERIFIED_CLAUDE_VERSION)
+    return next((c for c in candidates if c.exists()), Path.home() / ".local" / "bin" / "claude")
+
+
+REAL_CLAUDE = real_claude()
+
 MINIMAL_CONFIG = """\
 data_dir = "{data_dir}"
 
