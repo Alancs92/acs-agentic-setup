@@ -393,6 +393,46 @@ def test_an_overage_event_the_gate_cannot_judge_is_no_reading(event):
         quota.parse_probe_output(json.dumps(event), at=1.0)
 
 
+@pytest.mark.parametrize("later", [
+    overage_event("blocked"),
+    {"type": "rate_limit_event", "rate_limit_info": {**OVERAGE_INFO, "rateLimitType": "seven_day", "status": "rejected"}},
+])
+def test_the_last_rate_limit_event_decides_an_overage_reading(later):
+    """An allowed event followed by one the gate cannot judge is no reading, not the stale allowed."""
+    lines = [overage_event(), later]
+
+    with pytest.raises(quota.QuotaError, match="rate_limit_event"):
+        quota.parse_probe_output("\n".join(json.dumps(line) for line in lines), at=1.0)
+
+
+@pytest.mark.parametrize("info", [
+    {**OVERAGE_INFO, "isUsingOverage": True},
+    {key: value for key, value in OVERAGE_INFO.items() if key != "isUsingOverage"},
+])
+def test_an_overage_event_that_may_be_a_plan_spending_extra_usage_is_no_reading(info):
+    """A plan with windows that is past its limit and spends extra usage may send an overage
+    event with no windows. Read as billed by spend, it would skip every cap."""
+    event = {"type": "rate_limit_event", "rate_limit_info": info}
+
+    with pytest.raises(quota.QuotaError, match="isUsingOverage"):
+        quota.parse_probe_output(json.dumps(event), at=1.0)
+
+
+@pytest.mark.parametrize("first, then", [
+    (reading(0.50), overage("allowed", at=2000.0)),
+    (overage("allowed"), reading(0.50, at=2000.0)),
+])
+def test_a_login_whose_kind_changes_during_a_night_stops_the_gate(first, then):
+    gate, night = gate_with(first, then)
+
+    assert gate.check(LOGIN).go
+    stop = gate.check(LOGIN)
+
+    assert (stop.go, stop.kind) == (False, "quota-unknown")
+    assert "earlier tonight" in stop.reason
+    assert night["personal"]["last_reading"]["at"] == 1000.0  # the changed reading is not recorded
+
+
 def test_the_gate_lets_an_overage_login_run_while_its_status_is_allowed():
     gate, night = gate_with(overage("allowed"), overage("allowed", at=2000.0))
 

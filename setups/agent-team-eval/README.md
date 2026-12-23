@@ -1012,6 +1012,8 @@ so a login never says which it is:
   only a status (`allowed`, `allowed_warning`, `rejected`) and when the spend period resets.
   A run starts while the status is `allowed`. The share caps cannot apply, so a night on
   such a login is bounded only by the round's run count and the org's own spend limit.
+  The event must say `isUsingOverage: false`: a plan past its limit that spends extra usage
+  can send an overage event too, and it must not pass for a login with no caps.
 
 When one output has both, the windows win. Status-line snapshots never decide
 the gate: they come from inside the run, so a run could forge them. They feed each run's
@@ -1026,7 +1028,7 @@ It stops the night when any of these is true, checked in this order:
 | `five-hour-cap` | The login's 5-hour window is at `five_hour_cap` (80%) or above. | 0 |
 | `overage-warning` | A login billed by spend reports `allowed_warning`: it is near its spend limit. | 0 |
 | `overage-rejected` | A login billed by spend reports `rejected`: its spend limit is reached until it resets. | 0 |
-| `quota-unknown` | The probe failed, or its event has neither usage windows nor an overage status it knows. The loop fails safe. | 1 |
+| `quota-unknown` | The probe failed; or its last event has neither usage windows nor an overage status it knows, or does not say `isUsingOverage: false`; or a login changed kind during the night. The loop fails safe. | 1 |
 
 The weekly cap is per night. A night runs from noon to noon in `night_timezone`
 (Australia/Sydney by default), so a start at 23:30 and another at 02:00 are one night and

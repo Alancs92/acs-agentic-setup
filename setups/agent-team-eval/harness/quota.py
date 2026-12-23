@@ -11,8 +11,17 @@ so a login never has to say:
     (`rateLimitType: overage`, `resetsAt`). The gate runs while the status is `allowed` and
     stops at a warning or a rejection; the share caps cannot apply, as there is no share.
 
-When one output has both, the windows win: they carry the numbers every cap needs. The probe
-costs one tiny model call before each run. It is pluggable, so tests never run it.
+When one output has both, the windows win: they carry the numbers every cap needs. An overage
+reading fails closed in three ways, as the kind is read and not configured:
+
+  - only the last `rate_limit_event` can give it, so a later event the gate cannot judge never
+    leaves an earlier `allowed` standing;
+  - the event must say `isUsingOverage: false`: a plan with windows that is past its limit and
+    spends extra usage may send an overage event with no windows, and it must not pass for a
+    login billed by spend, which has no caps;
+  - a login that changes kind during a night stops the gate.
+
+The probe costs one tiny model call before each run. It is pluggable, so tests never run it.
 
 Status-line snapshots (harness/hooks/statusline.py) never decide the gate: a run can run
 shell commands, so anything it could write must not open the gate. They feed the run's
@@ -121,18 +130,23 @@ def claude_probe(config: Config, *, timeout: float = 120) -> Probe:
 
 
 def parse_probe_output(text: str, *, at: float) -> Reading:
-    """The last `rate_limit_event` in stream-json output that has both windows, else the last
-    overage event with a status the gate can judge (see the module docstring)."""
-    found = spend = None
+    """The last `rate_limit_event` in stream-json output that has both windows, else an overage
+    reading, which only the last `rate_limit_event` can give (see the module docstring)."""
+    found = spend = refused = None
     for event in parse_jsonl(text):
         if event.get("type") != "rate_limit_event":
             continue
         info = event.get("rate_limit_info")
         info = info if isinstance(info, dict) else {}
+        spend = refused = None  # a later event the gate cannot judge never leaves an earlier allowed standing
         if info.get("rateLimitType") == "overage" and info.get("status") in OVERAGE_STATUSES:
-            spend = Reading(five_hour=None, seven_day=None, five_hour_resets_at=None, seven_day_resets_at=None,
-                            at=at, source="probe", kind="overage", status=info["status"],
-                            resets_at=_number(info, "resetsAt"))
+            if info.get("isUsingOverage") is not False:
+                refused = ("the overage event does not say isUsingOverage: false, so it may be a plan with usage "
+                           "windows that is past its limit and spends extra usage, whose caps it cannot show")
+            else:
+                spend = Reading(five_hour=None, seven_day=None, five_hour_resets_at=None, seven_day_resets_at=None,
+                                at=at, source="probe", kind="overage", status=info["status"],
+                                resets_at=_number(info, "resetsAt"))
         windows = info.get("unifiedWindows")
         windows = windows if isinstance(windows, dict) else {}
         five, seven = windows.get("five_hour"), windows.get("seven_day")
@@ -143,6 +157,8 @@ def parse_probe_output(text: str, *, at: float) -> Reading:
             found = Reading(five_hour=float(five["utilization"]), seven_day=float(seven["utilization"]),
                             five_hour_resets_at=_number(five, "resetsAt"), seven_day_resets_at=_number(seven, "resetsAt"),
                             at=at, source="probe")
+    if found is None and refused:
+        raise QuotaError(refused)
     if found is None and spend is None:
         raise QuotaError("the probe output has no rate_limit_event with both windows or with an overage status "
                          f"({', '.join(OVERAGE_STATUSES)}): is the login a subscriber?")
@@ -155,7 +171,7 @@ def parse_probe_output(text: str, *, at: float) -> Reading:
 @dataclass(frozen=True)
 class Decision:
     go: bool
-    kind: str  # ok | weekly-max | weekly-cap | five-hour-cap | quota-unknown
+    kind: str  # ok | weekly-max | weekly-cap | five-hour-cap | overage-warning | overage-rejected | quota-unknown
     reason: str
     night_weekly: float | None = None
     five_hour: float | None = None
@@ -177,6 +193,13 @@ class QuotaGate:
         except Exception as exc:  # any other failure of the probe is no reading too, and is recorded
             return Decision(False, "quota-unknown",
                             f"the quota of login {login.name} is unknown: the probe failed ({type(exc).__name__}: {exc})"[:300])
+        before = self.night.get(login.name, {})
+        earlier = "overage" if before.get("limit") == "overage" else "windows" if "segments" in before else None
+        if earlier is not None and earlier != reading.kind:
+            return Decision(False, "quota-unknown",
+                            f"login {login.name} read as {_KIND_WORDS[earlier]} earlier tonight and as "
+                            f"{_KIND_WORDS[reading.kind]} now; the gate cannot judge a login that changes kind "
+                            "during a night")
         if reading.kind == "overage":
             return self._check_overage(login.name, reading)
         used = self._record(login.name, reading)
@@ -233,6 +256,9 @@ def _new_window(segment: dict, reading: Reading) -> bool:
 def _number(window, key: str) -> float | None:
     value = window.get(key) if isinstance(window, dict) else None
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+_KIND_WORDS = {"windows": "a plan with usage windows", "overage": "billed by spend"}
 
 
 def _when(epoch: float) -> str:
