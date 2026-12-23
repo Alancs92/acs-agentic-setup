@@ -9,8 +9,11 @@ One start of the loop:
   2. Pick the newest approved task set (or `--set`). A pending set never runs (R6). Resume
      its open round, or plan a new one (harness/round.py). A set whose rounds have all
      finished is not run again unless `--round <new id>` asks for it.
-  3. Close any run a dead loop left `running` (its own tmux server and every process of the
-     run are killed, its gh config dir and sandbox profile removed; it runs again).
+  3. Close any run a dead loop left `running`, whatever its own status.json says (the run
+     could write that): it is held (harness/held.py) and closed like a held run, so its tmux
+     server and every process of it are killed, and its checkout, gh config dir and sandbox
+     profile removed; if a process survives, the run stays held, is tried again at each
+     start, and the owner is alerted. It runs again under a new run id.
      Skip any pending run whose login may no longer see its task's data class (R5).
   4. Loop: check the quota gate (harness/quota.py), start the run, save the state. A
      night runs noon to noon in `[quota] night_timezone`; every start in one night shares
@@ -171,12 +174,17 @@ def _start(config, *, set_id, round_id, run_fn, read_quota, judge, report, loop_
     except (rounds.RoundError, TaskError) as exc:
         out(f"nightly: refused: {exc}")
         return 2
-    for run_id in rnd.recover(config.data_dir, now=clock()):
+    lost = rnd.recover(config.data_dir, now=clock())
+    for run_id in lost:
         if kill_session is not None:
             kill_session(f"ate-{run_id}")
-        else:
-            close_lost_run(config, run_id)
+        else:  # held like a run that outlived its finish, so its processes cannot outlive the kill unseen
+            held.hold(config.data_dir, run_id, {
+                "run_id": run_id, "round_id": rnd.id, "status": "failed", "ended_at": clock(),
+                "reason": "left running by a loop that stopped; it runs again under a new run id"})
         out(f"round {rnd.id}: run {run_id} was left running by a loop that stopped; it runs again")
+    if lost and kill_session is None:
+        retry_held_runs(config, out=out)  # kills them now: none left, closed; else held, retried and alerted
     for run in rnd.pending():
         try:
             boundary.check(logins[run["login"]], tasks[run["task_id"]].data_class)

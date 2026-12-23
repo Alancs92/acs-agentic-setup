@@ -56,8 +56,8 @@ SKIPPED = "skipped"
 ENDED = (DONE, STUCK, INVALID_OUTPUT, FAILED_LAUNCH, SKIPPED)
 OPEN, JUDGING, ALERT_PENDING, FINISHED = "open", "judging", "alert-pending", "finished"
 
-# A run dir's status.json (written by the run itself) mapped to a round run status.
-_RUN_DIR_STATUS = {"done": DONE, "stuck": STUCK, "invalid-output": INVALID_OUTPUT, "failed": FAILED_LAUNCH}
+# A held record's status (held.py, which no run can write) mapped to a round run status.
+_HELD_STATUS = {"done": DONE, "stuck": STUCK, "invalid-output": INVALID_OUTPUT, "failed": FAILED_LAUNCH}
 
 
 class RoundError(Exception):
@@ -135,13 +135,15 @@ class Round:
         run["run_id"] = f"{run['slot']}-a{len(run['attempts']) + 1}"
 
     def recover(self, data_dir: Path, *, now: float) -> list[str]:
-        """Settle runs left `running` by a loop that died. A run whose own status.json has
-        ended takes that status; any other is requeued. Returns the requeued run ids."""
+        """Settle runs left `running` by a loop that died. A held run (held.py) takes its
+        record's status: no run can write that record. Any other is requeued, whatever its run
+        dir's status.json says: a run still going after its loop died can write that file, and
+        could mark itself done there to skip the finish audit. Returns the requeued run ids."""
         abandoned = []
         for run in self.runs:
             if run["status"] != RUNNING:
                 continue
-            ended = _RUN_DIR_STATUS.get(held.status_of(Path(data_dir) / "runs" / run["run_id"]).get("status"))
+            ended = _HELD_STATUS.get(held.record(Path(data_dir), run["run_id"]).get("status"))
             if ended:
                 self.finish(run, ended, now=now)
                 continue

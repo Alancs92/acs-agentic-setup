@@ -109,7 +109,8 @@ def stub_claude(tmp_path, lines, *, exit_code=0):
         f"if sys.argv[1:] == ['--version']:\n    print('{VERIFIED_CLAUDE_VERSION} (Claude Code)'); sys.exit(0)\n"
         f"json.dump({{'argv': sys.argv[1:], 'config_dir': os.environ.get('CLAUDE_CONFIG_DIR'),"
         f" 'claudecode': os.environ.get('CLAUDECODE'), 'cwd': os.path.realpath(os.getcwd()),"
-        f" 'token': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')}}, open({str(seen)!r}, 'w'))\n"
+        f" 'token': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'), 'env_names': sorted(os.environ)}},"
+        f" open({str(seen)!r}, 'w'))\n"
         f"print({body!r})\nsys.exit({exit_code})\n"
     )
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
@@ -182,6 +183,20 @@ def test_a_token_file_login_s_probe_logs_in_with_its_token_not_the_harness_s(wri
     quota.claude_probe(config)(config.logins["personal"])
 
     assert json.loads(seen.read_text())["token"] == "login-token-for-test"
+
+
+def test_the_probe_passes_claude_no_anthropic_provider_or_parent_session_variable(write_config, tmp_path,
+                                                                                       monkeypatch):
+    claude, seen = stub_claude(tmp_path, STREAM)
+    config = probe_config(write_config, tmp_path, claude)
+    for name in ("ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_MESSAGING_TOKEN"):
+        monkeypatch.setenv(name, "set-in-the-harness-s-environment")
+
+    quota.claude_probe(config)(config.logins["personal"])
+
+    names = set(json.loads(seen.read_text())["env_names"])
+    assert not set(("ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_MESSAGING_TOKEN")) & names
+    assert {"CLAUDE_CONFIG_DIR", "DISABLE_AUTOUPDATER"} <= names
 
 
 def test_a_keychain_login_s_probe_gets_no_token(write_config, tmp_path, monkeypatch):

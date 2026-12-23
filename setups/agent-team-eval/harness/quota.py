@@ -56,7 +56,6 @@ from typing import Callable
 from harness.claude_cli import SETTINGS_OFF, PinError, harness_cwd, headless_env, pin_check
 from harness.config import Config, Login, Quota
 from harness.jsonio import parse_jsonl
-from harness.launch import UNSET_ENV
 
 PROBE_MODEL = "haiku"  # the smallest model: the probe only needs the response's rate-limit event
 PROBE_PROMPT = "ok"
@@ -115,7 +114,7 @@ def claude_probe(config: Config, *, timeout: float = 120) -> Probe:
             "--tools", "", "--strict-mcp-config", "--mcp-config", EMPTY_MCP,
             "--no-session-persistence", *SETTINGS_OFF,
         ]
-        env = headless_env(login, UNSET_ENV)
+        env = headless_env(login)
         with harness_cwd(config.data_dir, "quota-") as cwd:
             try:
                 result = subprocess.run(command, capture_output=True, text=True, cwd=cwd, env=env,

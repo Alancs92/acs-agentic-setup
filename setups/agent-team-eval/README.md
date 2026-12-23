@@ -997,7 +997,9 @@ cost.
 A run ends as `done`, `stuck`, `invalid-output`, `failed-launch` or `skipped`. A run that
 has ended is never run again, with one exception: failed launches that come three in a
 row go back to pending (see below). A run that a dead loop left `running` had not ended,
-so it runs again too, under a new run id.
+so it runs again too, under a new run id. Its own `status.json` is not believed, as the run
+could have written it; the loop kills its processes and, if any survive, holds it like a run
+whose processes outlived its finish.
 
 ### The quota gate (R7, D9)
 

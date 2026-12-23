@@ -69,34 +69,20 @@ from harness.result import SCHEMA_PATH
 TEAM_ARCHITECTURES = frozenset({"c-team-generalists", "d-team-specialists"})
 """Architectures that run as a Claude Code agent team (D4). Change with the round's architectures."""
 
-UNSET_ENV = (
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-    "CLAUDE_CODE_SESSION_ID",
-    "CLAUDE_SESSION_ID",
-    "CLAUDE_CODE_EFFORT_LEVEL",
-    "CLAUDE_CODE_SUBAGENT_MODEL",
-    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_MODEL",
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-    "GH_ENTERPRISE_TOKEN",
-)
-"""Variables that would change a headless claude call (judge, quota probe, build-tasks), and
-the GitHub tokens no harness-started claude needs. A run's own session starts from `env -i`
-and ENV_ALLOWLIST, and NEVER_PASSED is taken out again on top."""
-
 ENV_ALLOWLIST = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM", "TMPDIR", "SHELL")
 """The harness variables a run's session gets, with every LC_* variable. TERM comes from the
-tmux pane, not the harness."""
+tmux pane, not the harness. A headless call (the judge, the quota probe, the planter) gets the
+same, through session_env (claude_cli.headless_env)."""
 
 NEVER_PASSED = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "SSH_AUTH_SOCK", "CLAUDE_CODE_OAUTH_TOKEN")
 """GitHub tokens, the SSH agent and a login token: never in a run's environment from the
 harness, even if ENV_ALLOWLIST grows to name them. (A token-file login's token is read by
 launch.sh from the file, by path; see `launch_script`.)"""
+
+NEVER_PASSED_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_USE_")
+"""An API key, base URL, custom header or model, and the switches to another provider (Bedrock,
+Vertex, Foundry): any of them would send a call around the login, and with it the login's
+data-class check (R5). Taken out like NEVER_PASSED, even if ENV_ALLOWLIST grows to name one."""
 
 WORK_CLASSES = ("work-code", "work-customer-data")
 """Data classes no run may see on a Keychain login (the Keychain hands out other logins' tokens)."""
@@ -384,7 +370,7 @@ def session_env(source: Mapping[str, str]) -> dict[str, str]:
     env.setdefault("HOME", str(Path.home()))
     for name in NEVER_PASSED:
         env.pop(name, None)
-    return env
+    return {name: value for name, value in env.items() if not name.startswith(NEVER_PASSED_PREFIXES)}
 
 
 def render_brief(path: Path, values: Mapping[str, str]) -> str:
