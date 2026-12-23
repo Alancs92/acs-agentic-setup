@@ -85,7 +85,8 @@ SESSION = "ate-nightly"
 LOCK_FILE = "nightly.lock"
 LOG_FILE = "nightly.log"
 FAILED_LAUNCH_LIMIT = 3
-CAP_STOPS = ("weekly-max", "weekly-cap", "five-hour-cap")  # expected stops: the night ends normally
+CAP_STOPS = ("weekly-max", "weekly-cap", "five-hour-cap", "overage-warning", "overage-rejected")
+"""Expected stops: the night ends normally. The last two are a spend-billed login's (quota.py)."""
 NIGHT_STARTS_AT_HOUR = 12  # a night runs noon to noon, so 23:30 to 06:00 is one night
 CLEAN_ENV_OPTIONAL = ("TMPDIR", "AGENT_TEAM_EVAL_CONFIG")
 ATTENDED_ONLY = True

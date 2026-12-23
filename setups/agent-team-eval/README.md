@@ -984,7 +984,17 @@ so it runs again too, under a new run id.
 
 Before each run, the loop reads the login's quota with a probe:
 `claude -p ok --model haiku --output-format stream-json --verbose` on the login, which
-costs one tiny call. It reads the `rate_limit_event`. Status-line snapshots never decide
+costs one tiny call. It reads the `rate_limit_event`, which tells two kinds of login apart,
+so a login never says which it is:
+
+- **Usage windows** (Pro, Max, Team): the 5-hour and 7-day utilization. Every cap below
+  applies.
+- **Billed by spend** (an Enterprise org): `rateLimitType: overage`, with no utilization,
+  only a status (`allowed`, `allowed_warning`, `rejected`) and when the spend period resets.
+  A run starts while the status is `allowed`. The share caps cannot apply, so a night on
+  such a login is bounded only by the round's run count and the org's own spend limit.
+
+When one output has both, the windows win. Status-line snapshots never decide
 the gate: they come from inside the run, so a run could forge them. They feed each run's
 quota change in `metrics.json` only.
 
@@ -995,7 +1005,9 @@ It stops the night when any of these is true, checked in this order:
 | `weekly-max` | The login's 7-day utilization is at `weekly_max` (80%) or above, however little tonight has spent. | 0 |
 | `weekly-cap` | Tonight's runs have used `weekly_night_cap` (15%) of the login's weekly limit. | 0 |
 | `five-hour-cap` | The login's 5-hour window is at `five_hour_cap` (80%) or above. | 0 |
-| `quota-unknown` | The probe failed. The loop fails safe. | 1 |
+| `overage-warning` | A login billed by spend reports `allowed_warning`: it is near its spend limit. | 0 |
+| `overage-rejected` | A login billed by spend reports `rejected`: its spend limit is reached until it resets. | 0 |
+| `quota-unknown` | The probe failed, or its event has neither usage windows nor an overage status it knows. The loop fails safe. | 1 |
 
 The weekly cap is per night. A night runs from noon to noon in `night_timezone`
 (Australia/Sydney by default), so a start at 23:30 and another at 02:00 are one night and

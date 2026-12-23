@@ -337,3 +337,107 @@ def test_any_error_from_the_probe_stops_the_gate_as_quota_unknown():
 
     assert (stop.go, stop.kind) == (False, "quota-unknown")
     assert "UnicodeDecodeError" in stop.reason
+
+
+# A login billed by spend (an Enterprise org) reports no usage windows, only its overage
+# status and when that period resets. The probe tells the two kinds apart from the event,
+# so a login never says which it is.
+
+OVERAGE_INFO = {"isUsingOverage": False, "overageInUse": True, "overageResetsAt": 1798761600,
+                "overageStatus": "allowed", "rateLimitType": "overage", "resetsAt": 1798761600,
+                "status": "allowed", "usageScopes": {"others": {}}}  # as an Enterprise login sent it (2.1.354)
+
+
+def overage_event(status="allowed", **changes):
+    return {"type": "rate_limit_event", "rate_limit_info": {**OVERAGE_INFO, "status": status, **changes}}
+
+
+def overage(status: str, *, at: float = 1000.0):
+    return quota.Reading(five_hour=None, seven_day=None, five_hour_resets_at=None, seven_day_resets_at=None,
+                         at=at, source="test", kind="overage", status=status, resets_at=1798761600)
+
+
+def test_the_probe_reads_an_overage_event_as_the_login_s_status_and_reset(write_config, tmp_path):
+    claude, _ = stub_claude(tmp_path, [STREAM[0], overage_event(), STREAM[3]])
+    config = probe_config(write_config, tmp_path, claude)
+
+    got = quota.claude_probe(config)(config.logins["personal"])
+
+    assert (got.kind, got.status, got.resets_at, got.source) == ("overage", "allowed", 1798761600, "probe")
+    assert (got.five_hour, got.seven_day) == (None, None)
+
+
+def test_a_windowed_reading_says_its_kind():
+    got = quota.parse_probe_output("\n".join(json.dumps(line) for line in STREAM), at=1.0)
+
+    assert (got.kind, got.five_hour, got.seven_day) == ("windows", 0.24, 0.74)
+
+
+def test_usage_windows_win_over_an_overage_event_in_the_same_output():
+    """A plan with windows that also has extra usage on: the windows carry every cap's numbers."""
+    lines = [overage_event(), *STREAM]
+
+    got = quota.parse_probe_output("\n".join(json.dumps(line) for line in lines), at=1.0)
+
+    assert got.kind == "windows"
+
+
+@pytest.mark.parametrize("event", [
+    overage_event("blocked"),  # a status the gate does not know
+    overage_event(None),
+    {"type": "rate_limit_event", "rate_limit_info": {**OVERAGE_INFO, "rateLimitType": "seven_day"}},  # no windows, not overage
+    {"type": "rate_limit_event", "rate_limit_info": "allowed"},
+])
+def test_an_overage_event_the_gate_cannot_judge_is_no_reading(event):
+    with pytest.raises(quota.QuotaError, match="rate_limit_event"):
+        quota.parse_probe_output(json.dumps(event), at=1.0)
+
+
+def test_the_gate_lets_an_overage_login_run_while_its_status_is_allowed():
+    gate, night = gate_with(overage("allowed"), overage("allowed", at=2000.0))
+
+    first, second = gate.check(LOGIN), gate.check(LOGIN)
+
+    assert (first.go, first.kind, second.go) == (True, "ok", True)
+    assert "spend" in first.reason
+    assert (first.night_weekly, first.five_hour) == (None, None)
+    assert night["personal"]["limit"] == "overage" and night["personal"]["status"] == "allowed"
+    assert "weekly_used" not in night["personal"]  # the report sums only real weekly use
+    assert night["personal"]["last_reading"]["at"] == 2000.0
+
+
+@pytest.mark.parametrize("status, kind, words", [
+    ("allowed_warning", "overage-warning", "near"),
+    ("rejected", "overage-rejected", "reached"),
+])
+def test_the_gate_stops_an_overage_login_at_a_warning_or_a_rejection(status, kind, words):
+    gate, _ = gate_with(overage(status))
+
+    stop = gate.check(LOGIN)
+
+    assert (stop.go, stop.kind) == (False, kind)
+    assert words in stop.reason and "2027-01-01" in stop.reason  # when the spend period resets
+
+
+def test_one_night_gates_a_windowed_login_and_an_overage_login_side_by_side():
+    team = Login(name="team", config_dir=Path("/nonexistent/team"), classes=("public",),
+                 ai_use_policy=False, training_off=False)
+    enterprise = Login(name="enterprise", config_dir=Path("/nonexistent/enterprise"), classes=("public",),
+                       ai_use_policy=False, training_off=False)
+    by_login = {"team": [reading(0.50), reading(0.66)], "enterprise": [overage("allowed"), overage("allowed")]}
+    night: dict = {}
+    gate = quota.QuotaGate(CAPS, night, lambda login: by_login[login.name].pop(0))
+
+    assert gate.check(team).go and gate.check(enterprise).go
+    assert gate.check(enterprise).go
+    stop = gate.check(team)
+
+    assert (stop.go, stop.kind) == (False, "weekly-cap")
+    assert night["team"]["weekly_used"] == pytest.approx(0.16)
+    assert night["enterprise"]["limit"] == "overage"
+
+
+def test_a_spend_limit_stop_ends_the_night_like_a_cap():
+    from harness import nightly
+
+    assert {"overage-warning", "overage-rejected"} <= set(nightly.CAP_STOPS)
