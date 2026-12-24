@@ -176,6 +176,11 @@ nowhere else. So Layer A is deduped aggressively while Layer B is treated as
 authoritative per file. **No account is ever excluded from transcript parsing on
 the strength of its history being duplicated.**
 
+One file is still counted once. `claude-history-link` (in `claude-account-router`) gives an
+Orca chat's transcript a second name, a hard link, in the default account (`.default`). Layer B
+counts each file once by inode and walks the default account last, so the tokens stay with the
+account that ran the chat. `run.hardlinks_skipped` says how many second names it skipped.
+
 ## Time is stored in UTC
 
 Every timestamp, date and hour in `stats.json` is **UTC**. The collector's local
@@ -260,6 +265,6 @@ whole cache.
 - **The `<synthetic>` model** appears as a real `message.model` value carrying
   all-zero usage, so it produces a legitimate zero-token bucket row. It is kept
   in the data and filtered out of the dashboard's model-mix charts.
-- Tests: `cd scripts && python3 -m unittest discover -s . -v` (49 tests). There
+- Tests: `cd scripts && python3 -m unittest discover -s . -v` (56 tests). There
   is no `scripts/__init__.py`, so the dotted `scripts.test_x` form does not work
   — run from inside `scripts/`.

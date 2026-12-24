@@ -63,10 +63,10 @@ def merge_rollups(rollups):
 
 
 def build_stats(accounts, *, store_label, since=None, until=None,
-                cache=None, timezone_name=None, on_progress=None):
+                cache=None, timezone_name=None, on_progress=None, default_account=None):
     started = time.time()
     run = {"files_scanned": 0, "files_parsed": 0, "cache_hits": 0,
-           "malformed_lines": 0, "accounts_skipped": []}
+           "malformed_lines": 0, "accounts_skipped": [], "hardlinks_skipped": 0}
 
     # ---- Layer A ------------------------------------------------------------
     per_account_entries, char_by_account, pasted_by_account = {}, {}, {}
@@ -87,14 +87,23 @@ def build_stats(accounts, *, store_label, since=None, until=None,
     prompt_buckets = history.bucket_prompts(per_account_entries, figures["exclusive_keys"])
 
     # ---- Layer B ------------------------------------------------------------
+    # A transcript can have a second name in another account (claude-history-link hard-links
+    # Orca chats into the default account). Count each file once, by inode, and walk the
+    # default account last so its tokens stay with the account that ran the chat.
     merged_by_account, prompts_per_session = {}, defaultdict(lambda: defaultdict(int))
-    for acct in accounts:
+    seen_files = set()
+    for acct in sorted(accounts, key=lambda a: a.name == default_account):
         for e in per_account_entries[acct.name]:
             prompts_per_session[acct.name][e["session_id"]] += 1
 
         rollups = []
         if acct.projects_dir:
             for path in sorted(acct.projects_dir.rglob("*.jsonl")):
+                st = path.stat()
+                if (st.st_dev, st.st_ino) in seen_files:
+                    run["hardlinks_skipped"] += 1
+                    continue
+                seen_files.add((st.st_dev, st.st_ino))
                 run["files_scanned"] += 1
                 hit = cache.get(path) if cache else None
                 if hit is None:

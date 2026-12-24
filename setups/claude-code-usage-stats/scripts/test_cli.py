@@ -1,5 +1,5 @@
 # scripts/test_cli.py
-import json, subprocess, sys, tempfile, unittest
+import json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("collect_stats.py")
@@ -32,6 +32,23 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(stats["totals"]["sum_of_totals"], 1)
         html = (self.out / "dashboard.html").read_text()
         self.assertIn('id="stats-data"', html)
+
+    def test_linked_transcript_credited_to_the_account_that_ran_it(self):
+        # "aa" is the default account (.default) and holds a hard link to solo's transcript.
+        row = {"type": "assistant", "timestamp": "2026-08-11T04:02:11.000Z", "sessionId": "s9",
+               "isSidechain": False, "cwd": "/repo", "gitBranch": "main", "version": "2.1.220",
+               "message": {"id": "m1", "model": "claude-sonnet-5", "content": [],
+                           "usage": {"input_tokens": 1, "output_tokens": 2}}}
+        src = self.store / "solo" / "projects" / "proj" / "s9.jsonl"
+        src.parent.mkdir(parents=True)
+        src.write_text(json.dumps(row) + "\n")
+        (self.store / "aa" / "projects" / "proj").mkdir(parents=True)
+        os.link(src, self.store / "aa" / "projects" / "proj" / "s9.jsonl")
+        (self.store / ".default").write_text("aa\n")
+        r = self.run_cli("--json-only")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stats = json.loads((self.out / "stats.json").read_text())
+        self.assertEqual([b["a"] for b in stats["token_buckets"]], ["solo"])
 
     def test_json_only_skips_html(self):
         r = self.run_cli("--json-only")

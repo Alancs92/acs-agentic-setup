@@ -1,5 +1,5 @@
 # scripts/test_aggregate.py
-import json, tempfile, unittest
+import json, os, tempfile, unittest
 from pathlib import Path
 import aggregate, discovery
 
@@ -106,6 +106,28 @@ class TestAggregate(unittest.TestCase):
         for key in ("prompts_raw", "prompt_rows", "prompt_hashes"):
             self.assertNotIn(key, s)
         self.assertNotIn("a-only", json.dumps(s))   # no prompt text leaks
+
+    def _link_b_transcript_into(self, name):
+        # A second name for b's transcript, as claude-history-link makes in the default account.
+        d = self.store / name / "projects" / "proj"
+        d.mkdir(parents=True)
+        os.link(self.store / "b" / "projects" / "proj" / "s2.jsonl", d / "s2.jsonl")
+        return discovery.discover_accounts(self.store, self.canonical)
+
+    def test_hard_linked_transcript_counted_once_under_non_default(self):
+        accounts = self._link_b_transcript_into("aa")   # sorts before "b"
+        s = aggregate.build_stats(accounts, store_label=str(self.store),
+                                  timezone_name="Australia/Sydney", default_account="aa")
+        self.assertEqual(sum(r["out"] for r in s["token_buckets"]), 14)
+        self.assertEqual({r["a"] for r in s["token_buckets"]}, {"a", "b"})
+        self.assertEqual(s["run"]["hardlinks_skipped"], 1)
+
+    def test_hard_link_counted_once_without_default(self):
+        accounts = self._link_b_transcript_into("aa")
+        s = aggregate.build_stats(accounts, store_label=str(self.store),
+                                  timezone_name="Australia/Sydney")
+        self.assertEqual(sum(r["out"] for r in s["token_buckets"]), 14)
+        self.assertEqual(s["run"]["hardlinks_skipped"], 1)
 
     def test_run_block_reports_counters(self):
         s = self.build()

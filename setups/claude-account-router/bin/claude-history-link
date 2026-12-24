@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""claude-history-link: let Orca reopen chats that claude-router ran on another account.
+
+Orca reopens every Claude chat on one account (the default) and refuses when the chat's
+history file is only in another account. This gives that file a second name (a hard link)
+in the default account's matching projects/ folder. Same file, no copy, no extra disk.
+
+  claude-history-link hook                  Claude Code Stop hook. Silent, always exits 0.
+  claude-history-link check                 Orca's chats: linked / needs link / conflict /
+                                            default only / not found (reads Orca's DB read-only)
+  claude-history-link check --apply         also create the missing links
+  claude-history-link check --remove-links  undo: remove the default account's names that
+                                            have a twin in another account (never a lone file)
+
+Stdlib only; run with `python3 -I`. It never reads a history file's contents.
+"""
+import json
+import os
+import re
+import stat
+import sys
+import time
+from pathlib import Path
+
+# Any one of these means the launch came from Orca: the chat view gets the first three,
+# terminal panes the last two (claude-router's _cr_in_orca uses the last three).
+ORCA_MARKERS = ("ORCA_STRUCTURED_SESSION", "ORCA_AGENT_SESSION_ID", "ORCA_USER_DATA_PATH",
+                "ORCA_PANE_KEY", "ORCA_WORKTREE_ID")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def store_dir(env):
+    """The account store: $CLAUDE_ACCOUNT_STORE, else ~/.claude-accounts."""
+    return Path(env.get("CLAUDE_ACCOUNT_STORE") or os.path.expanduser("~/.claude-accounts"))
+
+
+def default_account(store):
+    """The router's default account (<store>/.default), or None if unset or not a plain name."""
+    try:
+        name = (Path(store) / ".default").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return None
+    if not name or name.startswith(".") or "/" in name:
+        return None
+    return name if (Path(store) / name).is_dir() else None
+
+
+def log_path():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(base, "claude-router", "history-links.log")
+
+
+def log(action, account, session, folder, detail=""):
+    """One line per change or problem. Never raises."""
+    try:
+        line = (f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {action} account={account} "
+                f"session={session} folder={folder}")
+        if detail:
+            line += f" detail={detail}"
+        path = log_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
+
+
+def _is_twin(source, target):
+    """True if target is a real file (not a symlink) and the same file as source."""
+    try:
+        return stat.S_ISREG(os.lstat(target).st_mode) and os.path.samefile(source, target)
+    except OSError:
+        return False
+
+
+def link_one(source, target):
+    """Give `source` the name `target`. Returns linked, already, conflict, skip-folder or error.
+
+    Orca tests the folder and the file with lstat, so both must be real: a symlinked
+    folder is skip-folder and a symlinked file is a conflict. Never raises."""
+    try:
+        source, target = Path(source), Path(target)
+        folder = target.parent
+        try:
+            st = os.lstat(folder)
+        except FileNotFoundError:
+            try:
+                os.mkdir(folder, 0o700)
+            except FileExistsError:
+                pass
+            st = os.lstat(folder)
+        if not stat.S_ISDIR(st.st_mode):
+            return "skip-folder"
+        if os.path.lexists(target):
+            return "already" if _is_twin(source, target) else "conflict"
+        try:
+            os.link(source, target)
+        except FileExistsError:          # another process linked it first
+            return "already" if _is_twin(source, target) else "conflict"
+        return "linked"
+    except Exception:
+        return "error"
+
+
+def hook(stdin_text, env):
+    """Stop hook body: link this chat's history into the default account if it needs it."""
+    if not any(env.get(k) for k in ORCA_MARKERS):
+        return
+    store = store_dir(env)
+    default = default_account(store)
+    if default is None or not env.get("CLAUDE_CONFIG_DIR"):
+        return
+    store_real = os.path.realpath(store)
+    config_dir = os.path.realpath(env["CLAUDE_CONFIG_DIR"])
+    if os.path.dirname(config_dir) != store_real:
+        return                           # not an account in the store (e.g. ~/.claude)
+    if config_dir == os.path.realpath(os.path.join(store_real, default)):
+        return                           # already the default account
+    account = os.path.basename(config_dir)
+    try:
+        data = json.loads(stdin_text)
+    except ValueError:
+        return
+    if not isinstance(data, dict):
+        return
+    sid, transcript = data.get("session_id"), data.get("transcript_path")
+    if not isinstance(sid, str) or not UUID_RE.fullmatch(sid) or not isinstance(transcript, str):
+        return
+    source = Path(transcript)
+    folder = source.parent.name
+    if source.name != f"{sid}.jsonl" or folder in ("", ".", ".."):
+        return
+    if os.path.realpath(source.parent.parent) != os.path.join(config_dir, "projects"):
+        return
+    try:
+        if not stat.S_ISREG(os.lstat(source).st_mode):
+            return
+    except OSError:
+        return
+    target = Path(store_real) / default / "projects" / folder / source.name
+    result = link_one(source, target)
+    if result != "already":
+        log(result, account, sid, folder)
+
+
+# --- check -------------------------------------------------------------------------
+STATUSES = ("linked", "needs link", "conflict", "default only", "not found")
+ORCA_DB = "~/Library/Application Support/orca/agent-session-domain.db"
+
+
+class CheckError(Exception):
+    pass
+
+
+def _same_file(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def accounts(store):
+    """Account folders in the store that have a projects/ folder."""
+    names = []
+    for entry in sorted(os.scandir(store), key=lambda e: e.name):
+        if entry.name.startswith(".") or entry.name == "bin" or not entry.is_dir():
+            continue
+        if os.path.isdir(os.path.join(entry.path, "projects")):
+            names.append(entry.name)
+    return names
+
+
+def index_transcripts(store, names):
+    """{session id: [(account, folder, path)]} for each real <account>/projects/<folder>/<id>.jsonl."""
+    found = {}
+    for acct in names:
+        projects = os.path.join(store, acct, "projects")
+        for folder in sorted(os.listdir(projects)):
+            try:
+                files = os.listdir(os.path.join(projects, folder))
+            except OSError:
+                continue
+            for name in files:
+                if not (name.endswith(".jsonl") and UUID_RE.fullmatch(name[:-6])):
+                    continue
+                path = Path(projects, folder, name)
+                try:
+                    if stat.S_ISREG(os.lstat(path).st_mode):
+                        found.setdefault(name[:-6], []).append((acct, folder, path))
+                except OSError:
+                    pass
+    return found
+
+
+def orca_session_ids(db):
+    """Claude session ids of Orca's chats, from its session DB, opened read-only."""
+    import sqlite3
+    import urllib.parse
+    if not os.path.isfile(db):
+        raise CheckError(f"Orca session DB not found: {db}")
+    ids = set()
+    try:
+        con = sqlite3.connect(f"file:{urllib.parse.quote(db)}?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "select adopted_native_id, record_json from agent_session_records").fetchall()
+        finally:
+            con.close()
+        for native, record_json in rows:
+            if isinstance(native, str):
+                ids.add(native)
+            for link in json.loads(record_json or "{}").get("providerHandleChain") or []:
+                sid = (link.get("handle") or {}).get("sessionId")
+                if isinstance(sid, str):
+                    ids.add(sid)
+    except (sqlite3.Error, ValueError, AttributeError, TypeError) as exc:
+        raise CheckError(f"Orca session DB layout not recognised ({exc}): {db}")
+    return sorted(i for i in ids if UUID_RE.fullmatch(i))
+
+
+def classify(entries, store, default):
+    """(status, source) for one session id's transcripts; source is (account, folder, path)."""
+    if not entries:
+        return "not found", None
+    others = [e for e in entries if e[0] != default]
+    if not others:
+        return "default only", None
+    src = others[0]
+    if any(not _same_file(src[2], e[2]) for e in others[1:]):
+        return "conflict", src           # distinct copies in several accounts
+    target = Path(store, default, "projects", src[1], src[2].name)
+    if os.path.lexists(target.parent) and not stat.S_ISDIR(os.lstat(target.parent).st_mode):
+        return "conflict", src           # Orca rejects a symlinked folder
+    if os.path.lexists(target):
+        return ("linked" if _is_twin(src[2], target) else "conflict"), src
+    if any(e[0] == default for e in entries):
+        return "conflict", src           # the default account has this id in another folder
+    return "needs link", src
+
+
+def remove_links(store, default):
+    """Remove the default account's names that have a twin in another account. Not the DB."""
+    others = [a for a in accounts(store) if a != default]
+    projects = Path(store, default, "projects")
+    removed = failed = 0
+    for folder in sorted(os.listdir(projects)) if projects.is_dir() else []:
+        fdir = projects / folder
+        if fdir.is_symlink() or not fdir.is_dir():
+            continue
+        for name in sorted(os.listdir(fdir)):
+            if not (name.endswith(".jsonl") and UUID_RE.fullmatch(name[:-6])):
+                continue
+            path = fdir / name
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink < 2:
+                continue
+            twin = next((a for a in others
+                         if _is_twin(path, Path(store, a, "projects", folder, name))), None)
+            if twin is None:
+                continue
+            try:
+                os.unlink(path)
+            except OSError as exc:
+                failed += 1
+                print(f"error: {folder}/{name}: {exc}", file=sys.stderr)
+                continue
+            removed += 1
+            log("unlinked", twin, name[:-6], folder)
+            print(f"unlinked  {folder}/{name}  (still in {twin})")
+    print(f"summary: {removed} unlinked")
+    return 1 if failed else 0
+
+
+def check(argv):
+    import argparse
+    ap = argparse.ArgumentParser(
+        prog="claude-history-link check",
+        description="Report which of Orca's chats the default account can reopen.")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="create the missing links")
+    mode.add_argument("--remove-links", action="store_true",
+                      help="remove every link in the default account (keeps the other name)")
+    ap.add_argument("--db", default=os.path.expanduser(ORCA_DB), help="Orca's session DB")
+    args = ap.parse_args(argv)
+
+    store = Path(os.path.realpath(store_dir(os.environ)))
+    default = default_account(store)
+    if default is None:
+        print(f"error: no usable default account in {store}/.default", file=sys.stderr)
+        return 2
+    if args.remove_links:
+        return remove_links(store, default)
+    try:
+        ids = orca_session_ids(args.db)
+    except CheckError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    index = index_transcripts(store, accounts(store))
+    rows, todo = [], []
+    for sid in ids:
+        entries = index.get(sid, [])
+        status, src = classify(entries, store, default)
+        where = ",".join(sorted({e[0] for e in entries})) or "-"
+        folder = src[1] if src else (entries[0][1] if entries else "-")
+        rows.append((STATUSES.index(status), status, sid, where, folder))
+        if status == "needs link":
+            todo.append(src)
+    for _, status, sid, where, folder in sorted(rows):
+        print(f"{status:<12}  {sid}  {where}  {folder}")
+
+    failed = 0
+    if args.apply:
+        for acct, folder, path in todo:
+            sid = path.name[:-6]
+            result = link_one(path, Path(store, default, "projects", folder, path.name))
+            if result != "already":
+                log(result, acct, sid, folder)
+            if result not in ("linked", "already"):
+                failed += 1
+            print(f"apply: {result}  {sid}  {folder}")
+    counts = {s: sum(1 for r in rows if r[1] == s) for s in STATUSES}
+    print("summary: " + ", ".join(f"{counts[s]} {s}" for s in STATUSES))
+    return 1 if failed else 0
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["hook"]:
+        try:
+            hook(sys.stdin.read(), os.environ)
+        except BaseException:
+            pass
+        return 0
+    if argv[:1] == ["check"]:
+        return check(argv[1:])
+    print("usage: claude-history-link hook | check [--apply | --remove-links] [--db PATH]",
+          file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

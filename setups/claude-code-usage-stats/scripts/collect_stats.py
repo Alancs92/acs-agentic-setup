@@ -78,6 +78,14 @@ def _store_error(raw, store, accounts):
     return None
 
 
+def _default_account(store):
+    """The router's default account (<store>/.default), or None."""
+    try:
+        return (store / ".default").read_text(encoding="utf-8").strip() or None
+    except (OSError, UnicodeError):
+        return None
+
+
 def main(argv=None):
     args = parse_args(argv)
     out_dir = Path(args.out).expanduser()
@@ -103,7 +111,8 @@ def main(argv=None):
 
     stats = aggregate.build_stats(
         accounts, store_label=str(store), since=args.since, until=args.until,
-        cache=parse_cache, timezone_name=_local_timezone_name(), on_progress=progress)
+        cache=parse_cache, timezone_name=_local_timezone_name(), on_progress=progress,
+        default_account=_default_account(store))
 
     if parse_cache:
         parse_cache.save()
