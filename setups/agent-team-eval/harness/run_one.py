@@ -39,7 +39,7 @@ from harness.launch import (
     start_run,
     write_status,
 )
-from harness.watch import watch_run
+from harness.watch import MANAGED_SETTINGS, watch_run
 
 ARCHITECTURES_DIR = Path(__file__).resolve().parent.parent / "architectures"
 
@@ -143,10 +143,21 @@ OUTCOMES = ("ran", "refused")
 _WORD = re.compile(r"^[a-z][a-z-]{0,31}$")
 
 
+STARTUP_DIALOGS = {
+    MANAGED_SETTINGS: "held at the managed-settings approval dialog, which runs never answer",
+}
+"""What the `finished` line says for a startup dialog the watcher recognised (status.json's
+startup_dialog). Fixed text: any other value prints nothing."""
+
+
 def finished_detail(status: dict) -> str:
-    """The `finished` line: the status, the error count and the first error's JSON path. Never
-    the reason or an error message: those can quote what the run wrote (review 5, B2)."""
+    """The `finished` line: the status, the error count and the first error's JSON path, or a
+    startup dialog from STARTUP_DIALOGS. Never the reason or an error message: those can quote
+    what the run wrote (review 5, B2)."""
     name = status.get("status") if status.get("status") in STATUSES else "<unlisted status>"
+    dialog = status.get("startup_dialog")
+    if isinstance(dialog, str) and dialog in STARTUP_DIALOGS:
+        return f"{name}, {STARTUP_DIALOGS[dialog]}"
     errors = status.get("errors") or []
     if not errors:
         return name

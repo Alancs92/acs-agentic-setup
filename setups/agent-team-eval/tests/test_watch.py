@@ -533,6 +533,39 @@ def test_a_trust_dialog_that_will_not_go_away_still_fails_the_launch_at_the_star
     assert run.elapsed() == pytest.approx(300, abs=5)
 
 
+MANAGED_SETTINGS_SCREEN = """ Managed settings require approval
+
+ Your organization has configured Claude Code to send telemetry to the destination below.
+
+ Telemetry destination:
+   · OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example/otlp
+
+ Only accept if you recognize this as your organization's telemetry collector.
+
+ ❯ No, exit Claude Code
+   Yes, I trust these settings
+
+ enter to select · esc to exit
+"""
+
+
+def test_the_managed_settings_dialog_fails_the_launch_at_once_and_gets_no_keys(run):
+    """Approving the org's managed settings is the owner's call. A run that shows the dialog
+    meets settings the owner has not approved for runs: the watcher presses nothing and fails
+    the launch at once (smoke run r-39f0dcc3 waited out the startup limit)."""
+    (run.target.run_dir / "events.jsonl").unlink()
+    run.session.screen = MANAGED_SETTINGS_SCREEN
+
+    status = run.watch()
+
+    assert status["status"] == "failed"
+    assert status["startup_dialog"] == "managed-settings"
+    assert status["reason"].startswith("a startup dialog asks to approve the organization's managed settings")
+    assert "never answers" in status["reason"]
+    assert run.session.keys == []
+    assert run.elapsed() < 30
+
+
 # --- permission and input prompts ------------------------------------------------------------
 
 

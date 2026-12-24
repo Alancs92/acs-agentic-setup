@@ -457,8 +457,8 @@ What happens, in order:
    points at an empty dir made for the run, `<data_dir>/gh-config/<run-id>/` (outside the
    checkout), so `gh` finds no login. The harness's own git (making the checkout) runs in
    the harness's environment and is not affected.
-5. **Watch.** Every `poll_seconds` the watcher reads the run dir. It reads the screen for
-   one thing only, the folder trust dialog (below).
+5. **Watch.** Every `poll_seconds` the watcher reads the run dir. It reads the screen only
+   at startup, for the folder trust dialog and the managed settings dialog (below).
 6. **Finish.** Claude Code writes its closing message after `result.json`, on its way out.
    So when `result.json` has appeared, the watcher types `/exit` and waits until the claude
    process has ended, or no transcript has grown for twice `poll_seconds`, at most 60
@@ -491,6 +491,13 @@ screen. When it shows "Yes, I trust this folder", the watcher presses Down and E
 only Enter if "Yes" is already chosen) and records a `startup-dialog` event. This is not
 an interruption: every run gets it.
 
+**The managed settings dialog.** When a login's organization manages Claude Code's settings
+(for example, environment variables that send telemetry to its collector), an interactive
+session asks to approve them first ("Managed settings require approval"), with "No, exit"
+chosen. The watcher never answers this dialog: approving is your call. If a run shows it, the
+run fails at once with `startup_dialog: "managed-settings"` in its `status.json`, and the
+`finished` line names the dialog.
+
 **Agent-team state.** Claude Code names a team `session-<first 8 characters of the lead's
 session id>` and ignores a name given in the brief. It keeps the team's config and task
 list in `teams/` and `tasks/` under the login's config dir. The harness finds them by the
@@ -511,7 +518,7 @@ A run ends in one of these states:
 | `done` | `result.json` matches `architectures/result.schema.json`. The harness adds `architecture`. |
 | `invalid-output` | `result.json` does not match, 10 seconds after it appeared (or at once if the session has ended). Scores as a fail. |
 | `stuck` | The run needed someone a second time, or `stuck_minutes` passed without a result. Partial transcripts are kept. |
-| `failed` | The session ended with no result, or no hook fired in the first 5 minutes. |
+| `failed` | The session ended with no result, the managed settings dialog showed, or no hook fired in the first 5 minutes. |
 
 `stuck` and `failed` runs also keep `pane.txt`, the last screen. The usual cause of a
 `failed` launch is a startup dialog the watcher does not answer. Runs no longer use

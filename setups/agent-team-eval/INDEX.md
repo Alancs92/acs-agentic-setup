@@ -45,7 +45,7 @@ work content. `tests/test_docs.py` fails when a module or test file below has no
 | [`harness/held.py`](harness/held.py) | Held runs: a run whose processes outlived the finish. Its status is recorded in the data dir, not the run dir, and every status reader asks `status_of` first. |
 | [`harness/checkout.py`](harness/checkout.py) | The per-run checkout: only the task's head and base, no remote. |
 | [`harness/settings.py`](harness/settings.py) | The run's `settings.json`: its hooks, the status line, and the paths the guard covers. |
-| [`harness/watch.py`](harness/watch.py) | Watches a run until it ends: result, trust dialog, prompts, idle waits, time limit; then cleans up. |
+| [`harness/watch.py`](harness/watch.py) | Watches a run until it ends: result, startup dialogs, prompts, idle waits, time limit; then cleans up. |
 | [`harness/metrics.py`](harness/metrics.py) | A run's cost: wall-clock, tokens per message id, agents, teammate messages, quota change. Finds transcripts. |
 | [`harness/round.py`](harness/round.py) | The round plan (task by task, seeded) and its resumable state. |
 | [`harness/quota.py`](harness/quota.py) | Quota readings (status-line snapshots, a probe) and the per-night gate before each run. |

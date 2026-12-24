@@ -752,6 +752,19 @@ def test_event_lines_print_only_listed_names(event, line):
     assert run_one.describe(event) == line
 
 
+@pytest.mark.parametrize("status, line", [
+    ({"status": "failed", "startup_dialog": "managed-settings"},
+     "failed, held at the managed-settings approval dialog, which runs never answer"),
+    ({"status": "failed", "startup_dialog": "run this: x"}, "failed"),
+    ({"status": "failed"}, "failed"),
+])
+def test_the_finished_line_names_only_a_startup_dialog_the_harness_lists(status, line):
+    """The reason stays off the line (review 5, B2); a dialog the watcher recognised is a fixed name."""
+    from harness import run_one
+
+    assert run_one.finished_detail(status) == line
+
+
 def test_the_alert_line_prints_an_odd_tool_name_as_unlisted(world, tmux, monkeypatch, capsys):
     import argparse
 

@@ -1,7 +1,7 @@
 """Watch one running run until it ends, then close it and save what it left (R1, R2).
 
 The watcher decides from files in the run dir. It reads the screen for one thing only:
-the folder trust dialog at startup. Each poll, in this order:
+the startup dialogs (folder trust, managed settings). Each poll, in this order:
 
   1. A `stuck` event (a second interruption): the run is `stuck`.
   2. result.json valid against the schema: `done`. Not valid, and still not valid after
@@ -10,7 +10,10 @@ the folder trust dialog at startup. Each poll, in this order:
      screen. If it shows the folder trust dialog ("Yes, I trust this folder"; the default
      is "No, exit"), move to "Yes" and press Enter, and record a `startup-dialog` event.
      Every run gets this dialog (each checkout is a new folder), so it is not an
-     interruption. If the dialog is still there 15 s later, try again.
+     interruption. If the dialog is still there 15 s later, try again. If the screen shows
+     the managed settings dialog instead ("Managed settings require approval"), press
+     nothing: the run is `failed` at once, with `startup_dialog` and a reason that says runs
+     on the login have no approval of them (MANAGED_SETTINGS_DIALOG).
   4. A `prompt` notification (a permission or input prompt) not yet handled: press Escape,
      type the auto-reply and Enter, and record an interruption (source prompt). If the run
      already had one: `stuck`. `idle` notifications are only recorded.
@@ -104,6 +107,14 @@ class Session(Protocol):
 
 TRUST_DIALOG = "Yes, I trust this folder"
 """Text of the folder trust dialog's accept option (Claude Code 2.1.352, seen in the smoke test)."""
+MANAGED_SETTINGS_DIALOG = "Managed settings require approval"
+"""Title of the dialog that asks to approve the organization's managed settings (env that
+redirects telemetry). It shows when the config dir holds no approval of their current values
+(Claude Code 2.1.354, smoke run r-39f0dcc3). Approving is the owner's call: the watcher never
+answers it, so the run fails at once and says so."""
+MANAGED_SETTINGS = "managed-settings"  # status.json's startup_dialog for it (run_one.finished_detail names it)
+MANAGED_SETTINGS_REASON = ("a startup dialog asks to approve the organization's managed settings: runs on this login "
+                           "have no approval of their current values, and the watcher never answers it (see pane.txt)")
 _CURSOR = "❯"
 STARTUP_DIALOG = "startup-dialog"
 _DIALOG_RETRY_SECONDS = 15
@@ -189,7 +200,8 @@ def watch_run(
 
         hooks_fired = any(e.get("kind") != STARTUP_DIALOG for e in run_events)
         if not hooks_fired and now - started_at < dialog_seconds:
-            _accept_trust_dialog(run_dir, run_events, session, now)
+            if _accept_trust_dialog(run_dir, run_events, session, now) == MANAGED_SETTINGS:
+                return finish("failed", now, startup_dialog=MANAGED_SETTINGS, reason=MANAGED_SETTINGS_REASON)
 
         for prompt in _unhandled_prompts(run_events):
             outcome = events.count_interruption(run_dir, "prompt", prompt.get("session_id"), ref=prompt.get("ts"), now=now)
@@ -260,21 +272,25 @@ def _waiting_since(run, run_events: list[dict], locators) -> float | None:
     return max(marks)
 
 
-def _accept_trust_dialog(run_dir: Path, run_events: list[dict], session: Session, now: float) -> None:
-    """If the screen shows the folder trust dialog, choose "Yes" and record it."""
+def _accept_trust_dialog(run_dir: Path, run_events: list[dict], session: Session, now: float) -> str | None:
+    """If the screen shows the folder trust dialog, choose "Yes" and record it. Returns the
+    startup dialog seen: "trust", MANAGED_SETTINGS (answered by no one: no key is pressed) or None."""
     last = max((e["ts"] for e in run_events if e.get("kind") == STARTUP_DIALOG and isinstance(e.get("ts"), (int, float))), default=None)
     if last is not None and now - last < _DIALOG_RETRY_SECONDS:
-        return
+        return None
     try:
         screen = session.capture()
     except Exception:  # the screen is a hint; a failed capture just means no dialog seen
-        return
+        return None
+    if MANAGED_SETTINGS_DIALOG in screen:
+        return MANAGED_SETTINGS
     lines = [line for line in screen.splitlines() if TRUST_DIALOG in line]
     if not lines:
-        return
+        return None
     keys = ("Enter",) if _CURSOR in lines[0] else ("Down", "Enter")
     if _deliver(session, *keys):
         events.append(run_dir, {"kind": STARTUP_DIALOG, "dialog": "trust", "keys": list(keys)}, now=now)
+    return "trust"
 
 
 def _unhandled_prompts(run_events: list[dict]) -> list[dict]:
