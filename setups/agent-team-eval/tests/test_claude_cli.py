@@ -10,6 +10,7 @@ import pytest
 
 from harness.claude_cli import NoLoginError, ReplyError, headless_env, pick_login, reply_text
 from harness.config import Login, load_config
+from harness.launch import ENV_ALLOWLIST, session_env
 
 TWO_LOGINS = """\
 data_dir = "{data_dir}"
@@ -100,20 +101,51 @@ def _login(tmp_path, token_text=None):
 
 
 def test_a_headless_call_on_a_token_file_login_gets_that_login_s_token(tmp_path):
-    env = headless_env(_login(tmp_path, "the-login-s\n"), ("CLAUDE_CODE_OAUTH_TOKEN",),
-                       {"PATH": "/bin", "CLAUDE_CODE_OAUTH_TOKEN": "the-harness-s"})
+    env = headless_env(_login(tmp_path, "the-login-s\n"), {"PATH": "/bin", "CLAUDE_CODE_OAUTH_TOKEN": "the-harness-s"})
 
     assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "the-login-s"
     assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "cfg") and env["PATH"] == "/bin"
 
 
 def test_a_headless_call_on_a_keychain_login_gets_no_token(tmp_path):
-    env = headless_env(_login(tmp_path), ("CLAUDE_CODE_OAUTH_TOKEN",), {"CLAUDE_CODE_OAUTH_TOKEN": "the-harness-s"})
+    env = headless_env(_login(tmp_path), {"CLAUDE_CODE_OAUTH_TOKEN": "the-harness-s"})
 
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
 
 
 def test_an_empty_token_file_is_refused_without_its_value(tmp_path):
     with pytest.raises(ValueError, match="is empty") as refused:
-        headless_env(_login(tmp_path, " \n"), (), {})
+        headless_env(_login(tmp_path, " \n"), {})
     assert str(tmp_path / "login.token") in str(refused.value)
+
+
+# A headless call's environment is built from an allowlist, as a run's session is
+# (launch.session_env). The harness's own environment may carry a parent Claude Code's plugin
+# dirs and messaging token, another tool's hook tokens, and any ANTHROPIC_* or provider switch
+# the owner set; a denylist misses whichever it does not name.
+
+HARNESS_ENV = {
+    "PATH": "/bin", "HOME": "/home/owner", "LANG": "en_AU.UTF-8", "LC_ALL": "en_AU.UTF-8",
+    "ANTHROPIC_BASE_URL": "http://elsewhere.invalid", "ANTHROPIC_API_KEY": "not-the-login-s",
+    "ANTHROPIC_CUSTOM_HEADERS": "x: y", "CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_USE_VERTEX": "1",
+    "CLAUDE_CODE_PLUGIN_DIRS": "/owner/plugins", "CLAUDE_CODE_MESSAGING_TOKEN": "m", "CLAUDE_EFFORT": "max",
+    "CLAUDECODE": "1", "GH_TOKEN": "g", "SSH_AUTH_SOCK": "/tmp/agent", "NODE_OPTIONS": "--require /x.js",
+    "ORCA_AGENT_HOOK_TOKEN": "o",
+}
+
+
+def test_a_headless_call_gets_only_the_allowlist_and_the_login(tmp_path):
+    env = headless_env(_login(tmp_path), HARNESS_ENV)
+
+    assert env == {"PATH": "/bin", "HOME": "/home/owner", "LANG": "en_AU.UTF-8", "LC_ALL": "en_AU.UTF-8",
+                   "CLAUDE_CONFIG_DIR": str(tmp_path / "cfg"), "DISABLE_AUTOUPDATER": "1"}
+
+
+def test_no_anthropic_or_provider_variable_passes_even_if_the_allowlist_names_it(tmp_path, monkeypatch):
+    names = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX")
+    monkeypatch.setattr("harness.launch.ENV_ALLOWLIST", (*ENV_ALLOWLIST, *names))
+
+    headless, session = headless_env(_login(tmp_path), HARNESS_ENV), session_env(HARNESS_ENV)
+
+    assert not set(names) & set(headless)
+    assert not set(names) & set(session)

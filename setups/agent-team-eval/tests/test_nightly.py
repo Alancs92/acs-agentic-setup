@@ -888,3 +888,46 @@ def test_the_loop_start_retries_held_runs(config, monkeypatch):
                             loop_stopped=stop, out=lambda line: None, clock=at(0))
 
     assert seen == [config, config]  # and again on the way out
+
+
+@pytest.mark.parametrize("still_alive", [[], [4242]])
+def test_a_lost_run_is_held_until_none_of_its_processes_is_left(config, monkeypatch, still_alive):
+    """A lost run whose processes outlive the kill keeps the network and its token: it is held
+    like a run that outlived its finish (retried at each start, the owner alerted). Once none
+    is left, its checkout goes and its run dir gets the harness's final status, not its own."""
+    from harness import held, sandbox
+
+    fake = FakeQuota(five_hour=0.75)
+    runs = StubRuns(config, fake)
+    night(config, runs, fake)  # one run, then the cap
+    rnd = only_round(config)
+    lost = rnd.runs[1]
+    rnd.start(lost, now=1.0)
+    rnd.save()
+    data, run_id = config.data_dir, lost["run_id"]
+    run_dir = data / "runs" / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "status.json").write_text('{"status": "done"}')  # written by the lost run itself
+    (data / "checkouts" / run_id).mkdir(parents=True)
+    profile = sandbox.profile_path(data, run_id)
+    sandbox.write_profile(profile, "(version 1)\n")
+    monkeypatch.setattr(nightly.Tmux, "kill_server", lambda self: None)
+    monkeypatch.setattr(nightly.sandbox, "reap",
+                        lambda processes, **kw: list(still_alive) if processes.marker == profile else [])
+    fake.five_hour = 0.0
+
+    nightly.run_nightly(config, run_fn=runs, read_quota=fake.read, judge=Steps().judge, report=Steps().report,
+                        out=lambda line: None)
+
+    assert runs.calls[1][3] == f"{lost['slot']}-a2"  # it runs again either way
+    assert held.status_of(run_dir)["status"] == "failed"
+    if still_alive:
+        assert held.held(data) == [run_id]
+        assert json.loads((run_dir / "status.json").read_text()) == {"status": "done"}  # not touched while alive
+        assert (data / "checkouts" / run_id).exists() and profile.exists()
+        alerts = json.loads((data / "rounds" / rnd.id / notify.ALERTS_FILE).read_text())
+        assert notify.dedupe_key("held", run_id) in alerts
+    else:
+        assert held.held(data) == []
+        assert "loop that stopped" in json.loads((run_dir / "status.json").read_text())["reason"]
+        assert not (data / "checkouts" / run_id).exists() and not profile.exists()

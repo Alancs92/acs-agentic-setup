@@ -47,14 +47,19 @@ def harness_cwd(data_dir: Path, prefix: str) -> Iterator[Path]:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def headless_env(login: Login, unset: tuple[str, ...], source: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The environment of a headless call on `login`: the harness's own, less `unset`, with
-    the login's CLAUDE_CONFIG_DIR, and for a token_file login its token (a setup-token login
-    has no Keychain item to fall back on). The token is never logged; an empty file is
-    refused by path only."""
-    source = os.environ if source is None else source
-    env = {key: value for key, value in source.items() if key not in unset}
+def headless_env(login: Login, source: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment of a headless call on `login`, built from an allowlist as a run's
+    session is (launch.session_env: ENV_ALLOWLIST and LC_*, never NEVER_PASSED or an
+    ANTHROPIC_* or CLAUDE_CODE_USE_* variable). Add the login's CLAUDE_CONFIG_DIR,
+    DISABLE_AUTOUPDATER, and for a token_file login its token (a setup-token login has no
+    Keychain item to fall back on). The harness's own environment may hold a parent Claude
+    Code's plugin dirs and messaging token, or another tool's hook tokens: a denylist misses
+    whatever it does not name. The token is never logged; an empty file is refused by path only."""
+    from harness.launch import session_env  # launch is heavy; only headless calls need it
+
+    env = session_env(os.environ if source is None else source)
     env["CLAUDE_CONFIG_DIR"] = str(login.config_dir)
+    env["DISABLE_AUTOUPDATER"] = "1"  # a headless call never updates claude_bin behind the pin
     if login.token_file is not None:
         token = Path(login.token_file).read_text().strip()
         if not token:

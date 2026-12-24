@@ -354,12 +354,11 @@ cat "$ATE_STUB_DIR/reply"
 @pytest.fixture
 def stub_claude(world, tmp_path, monkeypatch):
     config, _, _ = world
-    config.claude_bin.parent.mkdir(parents=True, exist_ok=True)
-    config.claude_bin.write_text(STUB_CLAUDE)
-    config.claude_bin.chmod(config.claude_bin.stat().st_mode | stat.S_IXUSR)
     stub_dir = tmp_path / "stub"
     stub_dir.mkdir()
-    monkeypatch.setenv("ATE_STUB_DIR", str(stub_dir))
+    config.claude_bin.parent.mkdir(parents=True, exist_ok=True)
+    config.claude_bin.write_text(STUB_CLAUDE.replace("$ATE_STUB_DIR", str(stub_dir)))  # no env var reaches it
+    config.claude_bin.chmod(config.claude_bin.stat().st_mode | stat.S_IXUSR)
     plan = {"patch": "--- a/x\n+++ b/x\n", "finding": {"severity": "critical", "file": "x", "line": 3,
                                                         "title": "Auth skipped", "description": "d"}}
     reply = {"type": "result", "subtype": "success", "is_error": False, "result": "```json\n" + json.dumps(plan) + "\n```"}
@@ -418,17 +417,21 @@ def test_a_token_file_login_s_planter_gets_its_token_and_a_keychain_login_s_gets
     assert env["CLAUDE_CONFIG_DIR"] == str(login.config_dir)
 
 
-def test_the_default_planter_drops_variables_that_would_bypass_the_login_or_the_effort(stub_claude, monkeypatch):
+def test_the_default_planter_passes_only_the_allowlist(stub_claude, monkeypatch):
+    """An API key would bypass the login's data-class check (R5) and an effort variable would
+    beat --effort; any other harness variable is not the planter's either."""
     config, stub_dir = stub_claude
     monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-real-key")
     monkeypatch.setenv("CLAUDE_CODE_EFFORT_LEVEL", "low")
-    monkeypatch.setenv("ATE_KEEP_ME", "yes")
+    monkeypatch.setenv("ATE_NOT_THE_PLANTER_S", "yes")
+    for name in ("ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_MESSAGING_TOKEN"):
+        monkeypatch.setenv(name, "set-in-the-harness-s-environment")
 
     claude_planter(config)(PlantRequest(task_id="t-1", data_class="work-code", change=""))
 
     names = {line.split("=", 1)[0] for line in (stub_dir / "env").read_text().splitlines() if "=" in line}
-    assert "ANTHROPIC_API_KEY" not in names and "CLAUDE_CODE_EFFORT_LEVEL" not in names
-    assert {"ATE_KEEP_ME", "CLAUDE_CONFIG_DIR"} <= names
+    assert not {"ANTHROPIC_API_KEY", "CLAUDE_CODE_EFFORT_LEVEL", "ATE_NOT_THE_PLANTER_S", *("ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_MESSAGING_TOKEN")} & names
+    assert {"CLAUDE_CONFIG_DIR", "DISABLE_AUTOUPDATER"} <= names
 
 
 def test_the_default_planter_refuses_a_class_no_login_may_see(stub_claude):

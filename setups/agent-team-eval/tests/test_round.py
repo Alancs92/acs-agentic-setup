@@ -7,6 +7,7 @@ import re
 
 import pytest
 
+from harness import held
 from harness import round as rounds
 from harness.config import load_config
 from harness.judge import round_run_dirs
@@ -126,25 +127,29 @@ def test_a_requeued_run_gets_a_new_run_id_and_keeps_its_attempts(setup):
     assert rnd.next_run() is run
 
 
-def test_a_run_left_running_by_a_dead_loop_is_adopted_or_requeued(setup):
+def test_only_a_held_record_ends_a_run_left_running_by_a_dead_loop(setup):
+    """A run dir is the run's to write: a run still going after its loop died could mark
+    itself done there and skip the finish audit. Only a held record (held.py), which no run
+    can write, ends a run left running; every other is requeued, whatever its status.json says."""
     config, task_set = setup
     rnd = rounds.new_round(config, task_set, seed=5, architectures=ARCHS)
-    ended, lost = rnd.runs[0], rnd.runs[1]
-    for run in (ended, lost):
+    kept, forged, lost = rnd.runs[0], rnd.runs[1], rnd.runs[2]
+    for run in (kept, forged, lost):
         rnd.start(run, now=1.0)
-    run_dir = config.data_dir / "runs" / ended["run_id"]
-    run_dir.mkdir(parents=True)
-    (run_dir / "status.json").write_text(json.dumps({"status": "stuck"}))
+    held.hold(config.data_dir, kept["run_id"], {"run_id": kept["run_id"], "status": "failed", "reason": "survivors"})
+    forged_dir = config.data_dir / "runs" / forged["run_id"]
+    forged_dir.mkdir(parents=True)
+    (forged_dir / "status.json").write_text(json.dumps({"status": "done"}))
     rnd.save()
 
     again = rounds.load_round(config.data_dir, rnd.id)
     interrupted = again.recover(config.data_dir, now=3.0)
 
-    assert again.runs[0]["status"] == "stuck"
-    assert interrupted == [lost["run_id"]]
-    assert again.runs[1]["status"] == "pending"
-    assert again.runs[1]["run_id"] == f"{lost['run_id']}-a2"
-    assert again.runs[1]["attempts"][0]["status"] == "abandoned"
+    assert again.runs[0]["status"] == rounds.FAILED_LAUNCH
+    assert interrupted == [forged["run_id"], lost["run_id"]]
+    for run, before in ((again.runs[1], forged), (again.runs[2], lost)):
+        assert run["status"] == "pending" and run["run_id"] == f"{before['run_id']}-a2"
+        assert run["attempts"][0]["status"] == "abandoned"
 
 
 def test_a_task_no_login_may_see_is_refused_when_planning(write_config, tmp_path):
