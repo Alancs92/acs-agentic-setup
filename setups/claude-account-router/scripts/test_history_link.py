@@ -465,6 +465,19 @@ class Installer(HistoryLinkCase):
         self.assertIn("run: claude-acs mirror terradev", p.stdout)
         self.assertEqual(self.entries("personal"), [self.want])
 
+    def test_mirror_conflicts_do_not_block_sync(self):
+        # A memory folder that is real on both accounts is left alone by a sync: report it,
+        # but sync the hook.
+        both = [self.store / a / "projects" / "-y" / "memory" for a in ("personal", "terradev")]
+        for mem in both:
+            mem.mkdir(parents=True)
+            (mem / "MEMORY.md").write_text(f"- {mem.parts[-4]}\n")
+        out = self.install().stdout
+        self.assertEqual(self.entries("terradev"), [self.want])
+        self.assertIn("projects/-y/memory is a real dir on both accounts", out)
+        for mem in both:
+            self.assertTrue(mem.is_dir() and not mem.is_symlink())
+
     def test_mirror_not_synced_when_settings_differ_besides_hook(self):
         self.settings("terradev").write_text('{\n  "theme": "dark"\n}\n')
         p = self.install(ok=False)

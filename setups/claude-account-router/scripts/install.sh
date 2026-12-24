@@ -146,11 +146,14 @@ def run_mirror(mirror, *flags):
     return lines
 
 def side_effects(mirror, source):
-    # What syncing the mirror would change besides the hook entry: a dry run of the mirror
-    # script (its change lines start with "·", its conflicts with "⚠️"), and its settings.json
-    # compared with what it would get (paths rewritten as mirror_account.rewrite_paths does).
-    notes = [l.strip() for l in run_mirror(mirror, "--dry-run") if l.strip().startswith(("·", "⚠️"))]
-    other = [n for n in notes if not n.startswith(("· update settings.json", "· create settings.json"))]
+    # (other changes, conflicts) a sync of the mirror would bring besides the hook entry: from a
+    # dry run of the mirror script (its change lines start with "·"; its conflicts start with
+    # "⚠️" and are left alone by a sync), and its settings.json compared with what it would get
+    # (paths rewritten as mirror_account.rewrite_paths does).
+    lines = [l.strip() for l in run_mirror(mirror, "--dry-run")]
+    conflicts = [l for l in lines if l.startswith("⚠️")]
+    other = [l for l in lines if l.startswith("·")
+             and not l.startswith(("· update settings.json", "· create settings.json"))]
     with open(os.path.join(store, source, "settings.json"), encoding="utf-8") as fh:
         text = fh.read()
     want = json.loads(text.replace(os.path.join(store, source) + os.sep,
@@ -160,7 +163,7 @@ def side_effects(mirror, source):
     keys = sorted(k for k in set(want) | set(have) if want.get(k) != have.get(k))
     if keys:
         other.append(f"settings.json keys besides the hook: {', '.join(keys)}")
-    return other
+    return other, conflicts
 
 # A mirror is synced only when the hook entry is all a sync would change. Otherwise the list
 # goes to the person, who runs `claude-acs mirror` if that is all right.
@@ -179,10 +182,10 @@ for mirror in sorted(m for m in mirrors if m in names):
     try:
         if not os.path.isfile(mirror_script):
             raise RuntimeError(f"{mirror_script} not found")
-        other = side_effects(mirror, source)
+        other, conflicts = side_effects(mirror, source)
         if other:
             say(mirror, f"not synced: syncing it from {source} would also change:")
-            for note in other:
+            for note in other + conflicts:
                 print(f"      {note}")
             say(mirror, f"run: claude-acs mirror {mirror} if that is all right, then re-run install.sh")
             failed = True
@@ -191,6 +194,8 @@ for mirror in sorted(m for m in mirrors if m in names):
         if not wanted(load(path)):
             raise RuntimeError("the mirror still differs after the sync")
         say(mirror, f"via mirror of {source} (synced its settings.json)")
+        for note in conflicts:
+            print(f"      {note} (left alone)")
     except (OSError, ValueError, RuntimeError) as exc:
         say(mirror, f"error: mirror sync failed ({exc}); run: claude-acs mirror {mirror}")
         failed = True

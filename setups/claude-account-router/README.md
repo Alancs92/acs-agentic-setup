@@ -188,7 +188,7 @@ Tests (fake `HOME`, fake accounts, fake `claude`; nothing live is touched):
 
 ```bash
 python3 setups/claude-account-router/scripts/test_claude_router.py   # 46 unit and shell tests
-python3 setups/claude-account-router/scripts/test_history_link.py    # 36 linker and installer tests
+python3 setups/claude-account-router/scripts/test_history_link.py    # 37 linker and installer tests
 setups/claude-account-router/scripts/e2e_orca.sh                     # Orca end to end, if installed
 ```
 
