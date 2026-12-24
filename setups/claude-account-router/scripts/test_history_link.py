@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""claude-history-link tests: fake HOME, fake account store; nothing live is touched.
+
+The linker runs as Claude Code runs it (`python3 -I <bin> hook`, JSON on stdin), so these
+are subprocess tests. Stdlib unittest only.
+Run: python3 setups/claude-account-router/scripts/test_history_link.py
+"""
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent          # setups/claude-account-router
+BIN = HERE / "bin" / "claude-history-link"
+
+SID = "9764b2af-b1cb-4912-bf6c-a385d018d8ef"
+SID2 = "1cc0009e-1bd2-4ff3-bb2d-3b10f83dac87"
+FOLDER = "-Users-x-orca-projects-management-personal"
+MARKERS = ("ORCA_STRUCTURED_SESSION", "ORCA_AGENT_SESSION_ID", "ORCA_USER_DATA_PATH",
+           "ORCA_PANE_KEY", "ORCA_WORKTREE_ID")
+
+
+def scrubbed_env():
+    """The caller's env without anything that could steer the linker.
+
+    These tests often run inside an Orca terminal, which already carries ORCA_* and
+    CLAUDE_* variables; left in, the "no Orca marker" tests would test nothing."""
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith(("ORCA_", "CLAUDE_", "XDG_"))}
+
+
+class HistoryLinkCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="history-link-test-")).resolve()
+        self.home = self.tmp / "home"
+        self.store = self.home / ".claude-accounts"
+        for acct in ("harrison", "personal", "minimal", "terradev"):
+            (self.store / acct / "projects").mkdir(parents=True)
+            (self.store / acct / "settings.json").write_text("{}\n")
+        (self.store / ".default").write_text("harrison\n")
+        self.log = self.home / ".local/state/claude-router/history-links.log"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # --- helpers ---------------------------------------------------------------
+    def base_env(self):
+        return {**scrubbed_env(), "HOME": str(self.home), "CLAUDE_ACCOUNT_STORE": str(self.store)}
+
+    def run_hook(self, payload, **env):
+        stdin = payload if isinstance(payload, str) else json.dumps(payload)
+        p = subprocess.run(["python3", "-I", str(BIN), "hook"], input=stdin, text=True,
+                           capture_output=True, env={**self.base_env(), **env}, timeout=30)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(p.stdout, "")
+        self.assertEqual(p.stderr, "")
+        return p
+
+    def transcript(self, acct, folder=FOLDER, sid=SID):
+        path = self.store / acct / "projects" / folder / f"{sid}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"type":"user"}\n')
+        return path
+
+    def payload(self, path, sid=SID):
+        return {"session_id": sid, "transcript_path": str(path), "cwd": "/x",
+                "hook_event_name": "Stop"}
+
+    def target(self, folder=FOLDER, sid=SID):
+        return self.store / "harrison" / "projects" / folder / f"{sid}.jsonl"
+
+    def personal_env(self, **extra):
+        return {"ORCA_STRUCTURED_SESSION": "1", "CLAUDE_CONFIG_DIR": str(self.store / "personal"),
+                **extra}
+
+    def log_lines(self, action=None):
+        if not self.log.exists():
+            return []
+        lines = self.log.read_text().splitlines()
+        return [l for l in lines if action is None or l.split(" ")[1] == action]
+
+    def all_named(self, sid=SID):
+        return sorted(p for p in self.tmp.rglob(f"{sid}.jsonl"))
+
+
+class Hook(HistoryLinkCase):
+    def test_env_is_scrubbed(self):
+        env = self.base_env()
+        self.assertFalse([k for k in env if k.startswith(("ORCA_", "CLAUDE_"))
+                          and k != "CLAUDE_ACCOUNT_STORE"])
+
+    def test_links_chat_view_chat(self):
+        src = self.transcript("personal")
+        self.run_hook(self.payload(src), **self.personal_env())
+        self.assertTrue(os.path.samefile(self.target(), src))
+        self.assertEqual(src.stat().st_nlink, 2)
+        linked = self.log_lines("linked")
+        self.assertEqual(len(linked), 1)
+        self.assertIn(f"session={SID}", linked[0])
+        self.assertIn("account=personal", linked[0])
+        self.assertIn(f"folder={FOLDER}", linked[0])
+
+    def test_each_marker_alone_links(self):
+        for i, marker in enumerate(MARKERS):
+            with self.subTest(marker=marker):
+                sid = f"0000000{i}-0000-4000-8000-000000000000"
+                src = self.transcript("personal", sid=sid)
+                self.run_hook(self.payload(src, sid), **{
+                    marker: "x", "CLAUDE_CONFIG_DIR": str(self.store / "personal")})
+                self.assertTrue(os.path.samefile(self.target(sid=sid), src))
+
+    def test_second_run_is_silent_noop(self):
+        src = self.transcript("personal")
+        self.run_hook(self.payload(src), **self.personal_env())
+        self.run_hook(self.payload(src), **self.personal_env())
+        self.assertEqual(len(self.log_lines("linked")), 1)
+        self.assertEqual(len(self.log_lines()), 1)
+
+    def test_skips_without_orca_marker(self):
+        src = self.transcript("personal")
+        self.run_hook(self.payload(src), CLAUDE_CONFIG_DIR=str(self.store / "personal"))
+        self.assertFalse(self.target().exists())
+
+    def test_skips_default_account(self):
+        src = self.transcript("harrison")
+        self.run_hook(self.payload(src), ORCA_STRUCTURED_SESSION="1",
+                      CLAUDE_CONFIG_DIR=str(self.store / "harrison"))
+        self.assertEqual(self.all_named(), [src])
+        self.assertEqual(src.stat().st_nlink, 1)
+
+    def test_skips_config_dir_outside_store(self):
+        outside = self.home / ".claude"
+        src = outside / "projects" / FOLDER / f"{SID}.jsonl"
+        src.parent.mkdir(parents=True)
+        src.write_text("{}\n")
+        self.run_hook(self.payload(src), ORCA_STRUCTURED_SESSION="1", CLAUDE_CONFIG_DIR=str(outside))
+        self.run_hook(self.payload(src), ORCA_STRUCTURED_SESSION="1")      # unset
+        self.assertFalse(self.target().exists())
+        self.assertEqual(self.log_lines(), [])
+
+    def test_trailing_slash_config_dir_links(self):
+        src = self.transcript("personal")
+        self.run_hook(self.payload(src), **self.personal_env(
+            CLAUDE_CONFIG_DIR=str(self.store / "personal") + "/"))
+        self.assertTrue(os.path.samefile(self.target(), src))
+
+    def test_skips_bad_session_id(self):
+        for sid in ("abc", "../../x", SID.upper()):
+            with self.subTest(sid=sid):
+                src = self.transcript("personal", sid=sid if "/" not in sid else "abc")
+                self.run_hook(self.payload(src, sid), **self.personal_env())
+        self.assertEqual(list((self.store / "harrison" / "projects").iterdir()), [])
+
+    def test_skips_path_outside_projects(self):
+        other = self.store / "personal" / "other" / f"{SID}.jsonl"
+        other.parent.mkdir(parents=True)
+        other.write_text("{}\n")
+        self.run_hook(self.payload(other), **self.personal_env())
+        wrong_name = self.transcript("personal", sid=SID2)
+        self.run_hook(self.payload(wrong_name, SID), **self.personal_env())
+        real = self.tmp / "elsewhere.jsonl"
+        real.write_text("{}\n")
+        link = self.store / "personal" / "projects" / FOLDER / f"{SID}.jsonl"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(real)
+        self.run_hook(self.payload(link), **self.personal_env())
+        self.assertEqual(list((self.store / "harrison" / "projects").iterdir()), [])
+
+    def test_bad_stdin(self):
+        for stdin in ("", "not json", "[]", json.dumps({"session_id": 5})):
+            with self.subTest(stdin=stdin):
+                self.run_hook(stdin, **self.personal_env())
+        self.assertEqual(self.log_lines(), [])
+
+    def test_creates_missing_folder_0700(self):
+        src = self.transcript("personal")
+        self.run_hook(self.payload(src), **self.personal_env())
+        st = os.lstat(self.target().parent)
+        self.assertTrue(stat.S_ISDIR(st.st_mode))
+        self.assertEqual(st.st_mode & 0o777, 0o700)
+
+    def test_symlink_in_folder_place_skips(self):
+        src = self.transcript("personal")
+        aside = self.tmp / "aside"
+        aside.mkdir()
+        (self.store / "harrison" / "projects" / FOLDER).symlink_to(aside)
+        self.run_hook(self.payload(src), **self.personal_env())
+        self.assertEqual(list(aside.iterdir()), [])
+        self.assertEqual(len(self.log_lines("skip-folder")), 1)
+
+    def test_conflict_left_alone(self):
+        src = self.transcript("personal")
+        tgt = self.target()
+        tgt.parent.mkdir(parents=True)
+        tgt.write_text("different\n")
+        self.run_hook(self.payload(src), **self.personal_env())
+        self.assertEqual(tgt.read_text(), "different\n")
+        self.assertFalse(os.path.samefile(tgt, src))
+        self.assertEqual(len(self.log_lines("conflict")), 1)
+
+    def test_symlink_at_target_is_conflict(self):
+        # Orca's lstat test rejects a symlinked file, so it doesn't count as linked.
+        src = self.transcript("personal")
+        tgt = self.target()
+        tgt.parent.mkdir(parents=True)
+        tgt.symlink_to(src)
+        self.run_hook(self.payload(src), **self.personal_env())
+        self.assertTrue(tgt.is_symlink())
+        self.assertEqual(len(self.log_lines("conflict")), 1)
+
+    def test_default_file_variants(self):
+        src = self.transcript("personal")
+        (self.store / ".default").write_text("harrison  \n")
+        self.run_hook(self.payload(src), **self.personal_env())
+        self.assertTrue(os.path.samefile(self.target(), src))
+
+        src2 = self.transcript("personal", sid=SID2)
+        (self.store / ".default").unlink()
+        self.run_hook(self.payload(src2, SID2), **self.personal_env())
+        (self.store / ".default").write_text("../evil\n")
+        (self.store.parent / "evil" / "projects").mkdir(parents=True)
+        self.run_hook(self.payload(src2, SID2), **self.personal_env())
+        self.assertEqual(self.all_named(SID2), [src2])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""claude-history-link: let Orca reopen chats that claude-router ran on another account.
+
+Orca reopens every Claude chat on one account (the default) and refuses when the chat's
+history file is only in another account. This gives that file a second name (a hard link)
+in the default account's matching projects/ folder. Same file, no copy, no extra disk.
+
+  claude-history-link hook    Claude Code Stop hook. Silent, always exits 0.
+
+Stdlib only; run with `python3 -I`. It never reads a history file's contents.
+"""
+import json
+import os
+import re
+import stat
+import sys
+import time
+from pathlib import Path
+
+# Any one of these means the launch came from Orca: the chat view gets the first three,
+# terminal panes the last two (claude-router's _cr_in_orca uses the last three).
+ORCA_MARKERS = ("ORCA_STRUCTURED_SESSION", "ORCA_AGENT_SESSION_ID", "ORCA_USER_DATA_PATH",
+                "ORCA_PANE_KEY", "ORCA_WORKTREE_ID")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def store_dir(env):
+    """The account store: $CLAUDE_ACCOUNT_STORE, else ~/.claude-accounts."""
+    return Path(env.get("CLAUDE_ACCOUNT_STORE") or os.path.expanduser("~/.claude-accounts"))
+
+
+def default_account(store):
+    """The router's default account (<store>/.default), or None if unset or not a plain name."""
+    try:
+        name = (Path(store) / ".default").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return None
+    if not name or name.startswith(".") or "/" in name:
+        return None
+    return name if (Path(store) / name).is_dir() else None
+
+
+def log_path():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(base, "claude-router", "history-links.log")
+
+
+def log(action, account, session, folder, detail=""):
+    """One line per change or problem. Never raises."""
+    try:
+        line = (f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {action} account={account} "
+                f"session={session} folder={folder}")
+        if detail:
+            line += f" detail={detail}"
+        path = log_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
+
+
+def _is_twin(source, target):
+    """True if target is a real file (not a symlink) and the same file as source."""
+    try:
+        return stat.S_ISREG(os.lstat(target).st_mode) and os.path.samefile(source, target)
+    except OSError:
+        return False
+
+
+def link_one(source, target):
+    """Give `source` the name `target`. Returns linked, already, conflict, skip-folder or error.
+
+    Orca tests the folder and the file with lstat, so both must be real: a symlinked
+    folder is skip-folder and a symlinked file is a conflict. Never raises."""
+    try:
+        source, target = Path(source), Path(target)
+        folder = target.parent
+        try:
+            st = os.lstat(folder)
+        except FileNotFoundError:
+            try:
+                os.mkdir(folder, 0o700)
+            except FileExistsError:
+                pass
+            st = os.lstat(folder)
+        if not stat.S_ISDIR(st.st_mode):
+            return "skip-folder"
+        if os.path.lexists(target):
+            return "already" if _is_twin(source, target) else "conflict"
+        try:
+            os.link(source, target)
+        except FileExistsError:          # another process linked it first
+            return "already" if _is_twin(source, target) else "conflict"
+        return "linked"
+    except Exception:
+        return "error"
+
+
+def hook(stdin_text, env):
+    """Stop hook body: link this chat's history into the default account if it needs it."""
+    if not any(env.get(k) for k in ORCA_MARKERS):
+        return
+    store = store_dir(env)
+    default = default_account(store)
+    if default is None or not env.get("CLAUDE_CONFIG_DIR"):
+        return
+    store_real = os.path.realpath(store)
+    config_dir = os.path.realpath(env["CLAUDE_CONFIG_DIR"])
+    if os.path.dirname(config_dir) != store_real:
+        return                           # not an account in the store (e.g. ~/.claude)
+    if config_dir == os.path.realpath(os.path.join(store_real, default)):
+        return                           # already the default account
+    account = os.path.basename(config_dir)
+    try:
+        data = json.loads(stdin_text)
+    except ValueError:
+        return
+    if not isinstance(data, dict):
+        return
+    sid, transcript = data.get("session_id"), data.get("transcript_path")
+    if not isinstance(sid, str) or not UUID_RE.fullmatch(sid) or not isinstance(transcript, str):
+        return
+    source = Path(transcript)
+    folder = source.parent.name
+    if source.name != f"{sid}.jsonl" or folder in ("", ".", ".."):
+        return
+    if os.path.realpath(source.parent.parent) != os.path.join(config_dir, "projects"):
+        return
+    try:
+        if not stat.S_ISREG(os.lstat(source).st_mode):
+            return
+    except OSError:
+        return
+    target = Path(store_real) / default / "projects" / folder / source.name
+    result = link_one(source, target)
+    if result != "already":
+        log(result, account, sid, folder)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["hook"]:
+        try:
+            hook(sys.stdin.read(), os.environ)
+        except BaseException:
+            pass
+        return 0
+    print("usage: claude-history-link hook", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
