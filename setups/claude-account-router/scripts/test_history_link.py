@@ -149,6 +149,24 @@ class Hook(HistoryLinkCase):
             CLAUDE_CONFIG_DIR=str(self.store / "personal") + "/"))
         self.assertTrue(os.path.samefile(self.target(), src))
 
+    def test_symlinked_config_dir_and_store_link(self):
+        # Claude Code reports transcript_path under CLAUDE_CONFIG_DIR as given, symlink and all.
+        src = self.transcript("personal")
+        via = self.home / "personal-link"
+        via.symlink_to(self.store / "personal")
+        self.run_hook(self.payload(via / "projects" / FOLDER / f"{SID}.jsonl"),
+                      **self.personal_env(CLAUDE_CONFIG_DIR=str(via)))
+        self.assertTrue(os.path.samefile(self.target(), src))
+
+        src2 = self.transcript("personal", sid=SID2)
+        store_via = self.home / "store-link"
+        store_via.symlink_to(self.store)
+        self.run_hook(self.payload(store_via / "personal" / "projects" / FOLDER / f"{SID2}.jsonl", SID2),
+                      **self.personal_env(CLAUDE_CONFIG_DIR=str(store_via / "personal"),
+                                          CLAUDE_ACCOUNT_STORE=str(store_via)))
+        self.assertTrue(os.path.samefile(self.target(sid=SID2), src2))
+        self.assertFalse(os.path.islink(self.target(sid=SID2)))
+
     def test_skips_bad_session_id(self):
         for sid in ("abc", "../../x", SID.upper()):
             with self.subTest(sid=sid):
@@ -345,6 +363,11 @@ class Installer(HistoryLinkCase):
     def settings(self, acct):
         return self.store / acct / "settings.json"
 
+    def write_personal(self, text):
+        # terradev mirrors personal, so in real use the two start in parity.
+        self.settings("personal").write_text(text)
+        self.settings("terradev").write_text(text)
+
     def doc(self, acct):
         return json.loads(self.settings(acct).read_text())
 
@@ -384,7 +407,7 @@ class Installer(HistoryLinkCase):
                                                                        "command": "guard"}]}],
                          "Stop": [{"hooks": [self.TIDE]}]},
                "model": "opus"}
-        self.settings("personal").write_text(json.dumps(doc, indent=2) + "\n")
+        self.write_personal(json.dumps(doc, indent=2) + "\n")
         self.install()
         after = self.doc("personal")
         self.assertEqual(list(after), ["cleanupPeriodDays", "hooks", "model"])
@@ -395,7 +418,7 @@ class Installer(HistoryLinkCase):
     def test_updates_stale_entry_and_collapses_duplicates(self):
         old = {"type": "command", "command": "python3 /old/claude-history-link hook"}
         dup = {"type": "command", "command": "/x/claude-history-link hook"}
-        self.settings("personal").write_text(json.dumps(
+        self.write_personal(json.dumps(
             {"hooks": {"Stop": [{"hooks": [old, self.TIDE]}, {"hooks": [dup]}]}}))
         out = self.install().stdout
         self.assertEqual(self.doc("personal")["hooks"]["Stop"], [{"hooks": [self.want, self.TIDE]}])
@@ -427,6 +450,29 @@ class Installer(HistoryLinkCase):
         self.assertEqual(self.settings("terradev").read_text(), "{}\n")
         self.assertIn("run: claude-acs mirror terradev", p.stdout)
 
+    def test_mirror_not_synced_when_it_would_change_more(self):
+        # A sync would also move terradev's own memory folder into personal: don't, say so.
+        mem = self.store / "terradev" / "projects" / "-x" / "memory"
+        mem.mkdir(parents=True)
+        (mem / "MEMORY.md").write_text("- fact\n")
+        p = self.install(ok=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.settings("terradev").read_text(), "{}\n")
+        self.assertTrue(mem.is_dir() and not mem.is_symlink())
+        self.assertFalse((self.store / "personal" / "projects" / "-x").exists())
+        self.assertIn("terradev: not synced", p.stdout)
+        self.assertIn("adopt terradev projects/-x/memory into personal", p.stdout)
+        self.assertIn("run: claude-acs mirror terradev", p.stdout)
+        self.assertEqual(self.entries("personal"), [self.want])
+
+    def test_mirror_not_synced_when_settings_differ_besides_hook(self):
+        self.settings("terradev").write_text('{\n  "theme": "dark"\n}\n')
+        p = self.install(ok=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.settings("terradev").read_text(), '{\n  "theme": "dark"\n}\n')
+        self.assertIn("terradev: not synced", p.stdout)
+        self.assertIn("settings.json keys besides the hook: theme", p.stdout)
+
     def test_failing_mirror_sync_reported(self):
         broken = self.tmp / "broken_mirror.py"
         broken.write_text("import sys\nprint('boom')\nsys.exit(1)\n")
@@ -437,12 +483,13 @@ class Installer(HistoryLinkCase):
         self.assertEqual(self.settings("terradev").read_text(), "{}\n")
 
     def test_undo_removes_only_this_entry(self):
-        self.settings("personal").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [self.TIDE]}]}}))
+        self.write_personal(json.dumps({"hooks": {"Stop": [{"hooks": [self.TIDE]}]}}))
         self.install()
         out = self.install("--remove-history-link").stdout
         for acct in ("personal", "personal2", "terradev"):
             self.assertEqual(self.entries(acct), [], acct)
         self.assertEqual(self.doc("personal")["hooks"]["Stop"], [{"hooks": [self.TIDE]}])
+        self.assertEqual(self.doc("terradev")["hooks"]["Stop"], [{"hooks": [self.TIDE]}])
         self.assertNotIn("Stop", self.doc("personal2")["hooks"])
         self.assertIn("personal: hook removed", out)
         self.assertNotIn("installed:", out)          # undo touches only settings

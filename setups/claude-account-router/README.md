@@ -140,7 +140,9 @@ folder and the file with `lstat`, so a symlink fails and a hard link passes.
 
 `bin/claude-history-link` handles this without moving anything. `install.sh` adds it as a
 `Stop` hook to every account in the store that has a `settings.json`, except the default
-account and `minimal`. A mirror account gets it from its source through `mirror_account.py`.
+account and `minimal`. A mirror account gets it from its source through `mirror_account.py`,
+but only when the hook entry is all the sync would change. Otherwise `install.sh` lists what
+else a sync would change and stops, so you can decide whether to run `claude-acs mirror`.
 After each finished turn of a chat that Orca started on a non-default account, the hook gives
 the chat's history file a second name (a hard link) in the default account's matching
 `projects/<folder>/`. It is the same file, with no copy. The hook prints nothing and always exits 0.
@@ -186,7 +188,7 @@ Tests (fake `HOME`, fake accounts, fake `claude`; nothing live is touched):
 
 ```bash
 python3 setups/claude-account-router/scripts/test_claude_router.py   # 46 unit and shell tests
-python3 setups/claude-account-router/scripts/test_history_link.py    # 33 linker and installer tests
+python3 setups/claude-account-router/scripts/test_history_link.py    # 36 linker and installer tests
 setups/claude-account-router/scripts/e2e_orca.sh                     # Orca end to end, if installed
 ```
 

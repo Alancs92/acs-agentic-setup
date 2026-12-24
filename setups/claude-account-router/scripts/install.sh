@@ -11,7 +11,8 @@
 # - Adds the claude-history-link Stop hook to every account in $CLAUDE_ACCOUNT_STORE that has
 #   a settings.json, except the default account (.default) and `minimal`. A mirror account
 #   (claude-code-account-profiles/profiles.json "mirrors") is never edited directly: its
-#   source is, then the mirror is synced with mirror_account.py. Each changed settings.json
+#   source is, then the mirror is synced with mirror_account.py, but only when the hook entry
+#   is all the sync would change (otherwise it lists the rest and stops). Each changed settings.json
 #   is backed up as settings.json.bak-<timestamp>-<pid> first. Re-runs change nothing.
 # Open shells pick it up when they restart. Undo: delete the block, or CLAUDE_ROUTER_DISABLE=1.
 # --remove-history-link removes only that hook entry from those accounts and changes
@@ -136,6 +137,33 @@ for acct in targets:
             fh.write("\n")
     say(acct, f"hook {how}")
 
+def run_mirror(mirror, *flags):
+    p = subprocess.run([sys.executable, "-I", mirror_script, "--store", store, *flags, mirror],
+                       capture_output=True, text=True)
+    lines = (p.stdout + p.stderr).strip().splitlines()
+    if p.returncode:
+        raise RuntimeError((lines or [f"exit {p.returncode}"])[-1])
+    return lines
+
+def side_effects(mirror, source):
+    # What syncing the mirror would change besides the hook entry: a dry run of the mirror
+    # script (its change lines start with "·", its conflicts with "⚠️"), and its settings.json
+    # compared with what it would get (paths rewritten as mirror_account.rewrite_paths does).
+    notes = [l.strip() for l in run_mirror(mirror, "--dry-run") if l.strip().startswith(("·", "⚠️"))]
+    other = [n for n in notes if not n.startswith(("· update settings.json", "· create settings.json"))]
+    with open(os.path.join(store, source, "settings.json"), encoding="utf-8") as fh:
+        text = fh.read()
+    want = json.loads(text.replace(os.path.join(store, source) + os.sep,
+                                   os.path.join(store, mirror) + os.sep))
+    have = load(os.path.join(store, mirror, "settings.json"))
+    edit(have)
+    keys = sorted(k for k in set(want) | set(have) if want.get(k) != have.get(k))
+    if keys:
+        other.append(f"settings.json keys besides the hook: {', '.join(keys)}")
+    return other
+
+# A mirror is synced only when the hook entry is all a sync would change. Otherwise the list
+# goes to the person, who runs `claude-acs mirror` if that is all right.
 for mirror in sorted(m for m in mirrors if m in names):
     source = mirrors[mirror]
     if source not in targets:
@@ -148,23 +176,24 @@ for mirror in sorted(m for m in mirrors if m in names):
             continue
     except (OSError, ValueError):
         pass
-    if not os.path.isfile(mirror_script):
-        why = f"{mirror_script} not found"
-    else:
-        p = subprocess.run([sys.executable, "-I", mirror_script, "--store", store, mirror],
-                           capture_output=True, text=True)
-        lines = (p.stdout + p.stderr).strip().splitlines() or [f"exit {p.returncode}"]
-        why = lines[-1] if p.returncode else None
-        try:
-            if why is None and not wanted(load(path)):
-                why = "the mirror still differs after the sync"
-        except (OSError, ValueError) as exc:
-            why = str(exc)
-    if why:
-        say(mirror, f"error: mirror sync failed ({why}); run: claude-acs mirror {mirror}")
+    try:
+        if not os.path.isfile(mirror_script):
+            raise RuntimeError(f"{mirror_script} not found")
+        other = side_effects(mirror, source)
+        if other:
+            say(mirror, f"not synced: syncing it from {source} would also change:")
+            for note in other:
+                print(f"      {note}")
+            say(mirror, f"run: claude-acs mirror {mirror} if that is all right, then re-run install.sh")
+            failed = True
+            continue
+        run_mirror(mirror)
+        if not wanted(load(path)):
+            raise RuntimeError("the mirror still differs after the sync")
+        say(mirror, f"via mirror of {source} (synced its settings.json)")
+    except (OSError, ValueError, RuntimeError) as exc:
+        say(mirror, f"error: mirror sync failed ({exc}); run: claude-acs mirror {mirror}")
         failed = True
-    else:
-        say(mirror, f"via mirror of {source} (synced)")
 sys.exit(1 if failed else 0)
 PY
 }
