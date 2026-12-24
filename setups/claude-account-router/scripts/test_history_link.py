@@ -322,5 +322,131 @@ class Check(HistoryLinkCase):
         self.assertTrue(self.target(sid=self.B).exists())
 
 
+class Installer(HistoryLinkCase):
+    """scripts/install.sh into the fake HOME: the Stop hook entry in each target account."""
+    TIDE = {"type": "command", "command": "tide hook"}
+
+    def setUp(self):
+        super().setUp()
+        (self.store / "personal2" / "projects").mkdir(parents=True)
+        (self.store / "personal2" / "settings.json").write_text("{}\n")
+        self.want = {"type": "command",
+                     "command": f"python3 -I {self.home}/.local/share/claude-router/bin/"
+                                "claude-history-link hook",
+                     "timeout": 10, "async": True}
+
+    def install(self, *args, ok=True, **env):
+        p = subprocess.run(["bash", str(HERE / "scripts/install.sh"), *args], text=True,
+                           capture_output=True, env={**self.base_env(), **env}, timeout=60)
+        if ok:
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return p
+
+    def settings(self, acct):
+        return self.store / acct / "settings.json"
+
+    def doc(self, acct):
+        return json.loads(self.settings(acct).read_text())
+
+    def entries(self, acct):
+        stop = self.doc(acct).get("hooks", {}).get("Stop", [])
+        return [h for g in stop for h in g.get("hooks", [])
+                if "claude-history-link" in h.get("command", "")]
+
+    def snapshot(self):
+        return {p: p.read_bytes() for p in sorted(self.store.rglob("settings.json*"))}
+
+    def test_installs_linker_bin(self):
+        self.install()
+        installed = self.home / ".local/share/claude-router/bin/claude-history-link"
+        self.assertEqual(installed.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(installed.read_bytes(), BIN.read_bytes())
+
+    def test_adds_entry_once_to_each_target(self):
+        out = self.install().stdout
+        self.assertEqual(self.entries("personal"), [self.want])
+        self.assertEqual(self.entries("personal2"), [self.want])
+        self.assertEqual(self.settings("harrison").read_text(), "{}\n")
+        self.assertEqual(self.settings("minimal").read_text(), "{}\n")
+        self.assertIn("personal: hook added", out)
+        self.assertIn("personal2: hook added", out)
+
+    def test_rerun_changes_nothing(self):
+        self.install()
+        before = self.snapshot()
+        out = self.install().stdout
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn("personal: hook current", out)
+
+    def test_keeps_other_hooks_and_keys(self):
+        doc = {"cleanupPeriodDays": 3650,
+               "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command",
+                                                                       "command": "guard"}]}],
+                         "Stop": [{"hooks": [self.TIDE]}]},
+               "model": "opus"}
+        self.settings("personal").write_text(json.dumps(doc, indent=2) + "\n")
+        self.install()
+        after = self.doc("personal")
+        self.assertEqual(list(after), ["cleanupPeriodDays", "hooks", "model"])
+        self.assertEqual(after["hooks"]["PreToolUse"], doc["hooks"]["PreToolUse"])
+        self.assertEqual(after["hooks"]["Stop"], [{"hooks": [self.TIDE]}, {"hooks": [self.want]}])
+        self.assertEqual(after["model"], "opus")
+
+    def test_updates_stale_entry_and_collapses_duplicates(self):
+        old = {"type": "command", "command": "python3 /old/claude-history-link hook"}
+        dup = {"type": "command", "command": "/x/claude-history-link hook"}
+        self.settings("personal").write_text(json.dumps(
+            {"hooks": {"Stop": [{"hooks": [old, self.TIDE]}, {"hooks": [dup]}]}}))
+        out = self.install().stdout
+        self.assertEqual(self.doc("personal")["hooks"]["Stop"], [{"hooks": [self.want, self.TIDE]}])
+        self.assertIn("personal: hook updated", out)
+
+    def test_backup_written(self):
+        before = self.settings("personal").read_bytes()
+        self.install()
+        backups = list((self.store / "personal").glob("settings.json.bak-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), before)
+
+    def test_invalid_json_untouched(self):
+        self.settings("personal2").write_text("{not json")
+        p = self.install(ok=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.settings("personal2").read_text(), "{not json")
+        self.assertIn("personal2: error", p.stdout)
+        self.assertEqual(self.entries("personal"), [self.want])
+
+    def test_mirror_synced_from_source(self):
+        out = self.install().stdout
+        self.assertEqual(self.entries("terradev"), [self.want])
+        self.assertIn("terradev: via mirror of personal", out)
+
+    def test_mirror_never_edited_directly(self):
+        p = self.install(ok=False, CLAUDE_ACS_MIRROR_SCRIPT=str(self.tmp / "nonexistent.py"))
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.settings("terradev").read_text(), "{}\n")
+        self.assertIn("run: claude-acs mirror terradev", p.stdout)
+
+    def test_failing_mirror_sync_reported(self):
+        broken = self.tmp / "broken_mirror.py"
+        broken.write_text("import sys\nprint('boom')\nsys.exit(1)\n")
+        p = self.install(ok=False, CLAUDE_ACS_MIRROR_SCRIPT=str(broken))
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("terradev: error: mirror sync failed (boom); run: claude-acs mirror terradev",
+                      p.stdout)
+        self.assertEqual(self.settings("terradev").read_text(), "{}\n")
+
+    def test_undo_removes_only_this_entry(self):
+        self.settings("personal").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [self.TIDE]}]}}))
+        self.install()
+        out = self.install("--remove-history-link").stdout
+        for acct in ("personal", "personal2", "terradev"):
+            self.assertEqual(self.entries(acct), [], acct)
+        self.assertEqual(self.doc("personal")["hooks"]["Stop"], [{"hooks": [self.TIDE]}])
+        self.assertNotIn("Stop", self.doc("personal2")["hooks"])
+        self.assertIn("personal: hook removed", out)
+        self.assertNotIn("installed:", out)          # undo touches only settings
+
+
 if __name__ == "__main__":
     unittest.main()
