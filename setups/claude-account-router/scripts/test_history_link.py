@@ -8,6 +8,7 @@ Run: python3 setups/claude-account-router/scripts/test_history_link.py
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import subprocess
 import tempfile
@@ -225,6 +226,100 @@ class Hook(HistoryLinkCase):
         (self.store.parent / "evil" / "projects").mkdir(parents=True)
         self.run_hook(self.payload(src2, SID2), **self.personal_env())
         self.assertEqual(self.all_named(SID2), [src2])
+
+
+class Check(HistoryLinkCase):
+    """`check` against a small copy of Orca's session DB."""
+    A, B, C, D, E = (f"{c * 8}-0000-4000-8000-000000000000" for c in "abcde")
+
+    def setUp(self):
+        super().setUp()
+        self.db = self.home / "Library/Application Support/orca/agent-session-domain.db"
+        self.db.parent.mkdir(parents=True)
+        con = sqlite3.connect(self.db)
+        con.execute("create table agent_session_records "
+                    "(session_id text primary key, adopted_native_id text, record_json text)")
+        chain = lambda sid: json.dumps({"providerHandleChain": [{"handle": {"sessionId": sid}}]})
+        con.executemany("insert into agent_session_records values (?, ?, ?)", [
+            ("orca-a", self.A, "{}"),
+            ("orca-b", None, chain(self.B)),
+            ("orca-c", self.C, "{}"),
+            ("orca-d", self.D, "{}"),
+            ("orca-e", self.E, chain(self.E)),
+            ("orca-f", None, chain("codex-1")),
+            ("orca-g", None, "{}"),
+        ])
+        con.commit()
+        con.close()
+        self.a = self.transcript("personal", sid=self.A)
+        self.b = self.transcript("personal", sid=self.B)
+        self.target().parent.mkdir(mode=0o700)
+        os.link(self.b, self.target(sid=self.B))
+        self.c = self.transcript("harrison", folder="-Users-x-work", sid=self.C)
+        self.e = self.transcript("personal", sid=self.E)
+        self.target(sid=self.E).write_text("different\n")
+
+    def run_check(self, *args):
+        return subprocess.run(["python3", "-I", str(BIN), "check", *args], text=True,
+                              capture_output=True, env=self.base_env(), timeout=30)
+
+    def line_for(self, out, sid):
+        lines = [l for l in out.splitlines() if sid in l]
+        self.assertEqual(len(lines), 1, out)
+        return lines[0]
+
+    def test_reports_each_status(self):
+        before = self.db.read_bytes()
+        p = self.run_check()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        for sid, status in ((self.A, "needs link"), (self.B, "linked"), (self.C, "default only"),
+                            (self.D, "not found"), (self.E, "conflict")):
+            self.assertTrue(self.line_for(p.stdout, sid).startswith(status), p.stdout)
+        self.assertNotIn("codex-1", p.stdout)
+        self.assertEqual(p.stdout.splitlines()[-1],
+                         "summary: 1 linked, 1 needs link, 1 conflict, 1 default only, 1 not found")
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_apply_links_only_needs_link(self):
+        p = self.run_check("--apply")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(os.path.samefile(self.target(sid=self.A), self.a))
+        self.assertEqual(self.target(sid=self.E).read_text(), "different\n")
+        self.assertTrue(self.line_for(self.run_check().stdout, self.A).startswith("linked"))
+        self.assertEqual(len(self.log_lines("linked")), 1)
+
+    def test_remove_links_removes_twins_only(self):
+        self.run_check("--apply")
+        p = self.run_check("--remove-links")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(self.target(sid=self.A).exists())
+        self.assertFalse(self.target(sid=self.B).exists())
+        self.assertTrue(self.c.exists())
+        self.assertEqual(self.target(sid=self.E).read_text(), "different\n")
+        self.assertEqual(self.a.stat().st_nlink, 1)
+        self.assertEqual(self.b.stat().st_nlink, 1)
+        self.assertEqual(len(self.log_lines("unlinked")), 2)
+
+    def test_missing_db_errors(self):
+        self.db.unlink()
+        p = self.run_check()
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("Orca session DB not found", p.stderr)
+
+    def test_changed_layout_errors(self):
+        con = sqlite3.connect(self.db)
+        con.execute("drop table agent_session_records")
+        con.commit()
+        con.close()
+        p = self.run_check()
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("layout not recognised", p.stderr)
+
+    def test_apply_with_remove_rejected(self):
+        p = self.run_check("--apply", "--remove-links")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("not allowed with", p.stderr)
+        self.assertTrue(self.target(sid=self.B).exists())
 
 
 if __name__ == "__main__":
