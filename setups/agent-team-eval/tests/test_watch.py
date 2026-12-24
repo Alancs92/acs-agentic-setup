@@ -456,6 +456,18 @@ def test_no_hook_activity_after_launch_is_a_failed_launch(run):
     assert (run.target.run_dir / "pane.txt").exists()
 
 
+def test_an_incomplete_audit_keeps_the_reason_the_run_ended_with(run):
+    """Smoke run r-39f0dcc3: the audit's reason replaced the startup failure's, so the alert
+    pointed at the audit and not at the dialog that held the session."""
+    (run.target.run_dir / "events.jsonl").unlink()
+
+    status = run.watch(lead_transcript=False, startup_minutes=5)
+
+    assert status["status"] == "failed" and status["audit_incomplete"] is True
+    assert status["reason"].startswith("no hook fired in the first 5 minutes")
+    assert "audit incomplete: no lead transcript was copied" in status["reason"]
+
+
 def test_team_state_is_found_by_the_lead_session_and_removed_from_the_run_s_config_only(run):
     """Claude Code names the team `session-<first 8 of the lead's session id>`. The session id
     comes from the run-written events.jsonl, so the harness deletes only inside the run's own
@@ -556,7 +568,7 @@ def test_the_managed_settings_dialog_fails_the_launch_at_once_and_gets_no_keys(r
     (run.target.run_dir / "events.jsonl").unlink()
     run.session.screen = MANAGED_SETTINGS_SCREEN
 
-    status = run.watch()
+    status = run.watch(lead_transcript=False)
 
     assert status["status"] == "failed"
     assert status["startup_dialog"] == "managed-settings"

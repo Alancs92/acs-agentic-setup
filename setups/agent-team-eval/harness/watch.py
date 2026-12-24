@@ -367,8 +367,11 @@ def _finish(run, session: Session, status: str, *, started_at, ended_at, locator
         files, ran, incomplete = _audit_tools(run, locators, run_fd, now=ended_at)
         if incomplete:  # the audit cannot vouch for the run: it fails (review 5, S2)
             status = "failed"
+            audit = f"{incomplete} (ADR 0004); check the transcripts by hand"
+            # After the reason the run ended with, never in its place: a launch a startup dialog
+            # held has no transcript, and the dialog is the cause (smoke run r-39f0dcc3).
             fields = {**fields, "audit_incomplete": True,
-                      "reason": f"{incomplete} (ADR 0004); check the transcripts by hand"}
+                      "reason": f"{fields['reason']}; {audit}" if fields.get("reason") else audit}
         if ran:  # a tool outside the run's set ran: the run fails, whatever it wrote (ADR 0004)
             status = "failed"
             ran = list(dict.fromkeys(tools.safe_tool(name) for name in ran))  # the model names tools (review 5, B2)
