@@ -130,6 +130,40 @@ Tested end to end against Orca 1.4.258 (`scripts/e2e_orca.sh`):
 - Orca's usage readout runs `claude` from its own data folder, so it reports the default
   account unless a rule says otherwise.
 
+### Reopening chats that ran on another account
+
+Orca reopens every Claude chat on one account: the one set by the Environment line on the
+Claude row of Settings → Agents (`CLAUDE_CONFIG_DIR=<store>/<default> CLAUDE_ROUTER_SHELL=1`).
+When the router ran a chat on another account, the chat's history file is in that account, and
+Orca refuses to reopen it ("This chat's history is in another Claude account"). Orca tests the
+folder and the file with `lstat`, so a symlink fails and a hard link passes.
+
+`bin/claude-history-link` handles this without moving anything. `install.sh` adds it as a
+`Stop` hook to every account in the store that has a `settings.json`, except the default
+account and `minimal`. A mirror account gets it from its source through `mirror_account.py`.
+After each finished turn of a chat that Orca started on a non-default account, the hook gives
+the chat's history file a second name (a hard link) in the default account's matching
+`projects/<folder>/`. It is the same file, with no copy. The hook prints nothing and always exits 0.
+
+- **Orca's Environment line and `$CLAUDE_ACCOUNT_STORE/.default` must name the same account.**
+  Links go to `.default`.
+- `claude-history-link check` lists Orca's chats, from Orca's session DB opened read-only, as
+  `linked`, `needs link`, `conflict`, `default only` or `not found`. `--apply` creates the
+  missing links: use it for chats from before the hook was installed. A chat-view chat that
+  shows `needs link` after a finished turn means the hook didn't recognise the launch as
+  Orca's: check the `ORCA_*` variables it tests.
+- `check --remove-links` removes each name in the default account that has a twin in another
+  account. It never removes a file that has only one name.
+- Changes and problems go to `~/.local/state/claude-router/history-links.log`.
+- Claude Code reads hooks when a session starts, so chats already running are linked only
+  after they restart.
+- Undo: `scripts/install.sh --remove-history-link` removes only the hook entry. Then run
+  `claude-history-link check --remove-links`.
+- Not covered: Orca's fork and rewind copy a chat into the default account under a new id, and
+  the router then runs the copy on the other account, which doesn't have it. A chat with no
+  finished turn isn't linked until `check --apply`.
+- `claude-code-usage-stats` counts a linked file once, under the account that ran the chat.
+
 ## Reproducing it
 
 ```bash
@@ -143,6 +177,8 @@ claude-route which ~/repos/<some-repo>
 differing live file as `*.bak-<timestamp>-<pid>`, creates the rules file only if it is
 missing, and writes the managed block at the end of `~/.zshrc`, after
 `source ~/claude_code_toggle.sh` and the herdr block. Re-runs replace the block in place.
+It also installs `claude-history-link` and adds its `Stop` hook to the non-default accounts
+(see above). Re-run it after adding an account.
 Open shells pick it up when they restart. To turn the router off for one launch:
 `CLAUDE_ROUTER_DISABLE=1 claude`; for good: delete the block.
 
@@ -150,6 +186,7 @@ Tests (fake `HOME`, fake accounts, fake `claude`; nothing live is touched):
 
 ```bash
 python3 setups/claude-account-router/scripts/test_claude_router.py   # 46 unit and shell tests
+python3 setups/claude-account-router/scripts/test_history_link.py    # 33 linker and installer tests
 setups/claude-account-router/scripts/e2e_orca.sh                     # Orca end to end, if installed
 ```
 
@@ -169,7 +206,8 @@ No secrets. Environment overrides: `CLAUDE_ROUTER_RULES`, `CLAUDE_ROUTER_TOGGLE`
 
 Each launch appends one line to `~/.local/state/claude-router/decisions.log`: time, account,
 action, folder, Orca/herdr context and reason. Never the arguments, which can hold prompts.
-`claude-route log` shows the tail.
+`claude-route log` shows the tail. `claude-history-link` writes its changes and problems to
+`history-links.log` in the same folder.
 
 ## Notes / known issues
 

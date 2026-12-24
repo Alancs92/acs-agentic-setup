@@ -56,6 +56,7 @@ in the toggle). Every other account gets telemetry off plus the privacy opt-outs
 | herdr routing | a `settings.json` in the folder. **No list to edit.** | `~/.zshrc` herdr-cmux block ([`herdr`](../../setups/herdr/README.md)) | automatic | automatic once `settings.json` exists |
 | herdr hooks (notifications, agent state) | `hooks/herdr-*.sh` wired into `settings.json` | `setups/herdr/scripts/install.sh` | inherited from the source | run `install.sh <name>` |
 | Orca, plain terminals | a line in the router rules | `~/.config/claude-router/rules` ([`claude-account-router`](../../setups/claude-account-router/README.md)) | add a rule | add a rule |
+| Orca reopening its chats | the `claude-history-link` `Stop` hook in `settings.json` | `setups/claude-account-router/scripts/install.sh` | inherited from the source | re-run `install.sh` |
 | Login email prefill | `~/.claude-accounts/<name>.email` | live only | optional | optional |
 | CLAUDE.md tracking | `.gitignore` of `~/.claude-accounts` | git repo in the account store | no (CLAUDE.md is a symlink) | yes |
 
