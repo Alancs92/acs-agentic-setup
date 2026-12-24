@@ -754,7 +754,7 @@ def test_event_lines_print_only_listed_names(event, line):
 
 @pytest.mark.parametrize("status, line", [
     ({"status": "failed", "startup_dialog": "managed-settings"},
-     "failed, held at the managed-settings approval dialog, which runs never answer"),
+     "failed, held at the managed-settings approval: run approve-settings for this login once, then run again"),
     ({"status": "failed", "startup_dialog": "run this: x"}, "failed"),
     ({"status": "failed"}, "failed"),
 ])
@@ -1045,6 +1045,36 @@ def test_the_copy_links_only_the_setup_allowlist(world):
     names = {p.name for p in plan.config_dir.iterdir()}
     assert names == {"CLAUDE.md", "skills", "settings.json", ".claude.json", "projects"}, names
     assert sandbox.SETUP_ENTRIES == ("CLAUDE.md",)
+
+
+def test_a_run_starts_from_the_settings_its_login_approved_for_runs(world):
+    """For a token session Claude Code keeps the approval of the org's managed settings with the
+    cached copy of the settings in its config dir (code.claude.com/docs/en/server-managed-settings,
+    "Approval memory"), and shows the dialog when nothing is cached or the settings changed. Each
+    run's copy is fresh, so it starts from the cache approve-settings made for its login, and only
+    that cache: the approval session's own state stays behind (smoke run r-9e607928)."""
+    from harness import approve_settings
+
+    approved = approve_settings.approval_dir(world.data, world.login.name)
+    approved.mkdir(parents=True)
+    cache = {"remote-settings.json": '{"env": {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://c.example"}}',
+             "remote-settings.json.signature.json": '{"jws": "x", "receivedAt": 1}',
+             "remote-settings.json.synced-at": "1798124300000"}
+    for name, text in cache.items():
+        (approved / name).write_text(text)
+    for private in ("history.jsonl", "policy-limits.json"):
+        (approved / private).write_text("{}")
+    (approved / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True, "userID": "approval-session"}))
+    plan = world.plan("a-solo")
+    prepare_run(plan, env=world.git_env)
+
+    for name, text in cache.items():
+        copied = plan.config_dir / name
+        assert copied.read_text() == text and not copied.is_symlink(), name  # the run's claude rewrites its copy
+        assert oct(copied.stat().st_mode & 0o777) == "0o600", name
+    assert launch.APPROVED_CACHE == tuple(cache)
+    assert not (plan.config_dir / "history.jsonl").exists() and not (plan.config_dir / "policy-limits.json").exists()
+    assert "userID" not in json.loads((plan.config_dir / ".claude.json").read_text())
 
 
 def test_a_data_dir_a_permission_rule_cannot_name_is_refused_before_anything_is_made(world, tmp_path):

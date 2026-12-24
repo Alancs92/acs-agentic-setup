@@ -562,9 +562,10 @@ MANAGED_SETTINGS_SCREEN = """ Managed settings require approval
 
 
 def test_the_managed_settings_dialog_fails_the_launch_at_once_and_gets_no_keys(run):
-    """Approving the org's managed settings is the owner's call. A run that shows the dialog
-    meets settings the owner has not approved for runs: the watcher presses nothing and fails
-    the launch at once (smoke run r-39f0dcc3 waited out the startup limit)."""
+    """Approving the org's managed settings is the owner's call, made once per login with
+    approve-settings (harness/approve_settings.py). A run that shows the dialog meets settings the
+    owner has not approved for runs: the watcher presses nothing and fails the launch at once
+    (smoke run r-39f0dcc3 waited out the startup limit)."""
     (run.target.run_dir / "events.jsonl").unlink()
     run.session.screen = MANAGED_SETTINGS_SCREEN
 
@@ -573,7 +574,7 @@ def test_the_managed_settings_dialog_fails_the_launch_at_once_and_gets_no_keys(r
     assert status["status"] == "failed"
     assert status["startup_dialog"] == "managed-settings"
     assert status["reason"].startswith("a startup dialog asks to approve the organization's managed settings")
-    assert "never answers" in status["reason"]
+    assert "approve-settings" in status["reason"]
     assert run.session.keys == []
     assert run.elapsed() < 30
 

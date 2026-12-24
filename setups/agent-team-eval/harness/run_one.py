@@ -144,7 +144,7 @@ _WORD = re.compile(r"^[a-z][a-z-]{0,31}$")
 
 
 STARTUP_DIALOGS = {
-    MANAGED_SETTINGS: "held at the managed-settings approval dialog, which runs never answer",
+    MANAGED_SETTINGS: "held at the managed-settings approval: run approve-settings for this login once, then run again",
 }
 """What the `finished` line says for a startup dialog the watcher recognised (status.json's
 startup_dialog). Fixed text: any other value prints nothing."""

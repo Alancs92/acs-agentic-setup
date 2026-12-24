@@ -78,7 +78,11 @@ git, tmux and Claude Code. A run refuses to start where `sandbox-exec` is missin
 **Before round 1, once per login:** run `claude setup-token` with that login's
 `CLAUDE_CONFIG_DIR`, save the token to a file only you can read (`chmod 600`), set the
 login's `token_file` to it, then do the login check: one `run-one` smoke test (see
-[One run](#one-run)) that reaches `done`. Watch that smoke run attended and confirm that
+[One run](#one-run)) that reaches `done`. If the login's organization manages Claude Code's
+settings (for example, where telemetry goes), first run
+`uv run python -m harness.cli approve-settings --login <login>` and approve them in the
+session it opens: runs never answer that dialog themselves (see *The managed settings
+dialog* under [One run](#one-run)). Watch that smoke run attended and confirm that
 the finish audit shows no disallowed tool use: no `alert` line, no `disallowed_tools` in
 its `status.json`, and no `blocked` event with `outcome: ran` in its `events.jsonl` (the
 audit checks the transcripts automatically). Then, on the same `token_file` login, make one
@@ -494,9 +498,20 @@ an interruption: every run gets it.
 **The managed settings dialog.** When a login's organization manages Claude Code's settings
 (for example, environment variables that send telemetry to its collector), an interactive
 session asks to approve them first ("Managed settings require approval"), with "No, exit"
-chosen. The watcher never answers this dialog: approving is your call. If a run shows it, the
-run fails at once with `startup_dialog: "managed-settings"` in its `status.json`, and the
-`finished` line names the dialog.
+chosen. Runs log in with a setup token, and for a token session Claude Code keeps the approval
+with the cached settings in that config dir. Your own approval, made in a claude.ai login
+session, is kept per organization, and a token session does not use it. Every run also has a
+fresh config dir. `approve-settings --login <login>` opens Claude Code in your terminal on a
+config dir kept for that login, `<data_dir>/approved-settings/<login>/`, logged in with the
+login's token as a run is, with no tools and no MCP servers: approve there, then `/exit`. Each
+run's config copy then starts from the settings cached there (`APPROVED_CACHE` in
+`harness/launch.py`), which is where Claude Code keeps a token session's approval, so a run asks
+again only when the organization changes its settings: then run `approve-settings` again (smoke
+run `smokeh4` on harrison reached `done` this way). The approval lives in the data dir, so a new
+`data_dir` needs it once more. The watcher never answers this dialog:
+approving is your call. If a run shows it, the run fails at once with
+`startup_dialog: "managed-settings"` in its `status.json`, and the `finished` line says to run
+`approve-settings` for the login. Then run again.
 
 **Agent-team state.** Claude Code names a team `session-<first 8 characters of the lead's
 session id>` and ignores a name given in the brief. It keeps the team's config and task
@@ -767,7 +782,9 @@ lookups are denied by default, with an allowlist (below). The profile starts
 **The run's config copy.** Each run gets its own throwaway copy of the login's config
 dir, `<data_dir>/run-config/<run-id>/`. It holds the settings files, a fresh
 `.claude.json` with only onboarding keys, an empty `projects/`, a link to the login's
-`CLAUDE.md` and a copy of `skills/pr-code-review/`. The settings keep only an allowlist of
+`CLAUDE.md`, the login's approved settings cache if `approve-settings` made one (see *The
+managed settings dialog* under [One run](#one-run)) and a copy of `skills/pr-code-review/`.
+The settings keep only an allowlist of
 keys (`SETTINGS_KEPT` in `harness/launch.py`: `model`, `skillOverrides`, `theme`; no
 `hooks`). The login's own
 `permissions` are dropped (they could pre-approve writes); the harness writes the run's

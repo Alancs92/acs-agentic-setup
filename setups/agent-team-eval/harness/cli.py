@@ -28,6 +28,7 @@ from harness import build_tasks, tasks
 from harness import run_one
 from harness import judge, report
 from harness import nightly
+from harness import approve_settings
 
 PROG = "agent-team-eval"
 
@@ -67,6 +68,8 @@ COMMANDS: list[Command] = [
     Command("report", "Write a round's scorecard and print its summary.", report.run, report.add_arguments),
     Command("nightly", "Run the next runs of a round until a quota cap, then judge and report when it ends.",
             nightly.run, nightly.add_arguments),
+    Command("approve-settings", "Approve a token login's organization-managed settings once, for its runs.",
+            approve_settings.run, approve_settings.add_arguments),
 ]
 
 

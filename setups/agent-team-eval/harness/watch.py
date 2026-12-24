@@ -12,8 +12,8 @@ the startup dialogs (folder trust, managed settings). Each poll, in this order:
      Every run gets this dialog (each checkout is a new folder), so it is not an
      interruption. If the dialog is still there 15 s later, try again. If the screen shows
      the managed settings dialog instead ("Managed settings require approval"), press
-     nothing: the run is `failed` at once, with `startup_dialog` and a reason that says runs
-     on the login have no approval of them (MANAGED_SETTINGS_DIALOG).
+     nothing: the run is `failed` at once, with `startup_dialog` and a reason that says to
+     approve the settings with `approve-settings` for the login (MANAGED_SETTINGS_DIALOG).
   4. A `prompt` notification (a permission or input prompt) not yet handled: press Escape,
      type the auto-reply and Enter, and record an interruption (source prompt). If the run
      already had one: `stuck`. `idle` notifications are only recorded.
@@ -110,11 +110,13 @@ TRUST_DIALOG = "Yes, I trust this folder"
 MANAGED_SETTINGS_DIALOG = "Managed settings require approval"
 """Title of the dialog that asks to approve the organization's managed settings (env that
 redirects telemetry). It shows when the config dir holds no approval of their current values
-(Claude Code 2.1.354, smoke run r-39f0dcc3). Approving is the owner's call: the watcher never
-answers it, so the run fails at once and says so."""
+(Claude Code 2.1.354, smoke run r-39f0dcc3). The owner approves once per login with
+`approve-settings` (harness/approve_settings.py). The watcher never answers it: the run fails at
+once and says so."""
 MANAGED_SETTINGS = "managed-settings"  # status.json's startup_dialog for it (run_one.finished_detail names it)
 MANAGED_SETTINGS_REASON = ("a startup dialog asks to approve the organization's managed settings: runs on this login "
-                           "have no approval of their current values, and the watcher never answers it (see pane.txt)")
+                           "have no approval of their current values; run approve-settings for the login once and "
+                           "approve them, then run again (see pane.txt)")
 _CURSOR = "❯"
 STARTUP_DIALOG = "startup-dialog"
 _DIALOG_RETRY_SECONDS = 15
