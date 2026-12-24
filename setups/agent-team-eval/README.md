@@ -78,7 +78,11 @@ git, tmux and Claude Code. A run refuses to start where `sandbox-exec` is missin
 **Before round 1, once per login:** run `claude setup-token` with that login's
 `CLAUDE_CONFIG_DIR`, save the token to a file only you can read (`chmod 600`), set the
 login's `token_file` to it, then do the login check: one `run-one` smoke test (see
-[One run](#one-run)) that reaches `done`. Watch that smoke run attended and confirm that
+[One run](#one-run)) that reaches `done`. If the login's organization manages Claude Code's
+settings (for example, where telemetry goes), first run
+`uv run python -m harness.cli approve-settings --login <login>` and approve them in the
+session it opens: runs never answer that dialog themselves (see *The managed settings
+dialog* under [One run](#one-run)). Watch that smoke run attended and confirm that
 the finish audit shows no disallowed tool use: no `alert` line, no `disallowed_tools` in
 its `status.json`, and no `blocked` event with `outcome: ran` in its `events.jsonl` (the
 audit checks the transcripts automatically). Then, on the same `token_file` login, make one
@@ -457,8 +461,8 @@ What happens, in order:
    points at an empty dir made for the run, `<data_dir>/gh-config/<run-id>/` (outside the
    checkout), so `gh` finds no login. The harness's own git (making the checkout) runs in
    the harness's environment and is not affected.
-5. **Watch.** Every `poll_seconds` the watcher reads the run dir. It reads the screen for
-   one thing only, the folder trust dialog (below).
+5. **Watch.** Every `poll_seconds` the watcher reads the run dir. It reads the screen only
+   at startup, for the folder trust dialog and the managed settings dialog (below).
 6. **Finish.** Claude Code writes its closing message after `result.json`, on its way out.
    So when `result.json` has appeared, the watcher types `/exit` and waits until the claude
    process has ended, or no transcript has grown for twice `poll_seconds`, at most 60
@@ -491,6 +495,24 @@ screen. When it shows "Yes, I trust this folder", the watcher presses Down and E
 only Enter if "Yes" is already chosen) and records a `startup-dialog` event. This is not
 an interruption: every run gets it.
 
+**The managed settings dialog.** When a login's organization manages Claude Code's settings
+(for example, environment variables that send telemetry to its collector), an interactive
+session asks to approve them first ("Managed settings require approval"), with "No, exit"
+chosen. Runs log in with a setup token, and for a token session Claude Code keeps the approval
+with the cached settings in that config dir. Your own approval, made in a claude.ai login
+session, is kept per organization, and a token session does not use it. Every run also has a
+fresh config dir. `approve-settings --login <login>` opens Claude Code in your terminal on a
+config dir kept for that login, `<data_dir>/approved-settings/<login>/`, logged in with the
+login's token as a run is, with no tools and no MCP servers: approve there, then `/exit`. Each
+run's config copy then starts from the settings cached there (`APPROVED_CACHE` in
+`harness/launch.py`), which is where Claude Code keeps a token session's approval, so a run asks
+again only when the organization changes its settings: then run `approve-settings` again (smoke
+run `smokeh4` on harrison reached `done` this way). The approval lives in the data dir, so a new
+`data_dir` needs it once more. The watcher never answers this dialog:
+approving is your call. If a run shows it, the run fails at once with
+`startup_dialog: "managed-settings"` in its `status.json`, and the `finished` line says to run
+`approve-settings` for the login. Then run again.
+
 **Agent-team state.** Claude Code names a team `session-<first 8 characters of the lead's
 session id>` and ignores a name given in the brief. It keeps the team's config and task
 list in `teams/` and `tasks/` under the login's config dir. The harness finds them by the
@@ -511,7 +533,7 @@ A run ends in one of these states:
 | `done` | `result.json` matches `architectures/result.schema.json`. The harness adds `architecture`. |
 | `invalid-output` | `result.json` does not match, 10 seconds after it appeared (or at once if the session has ended). Scores as a fail. |
 | `stuck` | The run needed someone a second time, or `stuck_minutes` passed without a result. Partial transcripts are kept. |
-| `failed` | The session ended with no result, or no hook fired in the first 5 minutes. |
+| `failed` | The session ended with no result, the managed settings dialog showed, or no hook fired in the first 5 minutes. |
 
 `stuck` and `failed` runs also keep `pane.txt`, the last screen. The usual cause of a
 `failed` launch is a startup dialog the watcher does not answer. Runs no longer use
@@ -760,7 +782,9 @@ lookups are denied by default, with an allowlist (below). The profile starts
 **The run's config copy.** Each run gets its own throwaway copy of the login's config
 dir, `<data_dir>/run-config/<run-id>/`. It holds the settings files, a fresh
 `.claude.json` with only onboarding keys, an empty `projects/`, a link to the login's
-`CLAUDE.md` and a copy of `skills/pr-code-review/`. The settings keep only an allowlist of
+`CLAUDE.md`, the login's approved settings cache if `approve-settings` made one (see *The
+managed settings dialog* under [One run](#one-run)) and a copy of `skills/pr-code-review/`.
+The settings keep only an allowlist of
 keys (`SETTINGS_KEPT` in `harness/launch.py`: `model`, `skillOverrides`, `theme`; no
 `hooks`). The login's own
 `permissions` are dropped (they could pre-approve writes); the harness writes the run's

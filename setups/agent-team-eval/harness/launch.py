@@ -59,6 +59,7 @@ from pathlib import Path
 from typing import Mapping
 
 from harness import boundary, sandbox, settings, tools
+from harness.approve_settings import approval_dir
 from harness.checkout import make_checkout, write_change
 from harness.config import Config, Login
 from harness.jsonio import read_json, write_json
@@ -96,6 +97,15 @@ CLAUDE_JSON_KEYS = ("hasCompletedOnboarding", "lastOnboardingVersion", "lastRele
                     "bypassPermissionsModeAccepted", "installMethod", "migrationVersion")
 """What the copy's .claude.json keeps from the login's: only what spares the startup dialogs.
 Never projects (the owner's paths and per-project settings), mcpServers or account details."""
+
+APPROVED_CACHE = ("remote-settings.json", "remote-settings.json.signature.json", "remote-settings.json.synced-at")
+"""What a run's config copy takes from its login's approval dir (harness/approve_settings.py): the
+cached organization-managed settings. For a token session Claude Code keeps the approval of those
+settings with this cache (code.claude.com/docs/en/server-managed-settings, "Approval memory") and
+asks again ("Managed settings require approval", which the watcher never answers) when nothing is
+cached or the settings changed. Copied, never linked: the run's claude rewrites its copy. Nothing
+else of the approval session (its history, projects, ids) reaches a run. A run's claude fetches
+and caches these same settings at every start, so the copy hands the run nothing new."""
 
 SECURESTORAGE_ENV = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
 """Keychain logins only: names the real config dir, whose Keychain item holds the login, while
@@ -408,7 +418,7 @@ def prepare_run(plan: LaunchPlan, *, env: Mapping[str, str] | None = None, now: 
         snapshots=plan.snapshots_path,
         agents=plan.agents,
     )
-    make_config_copy(plan.login_config_dir or plan.config_dir, plan.config_dir)
+    make_config_copy(plan.login_config_dir or plan.config_dir, plan.config_dir, approval_dir(plan.data_dir, plan.login))
     permissions = run_permissions(plan)  # after the copy: the skill rule names the folder its link ends in
     run_settings["permissions"] = permissions
     run_settings[AUTO_MEMORY_SETTING] = False
@@ -447,10 +457,11 @@ def run_permissions(plan: LaunchPlan) -> dict:
     return tools.permissions(plan.run_dir, plan.config_dir / tools.REVIEW_SKILL, plan.config_dir, plan.checkout)
 
 
-def make_config_copy(login_dir: Path, copy: Path) -> None:
+def make_config_copy(login_dir: Path, copy: Path, approved: Path | None = None) -> None:
     """The run's throwaway config dir: settings files with SETTINGS_KEPT keys only, a fresh .claude.json with
     CLAUDE_JSON_KEYS only, an empty projects/, a link to the login's CLAUDE.md (sandbox.SETUP_ENTRIES:
-    prompt text, which the sandbox lets the run read but not write), and a copy of the review
+    prompt text, which the sandbox lets the run read but not write), the APPROVED_CACHE files from the
+    login's approval dir (`approved`) if it has them, and a copy of the review
     skill the briefs read (`copy_review_skill`). The owner's agents, commands, hooks and other
     skills are neither copied nor linked (review 5, B1), nor is anything else of the login
     (transcripts, history, memory, credentials). A copy left by an earlier attempt is replaced."""
@@ -465,6 +476,10 @@ def make_config_copy(login_dir: Path, copy: Path) -> None:
     fresh = {key: real_json[key] for key in CLAUDE_JSON_KEYS if key in real_json}
     fresh["autoUpdates"] = False
     write_json(copy / ".claude.json", fresh)
+    for name in APPROVED_CACHE if approved is not None else ():
+        if (approved / name).is_file():
+            shutil.copyfile(approved / name, copy / name)
+            os.chmod(copy / name, 0o600)
     if not login_dir.is_dir():
         return
     for name in sandbox.CONFIG_PROTECTED:

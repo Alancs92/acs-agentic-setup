@@ -39,13 +39,14 @@ work content. `tests/test_docs.py` fails when a module or test file below has no
 | [`harness/plant.py`](harness/plant.py) | Plants a bug as one squashed commit on a local `eval/<task-id>` branch with no upstream. |
 | [`harness/result.py`](harness/result.py) | Checks a `result.json` against the schema. |
 | [`harness/run_one.py`](harness/run_one.py) | `run-one`: one architecture on one task, from checkout to metrics. The nightly loop uses it too. |
+| [`harness/approve_settings.py`](harness/approve_settings.py) | `approve-settings`: the owner approves a token login's organization-managed settings once, in a config dir kept for that login. |
 | [`harness/launch.py`](harness/launch.py) | The launch plan (brief, argv, `env -i` allowlist), the run dir, and the tmux session. |
 | [`harness/sandbox.py`](harness/sandbox.py) | The per-run `sandbox-exec` profile, the checks on the harness inputs, and the reaper that kills and confirms every process a run left. |
 | [`harness/tools.py`](harness/tools.py) | What a run may use (ADR 0004): each architecture's tools, the deny list and permission rules, the agent definition check, and the transcript audit at the finish. |
 | [`harness/held.py`](harness/held.py) | Held runs: a run whose processes outlived the finish. Its status is recorded in the data dir, not the run dir, and every status reader asks `status_of` first. |
 | [`harness/checkout.py`](harness/checkout.py) | The per-run checkout: only the task's head and base, no remote. |
 | [`harness/settings.py`](harness/settings.py) | The run's `settings.json`: its hooks, the status line, and the paths the guard covers. |
-| [`harness/watch.py`](harness/watch.py) | Watches a run until it ends: result, trust dialog, prompts, idle waits, time limit; then cleans up. |
+| [`harness/watch.py`](harness/watch.py) | Watches a run until it ends: result, startup dialogs, prompts, idle waits, time limit; then cleans up. |
 | [`harness/metrics.py`](harness/metrics.py) | A run's cost: wall-clock, tokens per message id, agents, teammate messages, quota change. Finds transcripts. |
 | [`harness/round.py`](harness/round.py) | The round plan (task by task, seeded) and its resumable state. |
 | [`harness/quota.py`](harness/quota.py) | Quota readings (status-line snapshots, a probe) and the per-night gate before each run. |
@@ -98,6 +99,7 @@ work content. `tests/test_docs.py` fails when a module or test file below has no
 | [`tests/test_round.py`](tests/test_round.py) | R7: the round plan, its seed and resumable state. |
 | [`tests/test_quota.py`](tests/test_quota.py) | R7: the quota reader and the per-night gate. |
 | [`tests/test_nightly.py`](tests/test_nightly.py) | R7, R9: the nightly loop: caps, resume, failed launches, detached start. |
+| [`tests/test_approve_settings.py`](tests/test_approve_settings.py) | `approve-settings`: the approval session's config dir, token, flags and refusals. |
 | [`tests/test_judge.py`](tests/test_judge.py) | R8: the blind judge input, verdicts and score. |
 | [`tests/test_report.py`](tests/test_report.py) | R8, R9: ranking, spread, cost, spot-checks, the team warning and the notes copy. |
 | [`tests/test_notify.py`](tests/test_notify.py) | R9: one alert per round end and per stopped loop. |
