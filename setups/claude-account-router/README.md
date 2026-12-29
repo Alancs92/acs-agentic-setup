@@ -149,14 +149,20 @@ the chat's history file a second name (a hard link) in the default account's mat
 
 - **Orca's Environment line and `$CLAUDE_ACCOUNT_STORE/.default` must name the same account.**
   Links go to `.default`.
-- `claude-history-link check` lists Orca's chats, from Orca's session DB opened read-only, as
+- `claude-history-link check` lists Orca's Claude chats (other agents' chats are left out), from
+  Orca's session DB opened read-only, as
   `linked`, `needs link`, `conflict`, `default only` or `not found`. `--apply` creates the
   missing links: use it for chats from before the hook was installed. A chat-view chat that
   shows `needs link` after a finished turn means the hook didn't recognise the launch as
   Orca's: check the `ORCA_*` variables it tests.
 - `check --remove-links` removes each name in the default account that has a twin in another
   account. It never removes a file that has only one name.
-- Changes and problems go to `~/.local/state/claude-router/history-links.log`.
+- Changes and problems go to `~/.local/state/claude-router/history-links.log`. A problem that
+  meets a chat on every turn (a conflict, say) is logged once, not per turn, and again after the
+  hook logs a different outcome for that chat. Every new link is logged.
+- `install.sh` replaces each `settings.json` whole: it writes a new file beside it and swaps it
+  in, so a run cut off halfway can't leave it half-written. A symlinked `settings.json` stays a
+  symlink; one with other hard links is left alone and reported, since a new file would split them.
 - Claude Code reads hooks when a session starts, so chats already running are linked only
   after they restart.
 - Undo: `scripts/install.sh --remove-history-link` removes only the hook entry. Then run
@@ -188,7 +194,7 @@ Tests (fake `HOME`, fake accounts, fake `claude`; nothing live is touched):
 
 ```bash
 python3 setups/claude-account-router/scripts/test_claude_router.py   # 46 unit and shell tests
-python3 setups/claude-account-router/scripts/test_history_link.py    # 37 linker and installer tests
+python3 setups/claude-account-router/scripts/test_history_link.py    # 47 linker and installer tests
 setups/claude-account-router/scripts/e2e_orca.sh                     # Orca end to end, if installed
 ```
 

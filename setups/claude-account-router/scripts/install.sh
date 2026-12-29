@@ -13,7 +13,9 @@
 #   (claude-code-account-profiles/profiles.json "mirrors") is never edited directly: its
 #   source is, then the mirror is synced with mirror_account.py, but only when the hook entry
 #   is all the sync would change (otherwise it lists the rest and stops). Each changed settings.json
-#   is backed up as settings.json.bak-<timestamp>-<pid> first. Re-runs change nothing.
+#   is backed up as settings.json.bak-<timestamp>-<pid> first, then replaced whole by a new file
+#   written beside it (a symlink's target is replaced; a file with other hard links is left
+#   alone). Re-runs change nothing.
 # Open shells pick it up when they restart. Undo: delete the block, or CLAUDE_ROUTER_DISABLE=1.
 # --remove-history-link removes only that hook entry from those accounts and changes
 # nothing else. Exits non-zero if an account or a mirror could not be updated.
@@ -42,7 +44,7 @@ install_file() {  # src dst mode
 
 history_link() {  # add|remove: the claude-history-link Stop hook in each target account
   python3 -I - "$1" "$STORE" "$PROFILES" "$MIRROR_SCRIPT" "$DEST/bin/claude-history-link" "$TS" <<'PY'
-import json, os, shutil, subprocess, sys
+import json, os, shutil, stat, subprocess, sys, tempfile
 mode, store, profiles, mirror_script, linker, ts = sys.argv[1:7]
 MARK = "claude-history-link"
 WANT = {"type": "command", "command": f"python3 -I {linker} hook", "timeout": 10, "async": True}
@@ -105,6 +107,34 @@ def edit(doc):
 def wanted(doc):
     return entries(doc) == ([WANT] if mode == "add" else [])
 
+def swap_target(path):
+    # The real file behind path (a symlink's target) and its stat. A file with other hard
+    # links is refused: swapping in a new file would leave the other names on the old one.
+    real = os.path.realpath(path)
+    st = os.stat(real)
+    if st.st_nlink > 1:
+        raise OSError(f"it has {st.st_nlink} hard links, and a new file would split them")
+    return real, st
+
+def write_whole(real, st, doc):
+    # Write a temp file beside the real one, then swap it in: anything reading settings.json,
+    # or a run cut off halfway, sees the old file or the new one, never a half-written one.
+    fd, tmp = tempfile.mkstemp(prefix=".settings.json.", suffix=".tmp", dir=os.path.dirname(real))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, stat.S_IMODE(st.st_mode))
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
 try:
     default = open(os.path.join(store, ".default"), encoding="utf-8").read().strip()
 except OSError:
@@ -131,10 +161,14 @@ for acct in targets:
         failed = True
         continue
     if how not in ("current", "absent"):
-        shutil.copy2(path, f"{path}.bak-{ts}")
-        with open(path, "w", encoding="utf-8") as fh:   # in place: keeps a symlinked file a symlink
-            json.dump(doc, fh, indent=2, ensure_ascii=False)
-            fh.write("\n")
+        try:
+            real, st = swap_target(path)
+            shutil.copy2(path, f"{path}.bak-{ts}")
+            write_whole(real, st, doc)
+        except (OSError, ValueError) as exc:     # ValueError: text UTF-8 can't encode
+            say(acct, f"error: {path} ({exc}); left unchanged")
+            failed = True
+            continue
     say(acct, f"hook {how}")
 
 def run_mirror(mirror, *flags):

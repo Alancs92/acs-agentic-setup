@@ -221,6 +221,50 @@ class Hook(HistoryLinkCase):
         self.assertFalse(os.path.samefile(tgt, src))
         self.assertEqual(len(self.log_lines("conflict")), 1)
 
+    def test_repeated_problem_logged_once_until_it_changes(self):
+        src = self.transcript("personal")
+        tgt = self.target()
+        tgt.parent.mkdir(parents=True)
+        tgt.write_text("different\n")
+        for _ in range(3):                   # every turn of the chat meets the same conflict
+            self.run_hook(self.payload(src), **self.personal_env())
+        self.assertEqual(len(self.log_lines("conflict")), 1)
+        tgt.unlink()                         # cleared: the next turn links
+        self.run_hook(self.payload(src), **self.personal_env())
+        tgt.unlink()
+        tgt.write_text("different again\n")  # a new conflict after the link is a change too
+        self.run_hook(self.payload(src), **self.personal_env())
+        self.run_hook(self.payload(src), **self.personal_env())
+        self.assertEqual([l.split(" ")[1] for l in self.log_lines()],
+                         ["conflict", "linked", "conflict"])
+
+    def test_bad_byte_in_log_keeps_dedupe(self):
+        self.log.parent.mkdir(parents=True)
+        self.log.write_bytes(b"2026-01-01T00:00:00+0000 linked account=x session=\xff folder=y\n")
+        src = self.transcript("personal")
+        tgt = self.target()
+        tgt.parent.mkdir(parents=True)
+        tgt.write_text("different\n")
+        for _ in range(3):
+            self.run_hook(self.payload(src), **self.personal_env())
+        self.assertEqual(self.log.read_bytes().count(b" conflict "), 1)
+
+    def test_same_problem_in_another_chat_still_logged(self):
+        for sid in (SID, SID2):
+            src = self.transcript("personal", sid=sid)
+            tgt = self.target(sid=sid)
+            tgt.parent.mkdir(parents=True, exist_ok=True)
+            tgt.write_text("different\n")
+            self.run_hook(self.payload(src, sid=sid), **self.personal_env())
+        self.assertEqual(len(self.log_lines("conflict")), 2)
+
+    def test_every_new_link_logged(self):
+        src = self.transcript("personal")
+        self.run_hook(self.payload(src), **self.personal_env())
+        self.target().unlink()               # the harrison copy went away: linking again is news
+        self.run_hook(self.payload(src), **self.personal_env())
+        self.assertEqual(len(self.log_lines("linked")), 2)
+
     def test_symlink_at_target_is_conflict(self):
         # Orca's lstat test rejects a symlinked file, so it doesn't count as linked.
         src = self.transcript("personal")
@@ -297,6 +341,28 @@ class Check(HistoryLinkCase):
         self.assertEqual(p.stdout.splitlines()[-1],
                          "summary: 1 linked, 1 needs link, 1 conflict, 1 default only, 1 not found")
         self.assertEqual(self.db.read_bytes(), before)
+
+    def test_only_claude_chats_listed(self):
+        F, G, H, K = (f"{c * 8}-0000-4000-8000-000000000000" for c in "f987")   # hex: valid ids
+        con = sqlite3.connect(self.db)
+        con.executemany("insert into agent_session_records values (?, ?, ?)", [
+            ("orca-h", F, json.dumps({"provider": "codex"})),
+            ("orca-i", None, json.dumps({"provider": "devin", "providerHandleChain":
+                                         [{"handle": {"sessionId": G}}]})),
+            ("orca-j", None, json.dumps({"provider": "claude", "providerHandleChain":
+                                         [{"handle": {"sessionId": H}}]})),
+            ("orca-k", K, json.dumps({"provider": None})),     # no agent named: kept
+        ])
+        con.commit()
+        con.close()
+        p = self.run_check()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn(F, p.stdout)
+        self.assertNotIn(G, p.stdout)
+        self.assertTrue(self.line_for(p.stdout, H).startswith("not found"), p.stdout)
+        self.assertTrue(self.line_for(p.stdout, K).startswith("not found"), p.stdout)
+        self.assertEqual(p.stdout.splitlines()[-1],
+                         "summary: 1 linked, 1 needs link, 1 conflict, 1 default only, 3 not found")
 
     def test_apply_links_only_needs_link(self):
         p = self.run_check("--apply")
@@ -430,6 +496,76 @@ class Installer(HistoryLinkCase):
         backups = list((self.store / "personal").glob("settings.json.bak-*"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), before)
+
+    def test_settings_swapped_in_whole(self):
+        path = self.settings("personal2")
+        path.chmod(0o640)
+        inode = path.stat().st_ino
+        self.install()
+        self.assertNotEqual(path.stat().st_ino, inode)       # a new file, not rewritten in place
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(self.entries("personal2"), [self.want])
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()
+                                if not p.name.startswith("settings.json.bak-")),
+                         ["projects", "settings.json"])      # no temp file left behind
+
+    def test_symlinked_settings_stays_symlink(self):
+        real = self.tmp / "shared" / "settings.json"
+        real.parent.mkdir()
+        real.write_text("{}\n")
+        path = self.settings("personal2")
+        path.unlink()
+        path.symlink_to(real)
+        self.install()
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(os.readlink(path), str(real))
+        self.assertEqual(self.entries("personal2"), [self.want])
+        self.assertEqual(sorted(p.name for p in real.parent.iterdir()), ["settings.json"])
+
+    def test_hard_linked_settings_left_alone(self):
+        path = self.settings("personal2")
+        os.link(path, self.tmp / "twin.json")    # swapping in a new file would split the two
+        p = self.install(ok=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(path.read_text(), "{}\n")
+        self.assertEqual(path.stat().st_nlink, 2)
+        self.assertIn("personal2: error", p.stdout)
+        self.assertIn("hard link", p.stdout)
+        self.assertEqual(self.entries("personal"), [self.want])
+
+    def test_failed_write_leaves_settings_unchanged(self):
+        # The real file sits in a folder that can't be written, so no temp file can go beside it.
+        locked = self.tmp / "locked"
+        locked.mkdir()
+        real = locked / "settings.json"
+        real.write_text("{}\n")
+        path = self.settings("personal2")
+        path.unlink()
+        path.symlink_to(real)
+        locked.chmod(0o555)
+        try:
+            p = self.install(ok=False)
+        finally:
+            locked.chmod(0o755)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(real.read_text(), "{}\n")
+        self.assertIn("personal2: error", p.stdout)
+        self.assertEqual(self.entries("personal"), [self.want])
+
+    def test_unwritable_content_reported_and_run_goes_on(self):
+        # Valid JSON that can't be written back as UTF-8 (a lone surrogate) fails mid-write.
+        bad = '{"x": "\\ud800"}\n'
+        path = self.settings("personal2")
+        path.write_text(bad)
+        p = self.install(ok=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(path.read_text(), bad)
+        self.assertIn("personal2: error", p.stdout)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertIn("terradev: via mirror of personal", p.stdout)   # later steps still ran
+        self.assertEqual(sorted(q.name for q in path.parent.iterdir()
+                                if not q.name.startswith("settings.json.bak-")),
+                         ["projects", "settings.json"])               # temp file cleaned up
 
     def test_invalid_json_untouched(self):
         self.settings("personal2").write_text("{not json")

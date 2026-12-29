@@ -65,6 +65,20 @@ def log(action, account, session, folder, detail=""):
         pass
 
 
+def last_logged(account, session):
+    """The action the log last recorded for this chat, or None. Never raises."""
+    key = f" account={account} session={session} folder="
+    last = None
+    try:
+        with open(log_path(), encoding="utf-8", errors="replace") as fh:   # one bad byte
+            for line in fh:                                                  # can't blind it
+                if key in line:
+                    last = line.split(" ", 2)[1]
+    except Exception:
+        return None
+    return last
+
+
 def _is_twin(source, target):
     """True if target is a real file (not a symlink) and the same file as source."""
     try:
@@ -139,8 +153,13 @@ def hook(stdin_text, env):
         return
     target = Path(store_real) / default / "projects" / folder / source.name
     result = link_one(source, target)
-    if result != "already":
-        log(result, account, sid, folder)
+    if result == "already":
+        return
+    # A problem meets the chat on every turn until it is fixed: log it once, not per turn.
+    # A new link is always logged; the next turn finds it "already" linked.
+    if result != "linked" and last_logged(account, sid) == result:
+        return
+    log(result, account, sid, folder)
 
 
 # --- check -------------------------------------------------------------------------
@@ -193,7 +212,10 @@ def index_transcripts(store, names):
 
 
 def orca_session_ids(db):
-    """Claude session ids of Orca's chats, from its session DB, opened read-only."""
+    """Claude session ids of Orca's Claude chats, from its session DB, opened read-only.
+
+    Orca marks each chat with the agent it runs ("provider"). Chats of other agents are left
+    out; a record with no provider is kept, as before Orca marked them."""
     import sqlite3
     import urllib.parse
     if not os.path.isfile(db):
@@ -207,9 +229,12 @@ def orca_session_ids(db):
         finally:
             con.close()
         for native, record_json in rows:
+            record = json.loads(record_json or "{}")
+            if (record.get("provider") or "claude") != "claude":
+                continue                         # another agent's chat (Codex, Devin, ...)
             if isinstance(native, str):
                 ids.add(native)
-            for link in json.loads(record_json or "{}").get("providerHandleChain") or []:
+            for link in record.get("providerHandleChain") or []:
                 sid = (link.get("handle") or {}).get("sessionId")
                 if isinstance(sid, str):
                     ids.add(sid)
