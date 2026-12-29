@@ -221,6 +221,39 @@ class Hook(HistoryLinkCase):
         self.assertFalse(os.path.samefile(tgt, src))
         self.assertEqual(len(self.log_lines("conflict")), 1)
 
+    def test_repeated_problem_logged_once_until_it_changes(self):
+        src = self.transcript("personal")
+        tgt = self.target()
+        tgt.parent.mkdir(parents=True)
+        tgt.write_text("different\n")
+        for _ in range(3):                   # every turn of the chat meets the same conflict
+            self.run_hook(self.payload(src), **self.personal_env())
+        self.assertEqual(len(self.log_lines("conflict")), 1)
+        tgt.unlink()                         # cleared: the next turn links
+        self.run_hook(self.payload(src), **self.personal_env())
+        tgt.unlink()
+        tgt.write_text("different again\n")  # a new conflict after the link is a change too
+        self.run_hook(self.payload(src), **self.personal_env())
+        self.run_hook(self.payload(src), **self.personal_env())
+        self.assertEqual([l.split(" ")[1] for l in self.log_lines()],
+                         ["conflict", "linked", "conflict"])
+
+    def test_same_problem_in_another_chat_still_logged(self):
+        for sid in (SID, SID2):
+            src = self.transcript("personal", sid=sid)
+            tgt = self.target(sid=sid)
+            tgt.parent.mkdir(parents=True, exist_ok=True)
+            tgt.write_text("different\n")
+            self.run_hook(self.payload(src, sid=sid), **self.personal_env())
+        self.assertEqual(len(self.log_lines("conflict")), 2)
+
+    def test_every_new_link_logged(self):
+        src = self.transcript("personal")
+        self.run_hook(self.payload(src), **self.personal_env())
+        self.target().unlink()               # the harrison copy went away: linking again is news
+        self.run_hook(self.payload(src), **self.personal_env())
+        self.assertEqual(len(self.log_lines("linked")), 2)
+
     def test_symlink_at_target_is_conflict(self):
         # Orca's lstat test rejects a symlinked file, so it doesn't count as linked.
         src = self.transcript("personal")

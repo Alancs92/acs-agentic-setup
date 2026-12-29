@@ -65,6 +65,20 @@ def log(action, account, session, folder, detail=""):
         pass
 
 
+def last_logged(account, session):
+    """The action the log last recorded for this chat, or None. Never raises."""
+    key = f" account={account} session={session} folder="
+    last = None
+    try:
+        with open(log_path(), encoding="utf-8") as fh:
+            for line in fh:
+                if key in line:
+                    last = line.split(" ", 2)[1]
+    except Exception:
+        return None
+    return last
+
+
 def _is_twin(source, target):
     """True if target is a real file (not a symlink) and the same file as source."""
     try:
@@ -139,8 +153,13 @@ def hook(stdin_text, env):
         return
     target = Path(store_real) / default / "projects" / folder / source.name
     result = link_one(source, target)
-    if result != "already":
-        log(result, account, sid, folder)
+    if result == "already":
+        return
+    # A problem meets the chat on every turn until it is fixed: log it once, not per turn.
+    # A new link is always logged; the next turn finds it "already" linked.
+    if result != "linked" and last_logged(account, sid) == result:
+        return
+    log(result, account, sid, folder)
 
 
 # --- check -------------------------------------------------------------------------
