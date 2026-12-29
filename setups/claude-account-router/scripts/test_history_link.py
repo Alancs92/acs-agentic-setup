@@ -484,6 +484,61 @@ class Installer(HistoryLinkCase):
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), before)
 
+    def test_settings_swapped_in_whole(self):
+        path = self.settings("personal2")
+        path.chmod(0o640)
+        inode = path.stat().st_ino
+        self.install()
+        self.assertNotEqual(path.stat().st_ino, inode)       # a new file, not rewritten in place
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(self.entries("personal2"), [self.want])
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()
+                                if not p.name.startswith("settings.json.bak-")),
+                         ["projects", "settings.json"])      # no temp file left behind
+
+    def test_symlinked_settings_stays_symlink(self):
+        real = self.tmp / "shared" / "settings.json"
+        real.parent.mkdir()
+        real.write_text("{}\n")
+        path = self.settings("personal2")
+        path.unlink()
+        path.symlink_to(real)
+        self.install()
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(os.readlink(path), str(real))
+        self.assertEqual(self.entries("personal2"), [self.want])
+        self.assertEqual(sorted(p.name for p in real.parent.iterdir()), ["settings.json"])
+
+    def test_hard_linked_settings_left_alone(self):
+        path = self.settings("personal2")
+        os.link(path, self.tmp / "twin.json")    # swapping in a new file would split the two
+        p = self.install(ok=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(path.read_text(), "{}\n")
+        self.assertEqual(path.stat().st_nlink, 2)
+        self.assertIn("personal2: error", p.stdout)
+        self.assertIn("hard link", p.stdout)
+        self.assertEqual(self.entries("personal"), [self.want])
+
+    def test_failed_write_leaves_settings_unchanged(self):
+        # The real file sits in a folder that can't be written, so no temp file can go beside it.
+        locked = self.tmp / "locked"
+        locked.mkdir()
+        real = locked / "settings.json"
+        real.write_text("{}\n")
+        path = self.settings("personal2")
+        path.unlink()
+        path.symlink_to(real)
+        locked.chmod(0o555)
+        try:
+            p = self.install(ok=False)
+        finally:
+            locked.chmod(0o755)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(real.read_text(), "{}\n")
+        self.assertIn("personal2: error", p.stdout)
+        self.assertEqual(self.entries("personal"), [self.want])
+
     def test_invalid_json_untouched(self):
         self.settings("personal2").write_text("{not json")
         p = self.install(ok=False)
