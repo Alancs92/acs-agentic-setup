@@ -212,7 +212,10 @@ def index_transcripts(store, names):
 
 
 def orca_session_ids(db):
-    """Claude session ids of Orca's chats, from its session DB, opened read-only."""
+    """Claude session ids of Orca's Claude chats, from its session DB, opened read-only.
+
+    Orca marks each chat with the agent it runs ("provider"). Chats of other agents are left
+    out; a record with no provider is kept, as before Orca marked them."""
     import sqlite3
     import urllib.parse
     if not os.path.isfile(db):
@@ -226,9 +229,12 @@ def orca_session_ids(db):
         finally:
             con.close()
         for native, record_json in rows:
+            record = json.loads(record_json or "{}")
+            if record.get("provider", "claude") != "claude":
+                continue                         # another agent's chat (Codex, Devin, ...)
             if isinstance(native, str):
                 ids.add(native)
-            for link in json.loads(record_json or "{}").get("providerHandleChain") or []:
+            for link in record.get("providerHandleChain") or []:
                 sid = (link.get("handle") or {}).get("sessionId")
                 if isinstance(sid, str):
                     ids.add(sid)

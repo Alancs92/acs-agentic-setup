@@ -331,6 +331,26 @@ class Check(HistoryLinkCase):
                          "summary: 1 linked, 1 needs link, 1 conflict, 1 default only, 1 not found")
         self.assertEqual(self.db.read_bytes(), before)
 
+    def test_only_claude_chats_listed(self):
+        F, G, H = (f"{c * 8}-0000-4000-8000-000000000000" for c in "f98")   # hex: valid ids
+        con = sqlite3.connect(self.db)
+        con.executemany("insert into agent_session_records values (?, ?, ?)", [
+            ("orca-h", F, json.dumps({"provider": "codex"})),
+            ("orca-i", None, json.dumps({"provider": "devin", "providerHandleChain":
+                                         [{"handle": {"sessionId": G}}]})),
+            ("orca-j", None, json.dumps({"provider": "claude", "providerHandleChain":
+                                         [{"handle": {"sessionId": H}}]})),
+        ])
+        con.commit()
+        con.close()
+        p = self.run_check()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn(F, p.stdout)
+        self.assertNotIn(G, p.stdout)
+        self.assertTrue(self.line_for(p.stdout, H).startswith("not found"), p.stdout)
+        self.assertEqual(p.stdout.splitlines()[-1],
+                         "summary: 1 linked, 1 needs link, 1 conflict, 1 default only, 2 not found")
+
     def test_apply_links_only_needs_link(self):
         p = self.run_check("--apply")
         self.assertEqual(p.returncode, 0, p.stderr)
