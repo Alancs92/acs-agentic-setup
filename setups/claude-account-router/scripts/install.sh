@@ -165,7 +165,7 @@ for acct in targets:
             real, st = swap_target(path)
             shutil.copy2(path, f"{path}.bak-{ts}")
             write_whole(real, st, doc)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:     # ValueError: text UTF-8 can't encode
             say(acct, f"error: {path} ({exc}); left unchanged")
             failed = True
             continue

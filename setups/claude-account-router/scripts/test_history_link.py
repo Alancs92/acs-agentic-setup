@@ -238,6 +238,17 @@ class Hook(HistoryLinkCase):
         self.assertEqual([l.split(" ")[1] for l in self.log_lines()],
                          ["conflict", "linked", "conflict"])
 
+    def test_bad_byte_in_log_keeps_dedupe(self):
+        self.log.parent.mkdir(parents=True)
+        self.log.write_bytes(b"2026-01-01T00:00:00+0000 linked account=x session=\xff folder=y\n")
+        src = self.transcript("personal")
+        tgt = self.target()
+        tgt.parent.mkdir(parents=True)
+        tgt.write_text("different\n")
+        for _ in range(3):
+            self.run_hook(self.payload(src), **self.personal_env())
+        self.assertEqual(self.log.read_bytes().count(b" conflict "), 1)
+
     def test_same_problem_in_another_chat_still_logged(self):
         for sid in (SID, SID2):
             src = self.transcript("personal", sid=sid)
@@ -332,7 +343,7 @@ class Check(HistoryLinkCase):
         self.assertEqual(self.db.read_bytes(), before)
 
     def test_only_claude_chats_listed(self):
-        F, G, H = (f"{c * 8}-0000-4000-8000-000000000000" for c in "f98")   # hex: valid ids
+        F, G, H, K = (f"{c * 8}-0000-4000-8000-000000000000" for c in "f987")   # hex: valid ids
         con = sqlite3.connect(self.db)
         con.executemany("insert into agent_session_records values (?, ?, ?)", [
             ("orca-h", F, json.dumps({"provider": "codex"})),
@@ -340,6 +351,7 @@ class Check(HistoryLinkCase):
                                          [{"handle": {"sessionId": G}}]})),
             ("orca-j", None, json.dumps({"provider": "claude", "providerHandleChain":
                                          [{"handle": {"sessionId": H}}]})),
+            ("orca-k", K, json.dumps({"provider": None})),     # no agent named: kept
         ])
         con.commit()
         con.close()
@@ -348,8 +360,9 @@ class Check(HistoryLinkCase):
         self.assertNotIn(F, p.stdout)
         self.assertNotIn(G, p.stdout)
         self.assertTrue(self.line_for(p.stdout, H).startswith("not found"), p.stdout)
+        self.assertTrue(self.line_for(p.stdout, K).startswith("not found"), p.stdout)
         self.assertEqual(p.stdout.splitlines()[-1],
-                         "summary: 1 linked, 1 needs link, 1 conflict, 1 default only, 2 not found")
+                         "summary: 1 linked, 1 needs link, 1 conflict, 1 default only, 3 not found")
 
     def test_apply_links_only_needs_link(self):
         p = self.run_check("--apply")
@@ -538,6 +551,21 @@ class Installer(HistoryLinkCase):
         self.assertEqual(real.read_text(), "{}\n")
         self.assertIn("personal2: error", p.stdout)
         self.assertEqual(self.entries("personal"), [self.want])
+
+    def test_unwritable_content_reported_and_run_goes_on(self):
+        # Valid JSON that can't be written back as UTF-8 (a lone surrogate) fails mid-write.
+        bad = '{"x": "\\ud800"}\n'
+        path = self.settings("personal2")
+        path.write_text(bad)
+        p = self.install(ok=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(path.read_text(), bad)
+        self.assertIn("personal2: error", p.stdout)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertIn("terradev: via mirror of personal", p.stdout)   # later steps still ran
+        self.assertEqual(sorted(q.name for q in path.parent.iterdir()
+                                if not q.name.startswith("settings.json.bak-")),
+                         ["projects", "settings.json"])               # temp file cleaned up
 
     def test_invalid_json_untouched(self):
         self.settings("personal2").write_text("{not json")

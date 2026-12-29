@@ -70,8 +70,8 @@ def last_logged(account, session):
     key = f" account={account} session={session} folder="
     last = None
     try:
-        with open(log_path(), encoding="utf-8") as fh:
-            for line in fh:
+        with open(log_path(), encoding="utf-8", errors="replace") as fh:   # one bad byte
+            for line in fh:                                                  # can't blind it
                 if key in line:
                     last = line.split(" ", 2)[1]
     except Exception:
@@ -230,7 +230,7 @@ def orca_session_ids(db):
             con.close()
         for native, record_json in rows:
             record = json.loads(record_json or "{}")
-            if record.get("provider", "claude") != "claude":
+            if (record.get("provider") or "claude") != "claude":
                 continue                         # another agent's chat (Codex, Devin, ...)
             if isinstance(native, str):
                 ids.add(native)
